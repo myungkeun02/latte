@@ -1,0 +1,355 @@
+/**
+ * @ax-devstudio/core — Open-source multi-AI coding orchestration engine.
+ */
+
+// Core types & model catalog
+export * from './dev-studio/types.js';
+export * from './dev-studio/external-hooks.js';
+
+// Core services, hub, remote & devnode server
+export {
+  DEV_ACTIONS,
+  COLLAB_INTERNAL_ACTIONS,
+  PROJECT_INTERNAL_ACTIONS,
+  LocalDevService,
+  appError,
+  queuedItemModels,
+  type DevBackend,
+  type DevHealthDetail,
+} from './dev-studio/service.js';
+export {
+  DevHub,
+  HOST_ID_RE,
+  COLLAB_CARD_RE,
+  collabApprovalEvent,
+  type HubNode,
+  type ListQuery,
+} from './dev-studio/hub.js';
+export { RemoteDevBackend } from './dev-studio/remote.js';
+export {
+  DEVNODE_PORT,
+  isLoopbackOrTailnet,
+  nodeTokenFile,
+  createNodeToken,
+  readNodeTokenHash,
+  extractBearerToken,
+  bearerMatchesHash,
+  createDevNodeHandler,
+  startDevNodeServer,
+  startDevNodeServer as createDevNodeServer,
+  type DevNodeServerOptions,
+} from './dev-studio/node-server.js';
+
+// Stores & queues
+export {
+  DevProjectStore,
+  PROJECT_ID_RE,
+  COORDINATOR_VENDORS,
+  DEFAULT_PROJECT_ROLES,
+  seedDevProjects,
+  deriveProjectId,
+  firstLineOf,
+  defaultProjectSessionTitle,
+  resolveProjectRepo,
+  normalizeProjectInput,
+  parseDevProjectsJson,
+  allowedDevProjectModels,
+  isValidMainSessionId,
+  isCoordinatorCapableModel,
+  isCoordinatorCapableSessionModel,
+  isProjectMainSession,
+  type DevProjectOrchestrationMode,
+  type DevProjectRoles,
+  type DevStudioProject,
+  type DevProjectRecord,
+} from './dev-studio/dev-projects.js';
+export {
+  AttentionStore,
+  ATTENTION_KINDS,
+  COLLAB_BLOCKED_TTL_MS,
+  collectAttentionItems,
+  buildAttentionQueue,
+  parseAttentionTarget,
+  type AttentionKind,
+  type AttentionItem,
+  type AttentionCounts,
+  type AttentionSnapshot,
+} from './dev-studio/attention.js';
+export {
+  DevUsageLedger,
+  attributeDevUsageEvents,
+  buildDevUsageEvent,
+  type DevUsageEvent,
+  type DevUsageBatch,
+} from './dev-studio/usage-rollup.js';
+
+// Scanner, parsers, stream, runner, preview, PRs, issues, attachments
+export {
+  BLOCKED_PATH_FRAGMENTS,
+  hasBlockedPathFragment,
+  studioSessionsDir,
+  isAllowedRepoPath,
+  gitCmd,
+  gitSnapshot,
+  loadSessionDetail,
+  HEADLESS_PROMPT_PREFIXES,
+  isHeadlessSummary,
+  isScratchDir,
+  isTempDir,
+} from './dev-studio/scanner.js';
+export {
+  emptyState,
+  feedLines,
+  titleOf,
+  TurnBuilder,
+  normalizeTool,
+  lineDiff,
+  patchDiff,
+  type ScanState,
+  type TranscriptKind,
+} from './dev-studio/parsers.js';
+export {
+  StreamParser,
+  parseClaudeRateLimitEvent,
+  type RunEvent,
+} from './dev-studio/stream-parse.js';
+export { DevBus, type SeqEvent } from './dev-studio/bus.js';
+export { DevRunner, parseMentions } from './dev-studio/runner.js';
+export {
+  AttachStore,
+  MAX_ATTACH_BYTES,
+  ATTACH_ID_RE,
+  attachAllowed,
+  type AttachMeta,
+} from './dev-studio/attach.js';
+export {
+  PreviewService,
+  UDID_RE,
+  OWN_PORTS,
+  runtimeLabel,
+  parseSimctlBooted,
+  parseLsofListeners,
+  parseLsofCwds,
+  parseLsofPorts,
+  validProxyPort,
+  proxyLocal,
+  rewriteHtml,
+  proxyWeb,
+  type LsofListener,
+  type ProxyRequest,
+  type ProxyResponse,
+} from './dev-studio/preview.js';
+export {
+  PrCache,
+  GH_PR_FIELDS,
+  defaultGhRunner,
+  checkState,
+  parseGhPrs,
+  prLink,
+  parseGithubPrRef,
+  prNumberFromUrl,
+  samePr,
+  isPrClosedFor,
+  type GhExecOptions,
+  type GhRunner,
+  type GithubPrRef,
+  type PrCacheCredentialHint,
+} from './dev-studio/prs.js';
+export {
+  IssueCache,
+  GH_ISSUE_FIELDS,
+  issueBranchName,
+  parseGhIssues,
+  parseLinearIssues,
+  fenceIssueText,
+  buildIssueSeedPrompt,
+  linkIssuesToSessions,
+  type IssueCacheOptions,
+} from './dev-studio/issues.js';
+export {
+  DEFAULT_GH_ACCOUNT,
+  resolveGhAccount,
+  accountQualifiedKey,
+  defaultGhBinary,
+  defaultGhTokenForAccount,
+  ghChildEnv,
+  resolveGhEnv,
+  GhCredentialStore,
+  type GhCredential,
+  type GhCredentialContext,
+  type GhCredentialProjectLike,
+  type GhCredentialSessionLike,
+  type GhCredentialResolverOptions,
+} from './dev-studio/gh-credentials.js';
+
+// Orchestration, collaboration, auto-archive, CI wake, CLI attach, SSH keys, usage limits
+export { parseTestCommand, type PendingApproval } from './dev-studio/collab.js';
+export {
+  resolveAutoArchiveSettings,
+  cleanupChildrenForCoordinator,
+  type AutoArchiveSettings,
+  type AutoArchiveState,
+  type CleanupChildrenResult,
+} from './dev-studio/auto-archive.js';
+export {
+  CiWakeWatcher,
+  parseGithubRepoSlug,
+  parsePrInput,
+  type CiWakeSessionPayload,
+  type PrCiFetchResult,
+} from './dev-studio/ci-wake.js';
+export { formatUsageLimitNotice } from './dev-studio/usage-limit.js';
+export {
+  devRateLimitKey,
+  isOpenCodeStatsReading,
+} from './dev-studio/opencode-usage.js';
+export {
+  shellQuote,
+  safeVendor,
+  safeCliSessionId,
+  safeSshTarget,
+  vendorForSession,
+  localSessionIdOf,
+  externalCliIdForVendor,
+  buildInteractiveCliCommand,
+  buildAttachInfo,
+  buildShellAttachCommand,
+  buildSshAttachArgs,
+  type AttachCommandSpec,
+  type BuildAttachInput,
+} from './dev-studio/cli-attach.js';
+export {
+  SshAuthorizedKeysStore,
+  SSH_KEY_COMMENT_RE,
+  SSH_FINGERPRINT_RE,
+  validateSshKeyComment,
+  commentFromDeviceName,
+  sshKeyFingerprint,
+  parseSshEd25519PublicKey,
+  type ParsedSshEd25519Key,
+  type ManagedSshKey,
+  type SshKeyAddResult,
+  type SshKeyRemoveResult,
+} from './dev-studio/ssh-keys.js';
+export {
+  DEVNODE_API_FALLBACK_REASON,
+  DEVNODE_BROWSER_SHOW_PATH,
+  DEVNODE_CHILD_REPORT_PATH,
+  DEVNODE_CLEANUP_CHILDREN_PATH,
+  DEVNODE_WAIT_FOR_CI_PATH,
+  HubApiUnreachableError,
+  isHubUnreachableError,
+  validateHubCallbackUrl,
+  createDevNodeTokenAuth,
+  createHubApiCaller,
+  type DevApiCaller,
+  type DevApiChatMessage,
+  type DevApiChatRequest,
+  type DevApiReviewRequest,
+  type DevNodeAuth,
+} from './dev-studio/hub-api-proxy.js';
+
+// Agents & policy
+export {
+  ACP_CLI_REGISTRY,
+  ACP_VENDORS,
+  isAcpVendor,
+  acpSpecFor,
+  resolveAcpEnv,
+  resolveAcpBin,
+  isAcpInstalled,
+  installedOptionalAcpVendors,
+  type AcpCliSpec,
+} from './dev-studio/agents/acp-registry.js';
+export { AgentPool } from './dev-studio/agents/pool.js';
+export { SubsessionBroker } from './dev-studio/agents/subsession-broker.js';
+export {
+  autoVerdict,
+  commandReason,
+  confinedReason,
+  confinedReasonDetail,
+  isSecretPath,
+  insideWorkspace,
+  readOnlyToolName,
+  readOnlyCommand,
+  readOnlyPython,
+  type ApprovalMode,
+  type PolicyContext,
+  type AutoVerdict,
+} from './dev-studio/agents/policy.js';
+export { resolveClaudeBin, resolveCodexBin } from './dev-studio/invocation.js';
+
+// Lib & LLM helpers
+export { defaultExec, type Exec, type ExecOptions, type ExecResult } from './lib/exec.js';
+export { maskSecrets, maskSensitiveText } from './lib/mask.js';
+export { escapeTaskData, maskPii, stripNul, clipBytes, senderAddress } from './lib/sanitize.js';
+export { redactSecrets, redactDeep, maskParams, containsSecretShape, isSecretKey, PAGE_OUTPUT, type RedactOptions } from './lib/redact.js';
+export { ruleHits, REMOVED, type Hit, type ExtractionHints } from './lib/injection.js';
+export {
+  KRW_PER_USD,
+  CACHE_READ_MULTIPLIER,
+  CACHE_WRITE_MULTIPLIER,
+  pricePerMTok,
+  isUncachedInputVendor,
+  estimateUsd,
+  estimateKrw,
+  callEstimateKrw,
+} from './llm/price.js';
+export { llmErrorKind, type LlmErrorKind } from './llm/error-kind.js';
+export {
+  ACCOUNTS,
+  MODEL_ACCOUNTS,
+  CLAUDE_ACCOUNT_IDS,
+  defaultAccountForVendor,
+  claudeConfigDir,
+  claudeConfigDirDisplay,
+  codexSessionsDir,
+  type Account,
+  type AccountId,
+  type AccountVendor,
+} from './llm/accounts.js';
+export {
+  codexHomeDir,
+  codexSessionsDirOf,
+  codexCandidateBins,
+  isCodexBinInstalled,
+  hasCodexAuthFile,
+  hasCodexLogin,
+  resolveCodexEnabled,
+  type CodexDetectIo,
+} from './llm/codex-auth.js';
+export { fetchCodexQuota, resetCodexQuotaState, CODEX_QUOTA_TIMEOUT_MS, type CodexQuotaFetchResult } from './llm/codex-usage.js';
+export { resolveAgyBin } from './llm/agy.js';
+export {
+  fetchAgyQuota,
+  resetAgyQuotaState,
+  devRateLimitFromAgyReading,
+  deriveEstimatedAgyWindows,
+  hasAgyCredentials,
+  parseAgyUsageStdout,
+  type AgyQuotaFetchResult,
+  type AgyUsageReading,
+  type AgyUsageBucket,
+  type AgyUsageWindow,
+} from './llm/agy-usage.js';
+export {
+  API_VENDORS,
+  DEEPSEEK_SECRET,
+  KIMI_SECRET,
+  DEEPSEEK_BASE_URL,
+  KIMI_BASE_URL,
+  isApiVendor,
+  apiVendorSecret,
+  clearProviderKeyCache,
+  createProviderKeyResolver,
+  resolveApiBaseUrl,
+  validateHttpsBaseUrl,
+  extractOpenAiUsage,
+  runOpenAiCompat,
+  type ApiVendorMeta,
+  type OpenAiUsageRaw,
+  type ExtractedApiUsage,
+  type OpenAiCompatDeps,
+} from './llm/openai-compat.js';
+export { extractStructuredJson } from './llm/gemini.js';
+export type { ApiVendor, Company, Tier, Sampling, ModelSpec, LlmRequest, AdapterOutput, LlmResult } from './llm/types.js';

@@ -1,0 +1,307 @@
+import Foundation
+
+/// Where the app is paired and with which device token. Stored in the shared keychain.
+public struct ServerConfig: Codable, Hashable, Sendable {
+    public var baseURL: URL
+    public var token: String
+    public var deviceId: String
+    public var deviceName: String
+    public var pairedAt: Date
+    /// Cloudflare Access service token, when the server is reached through the Cloudflare tunnel (`ci`/`cs` in the pair link).
+    public var accessClientId: String?
+    public var accessClientSecret: String?
+    public init(baseURL: URL, token: String, deviceId: String, deviceName: String, pairedAt: Date = .now, accessClientId: String? = nil, accessClientSecret: String? = nil) {
+        self.baseURL = baseURL; self.token = token; self.deviceId = deviceId; self.deviceName = deviceName; self.pairedAt = pairedAt
+        self.accessClientId = accessClientId; self.accessClientSecret = accessClientSecret
+    }
+
+    /// Adds the Cloudflare Access headers when this server needs them.
+    public func applyAccess(to r: inout URLRequest) {
+        if let id = accessClientId, let secret = accessClientSecret, !id.isEmpty, !secret.isEmpty {
+            r.setValue(id, forHTTPHeaderField: "CF-Access-Client-Id")
+            r.setValue(secret, forHTTPHeaderField: "CF-Access-Client-Secret")
+        }
+    }
+}
+
+public enum APIError: Error, LocalizedError, Equatable, Sendable {
+    case unauthorized
+    case locked(retryAfter: Int)
+    case rateLimited
+    case gone
+    case notFound
+    case server(status: Int, code: String?, message: String?)
+    case offline
+    case decoding(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unauthorized: "연결이 끊겼어요. 다시 연결해 주세요."
+        case .locked(let s): "잠시 잠겼어요. \(max(1, s / 60))분 뒤에 다시 해 주세요."
+        case .rateLimited: "요청이 많아요. 잠시 뒤에 다시 해 주세요."
+        case .gone: "이미 끝난 일이에요."
+        case .notFound: "찾지 못했어요."
+        case .server(_, _, let message): message ?? "잠시 후 다시 해 주세요."
+        case .offline: "서버에 닿지 않아요. 네트워크를 확인해 주세요."
+        case .decoding: "응답을 읽지 못했어요."
+        }
+    }
+}
+
+/// The client's identity, sent on every request so the server can track which app version each device runs.
+public enum AppIdentity {
+    public static var version: String {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "\(v)(\(b))"
+    }
+    public static var marketingVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
+    public static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0" }
+    public static var commit: String? {
+        let c = Bundle.main.object(forInfoDictionaryKey: "AXGitCommit") as? String
+        return (c?.isEmpty == false && c != "$(AX_GIT_COMMIT)") ? c : nil
+    }
+    public static var platform: String {
+        #if os(macOS)
+        "macos"
+        #else
+        "ios"
+        #endif
+    }
+}
+
+public final class APIClient: Sendable {
+    public let config: ServerConfig
+    let session: URLSession
+
+    public init(config: ServerConfig, session: URLSession = .shared) {
+        self.config = config
+        self.session = session
+    }
+
+    public func url(_ path: String, query: [String: String] = [:]) -> URL {
+        var comps = URLComponents(url: config.baseURL.appending(path: "m/v1/app/" + path, directoryHint: .notDirectory), resolvingAgainstBaseURL: false)!
+        if !query.isEmpty {
+            comps.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        return comps.url!
+    }
+
+    /// Resolves a server-relative URL (`files/<id>`, `dev/attach/<id>`, with optional query/fragment)
+    /// or returns an absolute HTTP(S) URL as is. Rejects empty refs, protocol-relative `//`, and non-HTTP(S) schemes.
+    public func resolve(_ ref: String) -> URL? {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        if trimmed.hasPrefix("//") || trimmed.contains("://")
+            || lower.hasPrefix("javascript:") || lower.hasPrefix("data:")
+            || lower.hasPrefix("file:") || lower.hasPrefix("mailto:") {
+            return nil
+        }
+        let withoutLeadingSlash = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
+        let (beforeFrag, fragPart): (String, String?) = {
+            if let i = withoutLeadingSlash.firstIndex(of: "#") {
+                return (String(withoutLeadingSlash[..<i]), String(withoutLeadingSlash[withoutLeadingSlash.index(after: i)...]))
+            }
+            return (withoutLeadingSlash, nil)
+        }()
+        let (pathPart, queryPart): (String, String?) = {
+            if let i = beforeFrag.firstIndex(of: "?") {
+                return (String(beforeFrag[..<i]), String(beforeFrag[beforeFrag.index(after: i)...]))
+            }
+            return (beforeFrag, nil)
+        }()
+        guard !pathPart.isEmpty else { return nil }
+        let fullPath = pathPart.hasPrefix("m/v1/app/") ? pathPart : "m/v1/app/" + pathPart
+        let baseWithPath = config.baseURL.appending(path: fullPath, directoryHint: .notDirectory)
+        guard queryPart != nil || fragPart != nil else { return baseWithPath }
+        guard var comps = URLComponents(url: baseWithPath, resolvingAgainstBaseURL: false) else { return baseWithPath }
+        if let queryPart {
+            if let parsed = URLComponents(string: "http://x/?" + queryPart) {
+                comps.percentEncodedQuery = parsed.percentEncodedQuery
+            } else {
+                comps.query = queryPart
+            }
+        }
+        if let fragPart {
+            if let parsed = URLComponents(string: "http://x/#" + fragPart) {
+                comps.percentEncodedFragment = parsed.percentEncodedFragment
+            } else {
+                comps.fragment = fragPart
+            }
+        }
+        return comps.url
+    }
+
+    public func request(_ url: URL, method: String = "GET") -> URLRequest {
+        var r = URLRequest(url: url)
+        r.httpMethod = method
+        r.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
+        r.setValue(AppIdentity.version, forHTTPHeaderField: "X-App-Version")
+        r.setValue(AppIdentity.platform, forHTTPHeaderField: "X-App-Platform")
+        config.applyAccess(to: &r)
+        r.timeoutInterval = 30
+        return r
+    }
+
+    /// Whether `url` belongs to this server with matching host/port and non-downgraded scheme
+    /// (same scheme with matching effective port, or `http -> https` upgrade; never `https -> http` downgrade, external hosts, or hostless URLs).
+    public func isOwnURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(),
+              let baseHost = config.baseURL.host?.lowercased(),
+              !host.isEmpty,
+              host == baseHost else { return false }
+        let baseScheme = config.baseURL.scheme?.lowercased()
+        let targetScheme = url.scheme?.lowercased()
+        let defaultPort: (String?) -> Int? = { scheme in
+            switch scheme {
+            case "http": 80
+            case "https": 443
+            default: nil
+            }
+        }
+        if targetScheme == baseScheme {
+            let basePort = config.baseURL.port ?? defaultPort(baseScheme)
+            let targetPort = url.port ?? defaultPort(targetScheme)
+            return basePort == targetPort
+        }
+        if baseScheme == "http" && targetScheme == "https" {
+            let baseIsDefault = config.baseURL.port == nil || config.baseURL.port == 80
+            let targetIsDefault = url.port == nil || url.port == 443
+            return (baseIsDefault && targetIsDefault) || url.port == config.baseURL.port
+        }
+        return false
+    }
+
+    public func get<T: Decodable>(_ path: String, query: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
+        try await send(request(url(path, query: query)))
+    }
+
+    public func post<T: Decodable>(_ path: String, json: [String: JSONValue] = [:], as type: T.Type = T.self) async throws -> T {
+        var r = request(url(path), method: "POST")
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try JSONEncoder().encode(json)
+        return try await send(r)
+    }
+
+    public func upload<T: Decodable>(_ path: String, data: Data, contentType: String, fileName: String, headers: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
+        var r = request(url(path), method: "POST")
+        r.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        r.setValue(fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file", forHTTPHeaderField: "X-File-Name")
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        r.httpBody = data
+        r.timeoutInterval = 120
+        return try await send(r)
+    }
+
+    public func data(_ ref: String) async throws -> Data {
+        let r = try downloadRequest(for: ref)
+        let (data, response) = try await perform(r)
+        try check(response, data)
+        return data
+    }
+
+    /// Builds a GET request for a server-relative or external file reference, attaching device credentials
+    /// strictly when the resolved URL targets this paired server.
+    public func downloadRequest(for ref: String, timeout: TimeInterval = 300) throws -> URLRequest {
+        guard let u = resolve(ref) else { throw APIError.notFound }
+        var r = isOwnURL(u) ? request(u) : URLRequest(url: u)
+        r.timeoutInterval = timeout
+        return r
+    }
+
+    /// Validates an HTTP response using the client's standard status mapping.
+    public func validateResponse(_ response: URLResponse, data: Data = Data()) throws {
+        try check(response, data)
+    }
+
+    /// Underlying URLSession used for streaming file downloads.
+    public var urlSession: URLSession { session }
+
+    public func view<T: Decodable>(_ name: String, query: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
+        let env: ViewEnvelope<T> = try await get("views/\(name)", query: query)
+        return env.data
+    }
+
+    public func action<T: Decodable>(_ view: String, _ action: String, _ body: [String: JSONValue] = [:], as type: T.Type = T.self) async throws -> T {
+        let env: ViewEnvelope<T> = try await post("views/\(view)/\(action)", json: body)
+        return env.data
+    }
+
+    public func dictate(_ bytes: Data, contentType: String = "audio/mp4") async throws -> DictationAnswer {
+        var r = request(url("dictation"), method: "POST")
+        r.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        r.httpBody = bytes
+        r.timeoutInterval = 120
+        return try await send(r)
+    }
+
+    func perform(_ r: URLRequest) async throws -> (Data, URLResponse) {
+        do { return try await session.data(for: r) }
+        catch let e as URLError { throw Self.mapURLError(e) }
+    }
+
+    static func mapURLError(_ e: URLError) -> Error {
+        if [.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .timedOut, .networkConnectionLost, .dnsLookupFailed].contains(e.code) {
+            return APIError.offline
+        }
+        // A cancelled call (pull-to-refresh let go, screen closed) is not a failure to show: callers ignore CancellationError.
+        if e.code == .cancelled { return CancellationError() }
+        return e
+    }
+
+    func send<T: Decodable>(_ r: URLRequest) async throws -> T {
+        let (data, response) = try await perform(r)
+        try check(response, data)
+        do { return try AXJSON.decoder.decode(T.self, from: data) }
+        catch { throw APIError.decoding(String(describing: error)) }
+    }
+
+    func check(_ response: URLResponse, _ data: Data) throws {
+        try Self.mapHTTPResponse(response, data: data)
+    }
+
+    static func mapHTTPResponse(_ response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        switch http.statusCode {
+        case 200..<300: return
+        case 401:
+            // A proxy (Cloudflare Access) answers 401 with an HTML page: that is not our device token being revoked.
+            let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if type.contains("html") { throw APIError.server(status: 401, code: "proxy", message: "중간 서버가 막았어요. 네트워크(Tailscale, Cloudflare)를 확인해 주세요.") }
+            throw APIError.unauthorized
+        case 404: throw APIError.notFound
+        case 410: throw APIError.gone
+        case 423:
+            let body = try? JSONDecoder().decode(JSONValue.self, from: data)
+            throw APIError.locked(retryAfter: body?["retryAfterSec"]?.int ?? 900)
+        case 429: throw APIError.rateLimited
+        default:
+            let body = try? JSONDecoder().decode(JSONValue.self, from: data)
+            throw APIError.server(status: http.statusCode, code: body?["error"]?.string, message: body?["message"]?.string ?? body?["detail"]?.string)
+        }
+    }
+}
+
+public struct ViewEnvelope<T: Decodable>: Decodable {
+    public var data: T
+}
+
+public struct DictationAnswer: Decodable, Sendable {
+    public var text: String?
+    public var message: String?
+}
+
+public struct OKResponse: Decodable, Sendable {
+    public var ok: Bool?
+    public var seq: Int?
+    public var duplicate: Bool?
+    public var state: String?
+    public var reply: String?
+    public var answer: String?
+    public var token: String?
+    public var changed: Bool?
+}

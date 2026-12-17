@@ -1,0 +1,181 @@
+name: AXDevStudio
+options:
+  bundleIdPrefix: dev.axstudio
+  deploymentTarget:
+    iOS: "26.1"
+    macOS: "26.1"
+  createIntermediateGroups: true
+  developmentLanguage: ko
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+packages:
+  StudioCore:
+    path: Packages/StudioCore
+  # Embedded terminal emulator driven via PTY-over-WebSocket (/m/v1/app/dev/pty).
+  # SwiftTerm 1.11.2: no build-tool plugin and no Metal shaders.
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.11.2
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: $(AX_TEAM_ID)
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: $(AX_MARKETING_VERSION)
+    CURRENT_PROJECT_VERSION: $(AX_BUILD)
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+targets:
+  AXDevStudioiOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Apps/Shared
+      - path: Apps/iOS
+    dependencies:
+      - package: StudioCore
+      - package: SwiftTerm
+      - sdk: AVKit.framework
+      - target: AXDevStudioWidgets
+        embed: true
+    entitlements:
+      path: Apps/iOS/AXStudioiOS.entitlements
+      properties:
+        aps-environment: development
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)dev.axstudio.shared
+        com.apple.security.application-groups:
+          - group.dev.axstudio
+    info:
+      path: Apps/iOS/Info.plist
+      properties:
+        CFBundleDisplayName: $(AX_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        AXGitCommit: $(AX_GIT_COMMIT)
+        AXKeychainGroup: $(AppIdentifierPrefix)dev.axstudio.shared
+        AXAppGroup: group.dev.axstudio
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        UIBackgroundModes: [remote-notification, fetch]
+        BGTaskSchedulerPermittedIdentifiers: [dev.axstudio.app.refresh]
+        NSCameraUsageDescription: 연결 QR 코드를 스캔하거나 개발 세션에 첨부할 사진을 찍기 위해 카메라를 사용합니다.
+        NSPhotoLibraryUsageDescription: 개발 세션과 라떼 대화에 첨부할 스크린샷이나 이미지를 선택하기 위해 사진 보관함을 사용합니다.
+        NSPhotoLibraryAddUsageDescription: 세션에서 받은 이미지를 사진 보관함에 저장하기 위해 사용합니다.
+        NSLocalNetworkUsageDescription: 같은 로컬 네트워크의 Mac 데몬에 연결하기 위해 사용합니다.
+        NSMicrophoneUsageDescription: 개발 세션과 라떼 컨트롤 타워에서 음성으로 프롬프트를 입력하기 위해 마이크를 사용합니다.
+        NSSpeechRecognitionUsageDescription: 음성 입력을 기기 내에서 텍스트로 변환하기 위해 음성 인식을 사용합니다.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSUserActivityTypes: [dev.axstudio.dev, dev.axstudio.latte]
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.axstudio.app
+            CFBundleURLSchemes: [axstudio]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(AX_BUNDLE_ID)
+        PRODUCT_NAME: AXDevStudio
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  AXDevStudioWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Apps/Widgets
+      - path: Apps/Shared/Assets.xcassets
+      - path: Apps/Shared/Common/AgentLogo.swift
+      - path: Apps/Shared/Common/Intents.swift
+    dependencies:
+      - package: StudioCore
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ActivityKit.framework
+    entitlements:
+      path: Apps/Widgets/AXStudioWidgets.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)dev.axstudio.shared
+        com.apple.security.application-groups:
+          - group.dev.axstudio
+    info:
+      path: Apps/Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: AX DevStudio 위젯
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        AXKeychainGroup: $(AppIdentifierPrefix)dev.axstudio.shared
+        AXAppGroup: group.dev.axstudio
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(AX_BUNDLE_ID).widget
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  AXDevStudioMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Apps/Shared
+      - path: Apps/macOS
+    dependencies:
+      - package: StudioCore
+      - package: SwiftTerm
+      - sdk: AVKit.framework
+    entitlements:
+      path: Apps/macOS/AXStudioMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+        com.apple.security.files.user-selected.read-write: true
+        com.apple.security.files.downloads.read-write: true
+        com.apple.security.files.bookmarks.app-scope: true
+        com.apple.security.device.audio-input: true
+    info:
+      path: Apps/macOS/Info.plist
+      properties:
+        CFBundleDisplayName: $(AX_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        AXGitCommit: $(AX_GIT_COMMIT)
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSMicrophoneUsageDescription: 개발 세션과 라떼 컨트롤 타워에서 음성으로 프롬프트를 입력하기 위해 마이크를 사용합니다.
+        NSSpeechRecognitionUsageDescription: 음성 입력을 기기 내에서 텍스트로 변환하기 위해 음성 인식을 사용합니다.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSUserActivityTypes: [dev.axstudio.dev, dev.axstudio.latte]
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.axstudio.mac
+            CFBundleURLSchemes: [axstudio]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(AX_MAC_BUNDLE_ID)
+        PRODUCT_NAME: AXDevStudio
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+schemes:
+  AXDevStudioiOS:
+    build:
+      targets:
+        AXDevStudioiOS: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  AXDevStudioMac:
+    build:
+      targets:
+        AXDevStudioMac: all
+    run:
+      config: Debug
+    archive:
+      config: Release

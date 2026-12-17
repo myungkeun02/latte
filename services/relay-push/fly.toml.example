@@ -1,0 +1,53 @@
+# Fly.io deployment template for @ax-devstudio/relay-push
+# Copy to fly.toml, update `app` and `RELAY_BASE_DOMAIN`, then run:
+#   fly secrets set APNS_TEAM_ID=... APNS_KEY_ID=... APNS_KEY_PEM="$(cat AuthKey_XXXX.p8)"
+#   fly deploy --config services/relay-push/fly.toml --dockerfile services/relay-push/Dockerfile .
+#
+# Wildcard TLS for per-machine subdomains:
+#   fly certs add relay.your-domain.com
+#   fly certs add '*.relay.your-domain.com'
+
+app = "ax-devstudio-relay"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "services/relay-push/Dockerfile"
+
+[env]
+  NODE_ENV = "production"
+  RELAY_HOST = "0.0.0.0"
+  RELAY_PORT = "8787"
+  RELAY_BASE_DOMAIN = "relay.axstudio.dev"
+  RELAY_PUBLIC_SCHEME = "https"
+  RELAY_TRUST_PROXY = "true"
+  RELAY_FORCE_HTTPS_PROTO = "true"
+  RELAY_ALLOW_OPEN_REGISTRATION = "true"
+  RELAY_STATE_PATH = "/data/machines.json"
+  APNS_BUNDLE_ID = "dev.axstudio.app"
+
+[mounts]
+  source = "relay_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    type = "connections"
+    hard_limit = 2000
+    soft_limit = 1500
+
+[[http_service.checks]]
+  interval = "15s"
+  timeout = "5s"
+  grace_period = "10s"
+  method = "GET"
+  path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
