@@ -93,7 +93,7 @@ struct InboxView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("\(total)건이 답을 기다려요").font(.title2.weight(.bold))
             GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
+                TodoFlow(spacing: 8, lineSpacing: 8) {
                     if permissions > 0 { chip("권한 \(permissions)", "hand.raised.fill", .orange) }
                     if asks > 0 { chip("질문 \(asks)", "questionmark.bubble.fill", .teal) }
                     if cards > 0 { chip("결정 \(cards)", "sparkles", .indigo) }
@@ -254,7 +254,7 @@ private struct InboxPermissionRow: View {
     var body: some View {
         InboxCard(tint: .orange) {
             InboxItemHeader(item: item)
-            HStack(spacing: 6) {
+            TodoFlow(spacing: 6, lineSpacing: 6) {
                 if let ref = item.refId {
                     Button("허용") { decide(ref, "allow") }
                         .buttonStyle(.glassProminent).tint(.orange)
@@ -263,7 +263,6 @@ private struct InboxPermissionRow: View {
                     Button("거절", role: .destructive) { decide(ref, "deny") }
                         .buttonStyle(.glass)
                 }
-                Spacer(minLength: 4)
                 InboxOpenSessionButton(sessionId: item.sessionId)
             }
             .controlSize(.small)

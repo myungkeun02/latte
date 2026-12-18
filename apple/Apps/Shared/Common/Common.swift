@@ -275,12 +275,51 @@ extension PlatformImage {
     func jpegData(maxSide: CGFloat = 2048, quality: CGFloat = 0.82) -> Data? {
         #if os(iOS)
         let s = size
-        let scale = min(1, maxSide / max(s.width, s.height))
-        let target = CGSize(width: s.width * scale, height: s.height * scale)
+        let maxDim = max(s.width, s.height)
+        guard maxDim > 0 else { return nil }
+        let scale = min(1, maxSide / maxDim)
+        let target = CGSize(width: max(1, (s.width * scale).rounded()), height: max(1, (s.height * scale).rounded()))
         let r = UIGraphicsImageRenderer(size: target, format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
         return r.image { _ in draw(in: CGRect(origin: .zero, size: target)) }.jpegData(compressionQuality: quality)
         #else
-        guard let tiff = tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        var proposed = NSRect(origin: .zero, size: size)
+        guard let cg = cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+            guard let tiff = tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
+        }
+        let w = CGFloat(cg.width)
+        let h = CGFloat(cg.height)
+        let maxDim = max(w, h)
+        guard maxDim > 0 else { return nil }
+        let scale = min(1, maxSide / maxDim)
+        if scale >= 1 {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
+        }
+        let targetW = max(1, Int((w * scale).rounded()))
+        let targetH = max(1, Int((h * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetW,
+            pixelsHigh: targetH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let gc = NSGraphicsContext(bitmapImageRep: rep) else {
+            return NSBitmapImageRep(cgImage: cg).representation(using: .jpeg, properties: [.compressionFactor: quality])
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gc
+        gc.imageInterpolation = .high
+        let ctx = gc.cgContext
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        gc.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .jpeg, properties: [.compressionFactor: quality])
         #endif
     }

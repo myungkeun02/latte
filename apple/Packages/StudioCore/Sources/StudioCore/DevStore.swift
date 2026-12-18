@@ -86,6 +86,7 @@ public final class DevStore {
     public static let maxCachedDraftSessions = 20
 
     @ObservationIgnored private var listStream: Task<Void, Never>?
+    @ObservationIgnored private var listStreamId: UUID?
     @ObservationIgnored private var usageRefreshTask: Task<Void, Never>?
     @ObservationIgnored var lastUsageRefreshAt: Date = .distantPast
     /// Timestamp of the last *successful* 7d `usageSnapshot` update (kept separate from `lastUsageRefreshAt` request throttling).
@@ -132,6 +133,7 @@ public final class DevStore {
     /// Invalidated by newer snapshots, live events and stopFollowing while a summary is in flight.
     @ObservationIgnored private var summaryRequests: [String: UUID] = [:]
     @ObservationIgnored private var sessionStreams: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var sessionStreamIds: [String: UUID] = [:]
     /// Monotonically incremented on every `disconnect()` (never reset) so in-flight loads from a prior server cannot overwrite a new connection.
     @ObservationIgnored private var connectionGen = 0
     /// Monotonically increasing request sequence (never reset) so cleared per-key maps never reuse sequence numbers across reconnects.
@@ -148,6 +150,7 @@ public final class DevStore {
         return requestSeq
     }
     @ObservationIgnored public var onSessionsChanged: (([DevSession]) -> Void)?
+    @ObservationIgnored public var onSessionDone: ((DevSession) -> Void)?
     @ObservationIgnored var client: () -> APIClient?
     @ObservationIgnored private let diskCacheURL: URL?
     @ObservationIgnored private let annotationsStoreURL: URL?
@@ -520,7 +523,7 @@ public final class DevStore {
             if let diskCacheURL, query.isEmpty && sourceFilter == nil && hostFilter == nil && !showHidden { try? data.write(to: diskCacheURL, options: .atomic) }
             error = nil
             loadedOnce = true
-            if listStream == nil { listStream = Task { [weak self] in await self?.runListStream() } }
+            if listStream == nil { startListStream() }
             if usageRefreshTask == nil { usageRefreshTask = Task { [weak self] in await self?.runUsageRefreshLoop() } }
         } catch is CancellationError {
         } catch {
@@ -705,11 +708,31 @@ public final class DevStore {
         }
     }
 
-    @ObservationIgnored var listRetryDelay: Duration = .seconds(3)
-    @ObservationIgnored var sessionRetryDelay: Duration = .seconds(2)
+    @ObservationIgnored var listRetryDelay: Duration = .seconds(1)
+    @ObservationIgnored var sessionRetryDelay: Duration = .seconds(1)
     @ObservationIgnored var v1PollDelay: Duration? = nil
 
+    private static func jitteredDelay(_ delay: Duration) -> Duration {
+        let secs = Double(delay.components.seconds) + Double(delay.components.attoseconds) / 1e18
+        guard secs > 0 else { return delay }
+        return .seconds(secs * Double.random(in: 0.8...1.2))
+    }
+
+    private static func doubledDelay(_ delay: Duration, cap: Duration) -> Duration {
+        let secs = Double(delay.components.seconds) + Double(delay.components.attoseconds) / 1e18
+        let capSecs = Double(cap.components.seconds) + Double(cap.components.attoseconds) / 1e18
+        return .seconds(min(secs * 2, capSecs))
+    }
+
+    private func startListStream() {
+        listStream?.cancel()
+        let taskId = UUID()
+        listStreamId = taskId
+        listStream = Task { [weak self] in await self?.runListStream(id: taskId) }
+    }
+
     func stopListStream() {
+        listStreamId = nil
         listStream?.cancel()
         listStream = nil
         usageRefreshTask?.cancel()
@@ -792,8 +815,17 @@ public final class DevStore {
         onSessionsChanged?(sessions)
     }
 
-    private func runListStream() async {
+    private func runListStream(id taskId: UUID) async {
+        defer {
+            if listStreamId == taskId {
+                listStream = nil
+                listStreamId = nil
+            }
+        }
         var reconnected = false
+        let baseDelay = listRetryDelay
+        let maxDelay = max(baseDelay, .seconds(30))
+        var delay = baseDelay
         while !Task.isCancelled {
             guard let client = client() else { return }
             if reconnected {
@@ -802,21 +834,36 @@ public final class DevStore {
                 await loadOpenAsks(host: hostFilter)
             }
             do {
-                for try await m in SSE.stream(client.request(client.url("dev/stream")), session: client.session) {
+                for try await m in SSE.stream(client.request(client.url("dev/stream")), session: client.session, announceOpen: true) {
+                    if m.event == SSE.openEvent {
+                        delay = baseDelay
+                        continue
+                    }
                     guard let ev = DevStreamEvent.parse(m) else { continue }
                     switch ev {
-                    case .session(let s): upsert(s)
+                    case .session(let s):
+                        let wasBusy = sessions.first(where: { $0.id == s.id })?.isActivelyBusy() ?? false
+                        upsert(s)
+                        if wasBusy && !s.isActivelyBusy() && (s.status == "idle" || s.status == "done" || s.status == "error") {
+                            onSessionDone?(s)
+                        }
                     case .status(let id, let st):
                         summaryRequests[id] = nil
                         let active = (st == "running" || st == "reviewing")
+                        var finishedSession: DevSession?
                         if let i = sessions.firstIndex(where: { $0.id == id }) {
+                            let wasBusy = sessions[i].isActivelyBusy()
                             sessions[i].status = st
                             if !active { sessions[i].statusNote = nil }
+                            if wasBusy && !active && (st == "idle" || st == "done" || st == "error") {
+                                finishedSession = sessions[i]
+                            }
                             publish()
                         }
                         details[id]?.status = st
                         reconcileTerminalStatus(id, status: st)
                         if !active { details[id]?.statusNote = nil }
+                        if let finishedSession { onSessionDone?(finishedSession) }
                     case .collab(let id, let c):
                         summaryRequests[id] = nil
                         if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].collab = c; publish() }
@@ -826,14 +873,20 @@ public final class DevStore {
                     default: break
                     }
                 }
+            } catch APIError.unauthorized {
+                return
+            } catch is CancellationError {
+                return
             } catch APIError.notFound {
                 // v1 server: no stream. Poll the list while something runs (without flipping `reconnected`, which would double-reload and hit v2 attention).
                 try? await Task.sleep(for: v1PollDelay ?? .seconds(running.isEmpty ? 30 : 4))
                 await reloadQuietly()
                 continue
             } catch {}
+            if Task.isCancelled { return }
             reconnected = true
-            try? await Task.sleep(for: listRetryDelay)
+            try? await Task.sleep(for: Self.jitteredDelay(delay))
+            delay = Self.doubledDelay(delay, cap: maxDelay)
         }
     }
 
@@ -1108,6 +1161,7 @@ public final class DevStore {
 
     func stopFollowing(_ id: String) {
         summaryRequests[id] = nil
+        sessionStreamIds[id] = nil
         sessionStreams[id]?.cancel()
         sessionStreams[id] = nil
     }
@@ -1123,7 +1177,9 @@ public final class DevStore {
     func follow(_ id: String, reconnecting: Bool = false) {
         guard sessionStreams[id] == nil else { return }
         if !openedOrder.contains(id) { touchOpened(id); trimLive(keeping: id) }
-        sessionStreams[id] = Task { [weak self] in await self?.runSessionStream(id, reconnecting: reconnecting) }
+        let taskId = UUID()
+        sessionStreamIds[id] = taskId
+        sessionStreams[id] = Task { [weak self] in await self?.runSessionStream(id, taskId: taskId, reconnecting: reconnecting) }
     }
 
     /// Chooses the newest cursor between the last applied SSE event id and the latest snapshot `streamSeq`.
@@ -1152,12 +1208,20 @@ public final class DevStore {
         return resetId
     }
 
-    private func runSessionStream(_ id: String, reconnecting: Bool = false) async {
+    private func runSessionStream(_ id: String, taskId: UUID, reconnecting: Bool = false) async {
         // a stream that ended on its own must not look alive to open() (it would skip the refresh)
-        defer { if Task.isCancelled == false { sessionStreams[id] = nil } }
+        defer {
+            if sessionStreamIds[id] == taskId {
+                sessionStreams[id] = nil
+                sessionStreamIds[id] = nil
+            }
+        }
         // Resume strictly at the latest known sequence so reconnects and re-opens never replay or duplicate deltas.
         var lastId: String? = resolvedLastEventId(for: id)
         var reconnect = reconnecting
+        let baseDelay = sessionRetryDelay
+        let maxDelay = max(baseDelay, .seconds(30))
+        var delay = baseDelay
         while !Task.isCancelled {
             guard let client = client() else { return }
             // the stream dropped (server restart, network, foreground resume): what changed meanwhile is not replayed, read it again
@@ -1182,8 +1246,12 @@ public final class DevStore {
             var r = client.request(client.url("dev/stream", query: ["session": id]))
             if let lastId { r.setValue(lastId, forHTTPHeaderField: "Last-Event-ID") }
             do {
-                for try await m in SSE.stream(r, session: client.session) {
+                for try await m in SSE.stream(r, session: client.session, announceOpen: true) {
                     guard !Task.isCancelled else { return }
+                    if m.event == SSE.openEvent {
+                        delay = baseDelay
+                        continue
+                    }
                     if let eid = m.id {
                         lastId = eid
                         lastEventIds[id] = eid
@@ -1192,6 +1260,10 @@ public final class DevStore {
                     guard let ev = DevStreamEvent.parse(m) else { continue }
                     apply(ev, to: id)
                 }
+            } catch APIError.unauthorized {
+                return
+            } catch is CancellationError {
+                return
             } catch APIError.notFound {
                 // v1: poll the detail while it runs.
                 while !Task.isCancelled {
@@ -1207,7 +1279,9 @@ public final class DevStore {
                 }
                 return
             } catch {}
-            try? await Task.sleep(for: sessionRetryDelay)
+            if Task.isCancelled { return }
+            try? await Task.sleep(for: Self.jitteredDelay(delay))
+            delay = Self.doubledDelay(delay, cap: maxDelay)
         }
     }
 
@@ -2387,9 +2461,11 @@ public final class DevStore {
     public func reconnectOnForeground() async {
         reconnectGen += 1
         let gen = reconnectGen
+        listStreamId = nil
         listStream?.cancel()
         listStream = nil
         for id in Array(sessionStreams.keys) {
+            sessionStreamIds[id] = nil
             sessionStreams[id]?.cancel()
             sessionStreams[id] = nil
         }
@@ -2397,7 +2473,7 @@ public final class DevStore {
         guard gen == reconnectGen else { return }
         // Even if the first reload fails while Tailscale wakes up, always re-arm the reconnecting list SSE & usage loop.
         if listStream == nil, client() != nil {
-            listStream = Task { [weak self] in await self?.runListStream() }
+            startListStream()
         }
         if usageRefreshTask == nil, client() != nil {
             usageRefreshTask = Task { [weak self] in await self?.runUsageRefreshLoop() }

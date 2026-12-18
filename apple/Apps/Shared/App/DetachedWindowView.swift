@@ -165,6 +165,7 @@ struct DetachedWindowView: View {
         }
         .sheet(isPresented: Binding(get: { router.showPairing }, set: { router.showPairing = $0 })) {
             PairView(initial: pairLink)
+                .environment(router)
         }
         #if !os(macOS)
         .sheet(

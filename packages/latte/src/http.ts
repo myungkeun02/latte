@@ -23,7 +23,7 @@ import {
   MAX_LATTE_ATTACH_BYTES,
   type LatteService,
 } from './service.js';
-import type { AppEvent, CardAnswerBody, MessageAttachment } from './types.js';
+import type { CardAnswerBody, MessageAttachment } from './types.js';
 
 export interface LatteHttpHandlerOptions {
   /** Base URL prefix (default: `'/m/v1/app'`). */
@@ -158,11 +158,6 @@ async function readJsonBody(
   }
 }
 
-function writeSseEvent(res: http.ServerResponse, ev: AppEvent): void {
-  if (res.writableEnded || res.destroyed) return;
-  res.write(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-}
-
 function parseCardBody(v: Record<string, unknown>): CardAnswerBody | null {
   const remember = typeof v.remember === 'boolean' ? v.remember : undefined;
   if (
@@ -241,38 +236,73 @@ export function createLatteHttpHandler(
       const afterSeq =
         rawLastId !== undefined && /^\d+$/.test(rawLastId.trim()) ? Number(rawLastId.trim()) : undefined;
 
+      req.socket?.setNoDelay?.(true);
+      req.socket?.setKeepAlive?.(true, 15_000);
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
+        'cache-control': 'no-cache, no-store, no-transform',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
       });
-      res.write(': open\n\n');
+      res.flushHeaders?.();
+
+      let closed = false;
+      let keepalive: ReturnType<typeof setInterval> | undefined;
+      let unsub: () => void = () => undefined;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (keepalive) {
+          clearInterval(keepalive);
+          keepalive = undefined;
+        }
+        unsub();
+      };
+      const safeWriteRaw = (chunk: string): boolean => {
+        if (closed || res.writableEnded || res.destroyed) {
+          cleanup();
+          return false;
+        }
+        try {
+          res.write(chunk);
+          return true;
+        } catch {
+          cleanup();
+          try {
+            res.destroy();
+          } catch {
+            /* ignore */
+          }
+          return false;
+        }
+      };
+
+      req.on('close', cleanup);
+      res.on('close', cleanup);
+      res.on('error', cleanup);
+
+      if (!safeWriteRaw(': open\n\n')) {
+        return true;
+      }
 
       // Replay missed events when Last-Event-ID / ?after= is supplied
       if (afterSeq !== undefined) {
         const missed = service.store.listEvents({ afterSeq, limit: 200 });
         for (const ev of missed) {
-          writeSseEvent(res, ev);
+          if (!safeWriteRaw(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)) {
+            return true;
+          }
         }
       }
 
-      const unsub = service.store.subscribe((ev) => {
-        writeSseEvent(res, ev);
+      unsub = service.store.subscribe((ev) => {
+        safeWriteRaw(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
       });
 
-      const keepalive = setInterval(() => {
-        if (res.writableEnded || res.destroyed) return;
-        res.write(': keepalive\n\n');
+      keepalive = setInterval(() => {
+        safeWriteRaw(': keepalive\n\n');
       }, keepaliveMs);
       keepalive.unref?.();
-
-      const cleanup = () => {
-        clearInterval(keepalive);
-        unsub();
-      };
-      req.on('close', cleanup);
-      res.on('close', cleanup);
       return true;
     }
 

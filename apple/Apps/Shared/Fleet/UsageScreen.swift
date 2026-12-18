@@ -1,6 +1,9 @@
 import SwiftUI
 import Charts
 import StudioCore
+#if os(macOS)
+import AppKit
+#endif
 
 /// 사용량과 한도: unified LLM + Dev Studio token/cost dashboard, subscription 5h/7d limit forecasts,
 /// burn rate, anomaly warnings, and per-provider / account / model / bot / session / task breakdowns.
@@ -14,6 +17,9 @@ struct UsageScreen: View {
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @AppStorage("ax.usage.period") private var period = "day"
     @AppStorage("ax.usage.detailsExpanded") private var detailsExpanded = false
     /// Optional dismiss action when presented as a sheet (e.g. from Dev tab on Mac/iPad).
@@ -981,6 +987,10 @@ struct UsageScreen: View {
         }) { sid in
             if isSheet { dismiss() }
             router.open(dev: sid)
+            #if os(macOS)
+            openWindow(id: "main")
+            NSApp.activate()
+            #endif
         }
     }
 

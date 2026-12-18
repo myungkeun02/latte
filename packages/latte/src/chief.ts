@@ -76,7 +76,58 @@ const PLANNER_JSON_SCHEMA: Record<string, unknown> = {
       },
     },
     reply: { type: 'string' },
-    rich: { type: ['object', 'null'] },
+    rich: {
+      type: ['object', 'null'],
+      properties: {
+        ack: { type: ['string', 'null'] },
+        summary: { type: 'string' },
+        sections: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              heading: { type: 'string' },
+              body: { type: 'string' },
+            },
+            required: ['heading', 'body'],
+          },
+        },
+        card: {
+          type: ['object', 'null'],
+          properties: {
+            kind: { type: 'string', enum: ['timeline', 'comparison', 'checklist'] },
+            title: { type: 'string' },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  detail: { type: 'string' },
+                  date: { type: ['string', 'null'] },
+                },
+                required: ['label', 'detail'],
+              },
+            },
+          },
+          required: ['kind', 'title', 'items'],
+        },
+        followup: { type: ['string', 'null'] },
+        choices: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              label: { type: 'string' },
+            },
+            required: ['id', 'label'],
+          },
+        },
+        nextActions: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['summary'],
+    },
     question: {
       type: ['object', 'null'],
       properties: {
@@ -135,16 +186,191 @@ Core Rules:
 5. OUTPUT FORMAT: Return strictly valid JSON matching the planner schema. When calling tools, populate \`tool_calls\` and keep \`reply\` empty or brief; after observing tool results, set \`tool_calls: []\` and write the final \`reply\` (or \`rich\`).
 `.trim();
 
-function parsePlannerResponse(rawText: string, parsedJson?: unknown): PlannerOutput {
-  const candidate = parsedJson ?? extractJsonFromText(rawText);
-  if (candidate && typeof candidate === 'object') {
-    const result = PlannerOutputSchema.safeParse(candidate);
-    if (result.success) return result.data;
+function clipStr(v: unknown, max: number): string {
+  if (typeof v !== 'string') return '';
+  const t = v.trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+function normalizeRichCandidate(raw: unknown): RichReply | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const summary = clipStr(r.summary ?? r.text ?? r.reply, 2000);
+  if (!summary) return undefined;
+
+  const rawSections = Array.isArray(r.sections) ? r.sections : [];
+  const sections: { heading: string; body: string }[] = [];
+  for (const s of rawSections) {
+    if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+    const rec = s as Record<string, unknown>;
+    const heading = clipStr(rec.heading ?? rec.title, 80);
+    let body = '';
+    if (typeof rec.body === 'string' && rec.body.trim()) {
+      body = clipStr(rec.body, 2000);
+    } else if (Array.isArray(rec.items)) {
+      const bullets = rec.items
+        .map((it) => (typeof it === 'string' ? it.trim() : ''))
+        .filter(Boolean)
+        .map((it) => (it.startsWith('- ') ? it : `- ${it}`))
+        .join('\n');
+      body = clipStr(bullets, 2000);
+    }
+    if (heading && body) sections.push({ heading, body });
+    if (sections.length >= 4) break;
   }
-  // Plain text fallback when an LLM responds directly without JSON wrapping
+
+  let card: RichReply['card'] = null;
+  if (r.card && typeof r.card === 'object' && !Array.isArray(r.card)) {
+    const c = r.card as Record<string, unknown>;
+    const rawKind = typeof c.kind === 'string' ? c.kind : typeof c.type === 'string' ? c.type : '';
+    const kind =
+      rawKind === 'timeline' || rawKind === 'comparison' || rawKind === 'checklist'
+        ? rawKind
+        : 'checklist';
+    const title = clipStr(c.title, 120);
+    const rawItems = Array.isArray(c.items) ? c.items : [];
+    const items: { label: string; detail: string; date?: string | null }[] = [];
+    for (const it of rawItems) {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+      const item = it as Record<string, unknown>;
+      const rawLabel = clipStr(item.label ?? item.title, 96);
+      if (!rawLabel) continue;
+      const donePrefix = typeof item.done === 'boolean' ? (item.done ? '✓ ' : '○ ') : '';
+      const label = clipStr(`${donePrefix}${rawLabel}`, 100);
+      const detail = clipStr(item.detail ?? item.note ?? item.description ?? '', 320);
+      const date = typeof item.date === 'string' && item.date.trim() ? clipStr(item.date, 32) : undefined;
+      items.push({ label, detail, ...(date ? { date } : {}) });
+      if (items.length >= 12) break;
+    }
+    if (title && items.length > 0) {
+      card = { kind, title, items };
+    }
+  }
+
+  const rawChoices = Array.isArray(r.choices) ? r.choices : [];
+  const choices = rawChoices
+    .map((c, idx) => {
+      if (typeof c === 'string' && c.trim()) {
+        return { id: `c${idx + 1}`, label: clipStr(c, 60) };
+      }
+      if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+      const rec = c as Record<string, unknown>;
+      const id = clipStr(rec.id ?? `c${idx + 1}`, 64);
+      const label = clipStr(rec.label ?? rec.title, 60);
+      return id && label ? { id, label } : null;
+    })
+    .filter((c): c is { id: string; label: string } => c !== null)
+    .slice(0, 5);
+
+  const rawActions = Array.isArray(r.nextActions)
+    ? r.nextActions
+    : Array.isArray(r.next_actions)
+      ? r.next_actions
+      : [];
+  const nextActions = rawActions
+    .map((a) => clipStr(a, 50))
+    .filter(Boolean)
+    .slice(0, 4);
+
+  const ack = clipStr(r.ack, 120) || null;
+  const followup = clipStr(r.followup, 300) || null;
+
+  const parsed = RichReplySchema.safeParse({
+    ack,
+    summary,
+    sections,
+    card,
+    followup,
+    choices,
+    nextActions,
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+function normalizePlannerCandidate(candidate: Record<string, unknown>): PlannerOutput {
+  const rawTools = Array.isArray(candidate.tool_calls) ? candidate.tool_calls : [];
+  const tool_calls: PlannerOutput['tool_calls'] = [];
+  for (const tc of rawTools) {
+    if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
+    const rec = tc as Record<string, unknown>;
+    const tool = typeof rec.tool === 'string' ? rec.tool.trim() : '';
+    if (!tool) continue;
+    const args =
+      rec.args && typeof rec.args === 'object' && !Array.isArray(rec.args)
+        ? (rec.args as Record<string, unknown>)
+        : {};
+    tool_calls.push({ tool, args });
+    if (tool_calls.length >= 6) break;
+  }
+
+  const rich = normalizeRichCandidate(candidate.rich);
+  const reply = typeof candidate.reply === 'string' ? candidate.reply.trim() : '';
+
+  let question: PlannerOutput['question'] = null;
+  if (candidate.question && typeof candidate.question === 'object' && !Array.isArray(candidate.question)) {
+    const q = candidate.question as Record<string, unknown>;
+    const text = typeof q.text === 'string' ? q.text.trim() : '';
+    if (text) {
+      const options = Array.isArray(q.options)
+        ? q.options
+            .map((o) => (typeof o === 'string' ? o.trim() : ''))
+            .filter(Boolean)
+            .slice(0, 5)
+        : undefined;
+      question = { text, ...(options?.length ? { options } : {}) };
+    }
+  }
+
+  const rawNext = Array.isArray(candidate.next_actions)
+    ? candidate.next_actions
+    : Array.isArray(candidate.nextActions)
+      ? candidate.nextActions
+      : [];
+  const next_actions = rawNext
+    .map((a) => clipStr(a, 50))
+    .filter(Boolean)
+    .slice(0, 4);
+
+  return {
+    ...(typeof candidate.thought === 'string' ? { thought: candidate.thought } : {}),
+    tool_calls,
+    reply: reply || rich?.summary || '',
+    ...(rich ? { rich } : {}),
+    ...(question ? { question } : {}),
+    next_actions,
+  };
+}
+
+export function extractFallbackReplyFromBrokenJson(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').trim();
+  if (!trimmed.startsWith('{') || !/"(?:thought|tool_calls|reply|rich)"\s*:/.test(trimmed)) {
+    return null;
+  }
+  for (const key of ['reply', 'summary']) {
+    const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(trimmed);
+    if (m?.[1]?.trim()) {
+      try {
+        return JSON.parse(`"${m[1]}"`) as string;
+      } catch {
+        return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
+      }
+    }
+  }
+  return '현재 상태를 확인했지만 응답 형식을 정리하는 중 오류가 발생했어요. 다시 한 번 말씀해 주세요.';
+}
+
+export function parsePlannerResponse(rawText: string, parsedJson?: unknown): PlannerOutput {
+  const candidate = parsedJson ?? extractJsonFromText(rawText);
+  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const strict = PlannerOutputSchema.safeParse(candidate);
+    if (strict.success) return strict.data;
+    return normalizePlannerCandidate(candidate as Record<string, unknown>);
+  }
+  // Never leak raw planner JSON blobs (`{"thought":...,"tool_calls":...}`) into user chat bubbles.
+  const salvaged = extractFallbackReplyFromBrokenJson(rawText);
   return {
     tool_calls: [],
-    reply: rawText.trim(),
+    reply: salvaged ?? rawText.trim(),
     next_actions: [],
   };
 }

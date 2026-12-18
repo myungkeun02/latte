@@ -74,12 +74,17 @@ import { PtyWebSocketBridge } from './pty-ws.js';
 import type { LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import {
   DaemonHttpError,
+  DaemonSettingsStore,
+  isConnectionMode,
   isDeviceLocked,
   validatePairingBaseUrl,
   type AppDeviceStore,
+  type ConnectionMode,
+  type DaemonSettings,
   type DevOrgStore,
   type LocalTelemetryStore,
 } from './storage.js';
+import { detectTailscaleStatus, type TailscaleStatus } from './tailscale.js';
 
 export const DAEMON_PROTOCOL_VERSION = 2;
 export const DEFAULT_DAEMON_PORT = 47620;
@@ -103,6 +108,10 @@ export interface DaemonServerOptions {
   devices: AppDeviceStore;
   devOrg: DevOrgStore;
   telemetry: LocalTelemetryStore;
+  /** Optional persistent daemon settings store (`<dataDir>/settings.json`, mode 0600). */
+  settings?: DaemonSettingsStore;
+  /** Optional override for Tailscale status detection (primarily for tests). */
+  detectTailscale?: (opts?: { port?: number }) => Promise<TailscaleStatus>;
   /** Optional local loopback Bearer token (for same-machine Mac app without pairing). */
   localToken?: string;
   /** Public base URL advertised in pairing exchange responses (e.g. `https://<machine>.relay.example.com`). */
@@ -119,8 +128,8 @@ export interface DaemonServerOptions {
   latteRouter?: LatteRouterHook;
   /** Returns the latest timeline sequence number (e.g. from `LatteService.store.getLatestSeq()`). */
   getLastSeq?: () => number;
-  /** Returns current outbound Cloud Relay tunnel status for `GET /m/v1/app/status`. */
-  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
+  /** Returns current outbound Cloud Relay tunnel status for `GET /m/v1/app/status` and `/settings`. */
+  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean; machineId?: string };
   /** Optional override for built-in iOS Simulator control operations (primarily for tests). */
   simulatorOps?: {
     listSimulators?: () => Promise<SimulatorListResult>;
@@ -241,6 +250,46 @@ function parsePushRegistration(
   return { token, environment: env, topic };
 }
 
+function isTailscaleCgnatIp(addr: string): boolean {
+  const parts = addr.split('.');
+  if (parts.length !== 4) return false;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
+function detectLocalLanUrl(bindHost: string, port: number): string {
+  if (
+    bindHost &&
+    bindHost !== '0.0.0.0' &&
+    bindHost !== '::' &&
+    bindHost !== '127.0.0.1' &&
+    bindHost !== 'localhost'
+  ) {
+    return `http://${bindHost}:${port}`;
+  }
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (
+          info.family === 'IPv4' &&
+          !info.internal &&
+          !info.address.startsWith('169.254.') &&
+          !isTailscaleCgnatIp(info.address)
+        ) {
+          return `http://${info.address}:${port}`;
+        }
+      }
+    }
+  } catch {
+    /* fallback */
+  }
+  const fallbackHost = bindHost === '0.0.0.0' || bindHost === '::' || !bindHost ? '127.0.0.1' : bindHost;
+  return `http://${fallbackHost}:${port}`;
+}
+
 export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   const startedAt = new Date().toISOString();
   const serverId = opts.serverId ?? randomUUID();
@@ -248,6 +297,39 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   const userHome = opts.userHome ?? os.homedir();
   const bindHost = opts.host ?? '127.0.0.1';
   let boundPort = opts.port ?? DEFAULT_DAEMON_PORT;
+
+  const settingsStore =
+    opts.settings ??
+    new DaemonSettingsStore({
+      file: path.join(path.dirname(opts.devices.file), 'settings.json'),
+      defaultRelayUrl: opts.getRelayStatus?.().relayUrl,
+    });
+  const detectTailscale =
+    opts.detectTailscale ?? ((o?: { port?: number }) => detectTailscaleStatus({ port: o?.port ?? boundPort }));
+
+  const buildSettingsPayload = async (settings: DaemonSettings) => {
+    const [tailscale] = await Promise.all([detectTailscale({ port: boundPort })]);
+    const relayStatus = opts.getRelayStatus?.();
+    const relayConfiguredUrl = relayStatus?.relayUrl ?? settings.relayUrl;
+    const relayPublicUrl = relayStatus?.relayUrl
+      ? (relayStatus.publicUrl ?? relayStatus.relayUrl)
+      : settings.relayUrl;
+    const localUrl = detectLocalLanUrl(bindHost, boundPort);
+    return {
+      settings,
+      connection: {
+        mode: settings.connectionMode,
+        relay: {
+          configured: Boolean(relayConfiguredUrl),
+          connected: Boolean(relayStatus?.connected),
+          url: relayPublicUrl ?? null,
+          machineId: relayStatus?.machineId ?? null,
+        },
+        tailscale,
+        localUrl,
+      },
+    };
+  };
 
   // Active SSE streams across dev/stream AND latte /stream, tracked by deviceId
   const activeStreams = new Set<http.ServerResponse>();
@@ -338,6 +420,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   });
 
   const openDevSse = (
+    req: http.IncomingMessage,
     res: http.ServerResponse,
     caller: DaemonCaller,
     attach: (write: (event: string, id: number | undefined, data: unknown) => void, end: () => void) => () => void,
@@ -346,56 +429,28 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       sendJson(res, 429, { ok: false, error: 'too_many_streams' });
       return;
     }
+    req.socket?.setNoDelay?.(true);
+    req.socket?.setKeepAlive?.(true, 15_000);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
+      'Cache-Control': 'no-cache, no-store, no-transform',
       Connection: 'keep-alive',
       'X-Content-Type-Options': 'nosniff',
       'X-Accel-Buffering': 'no',
     });
     res.flushHeaders();
-    try {
-      res.write(': open\n\n');
-    } catch {
-      /* client disconnected */
-    }
-    const release = trackStreamStart(caller.deviceId, res);
-    const write = (event: string, id: number | undefined, data: unknown) => {
-      if (res.writableEnded || res.destroyed) return;
-      try {
-        res.write(`event: ${event}\n${id !== undefined && id > 0 ? `id: ${id}\n` : ''}data: ${JSON.stringify(data)}\n\n`);
-      } catch {
-        /* cleaned on close */
-      }
-    };
-    let off: () => void = () => undefined;
-    const end = () => {
-      try {
-        res.end();
-      } catch {
-        /* gone */
-      }
-    };
-    try {
-      off = attach(write, end);
-    } catch {
-      end();
-    }
-    const keep = setInterval(() => {
-      if (res.writableEnded || res.destroyed) return;
-      try {
-        res.write(': keepalive\n\n');
-      } catch {
-        /* ignore */
-      }
-    }, SSE_KEEPALIVE_MS);
-    keep.unref?.();
 
+    const release = trackStreamStart(caller.deviceId, res);
+    let off: () => void = () => undefined;
+    let keep: ReturnType<typeof setInterval> | undefined;
     let done = false;
     const cleanup = () => {
       if (done) return;
       done = true;
-      clearInterval(keep);
+      if (keep) {
+        clearInterval(keep);
+        keep = undefined;
+      }
       try {
         off();
       } catch {
@@ -403,8 +458,65 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       }
       release();
     };
+    const end = () => {
+      cleanup();
+      try {
+        res.end();
+      } catch {
+        /* gone */
+      }
+    };
+    const safeWrite = (chunk: string): boolean => {
+      if (done || res.writableEnded || res.destroyed) {
+        cleanup();
+        return false;
+      }
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        try {
+          res.destroy();
+        } catch {
+          /* ignore */
+        }
+        return false;
+      }
+    };
+
     res.on('close', cleanup);
     res.on('error', cleanup);
+    req.on('close', cleanup);
+
+    if (!safeWrite(': open\n\n')) {
+      return;
+    }
+
+    const write = (event: string, id: number | undefined, data: unknown) => {
+      safeWrite(
+        `event: ${event}\n${id !== undefined && id > 0 ? `id: ${id}\n` : ''}data: ${JSON.stringify(data)}\n\n`,
+      );
+    };
+
+    try {
+      off = attach(write, end);
+    } catch {
+      end();
+      return;
+    }
+    if (done) {
+      try {
+        off();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    keep = setInterval(() => {
+      safeWrite(': keepalive\n\n');
+    }, SSE_KEEPALIVE_MS);
+    keep.unref?.();
   };
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -481,7 +593,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
     if (rest === 'capabilities') {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates', 'simulator', 'browser'];
+      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates', 'simulator', 'browser', 'settings', 'tailscale'];
       if (opts.push) features.push('push');
       if (opts.activity) features.push('liveactivity');
       if (opts.latteRouter) features.push('latte', 'latte-ask', 'latte-attachments', 'read-sync');
@@ -533,17 +645,75 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       return sendJson(res, 200, { ok: true });
     }
 
-    if (rest === 'pairing/create') {
+    if (rest === 'settings') {
+      if (method === 'GET') {
+        const current = await settingsStore.read();
+        const data = await buildSettingsPayload(current);
+        return sendJson(res, 200, { ok: true, data });
+      }
+      if (method === 'POST') {
+        const raw = await readBody(req, 16 * 1024);
+        if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+        const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
+        if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+        const updated = await settingsStore.update(parsed.value);
+        opts.telemetry.recordAudit(caller.deviceId, 'settings.update', 'daemon', {
+          connectionMode: updated.connectionMode,
+        });
+        const data = await buildSettingsPayload(updated);
+        return sendJson(res, 200, { ok: true, data });
+      }
+      return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+    }
+
+    if (rest === 'pairing/create' || rest === 'pair/create' || rest === 'pair') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       if (!caller.local) return sendJson(res, 403, { ok: false, error: 'local_only' });
       const raw = await readBody(req, 8 * 1024);
       if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
       const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
-      const body = parsed.ok ? parsed.value : {};
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+      const body = parsed.value;
       const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Apple Device';
       const platform = body.platform === 'macos' || body.platform === 'android' ? body.platform : 'ios';
       const requestedBaseUrl = typeof body.baseUrl === 'string' ? validatePairingBaseUrl(body.baseUrl) : undefined;
-      const baseUrl = (requestedBaseUrl || opts.publicUrl || `http://${bindHost}:${boundPort}`).replace(/\/+$/, '');
+
+      const currentSettings = await settingsStore.read();
+      let effectiveMode: ConnectionMode = currentSettings.connectionMode;
+      if (body.mode !== undefined) {
+        if (!isConnectionMode(body.mode)) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'invalid_mode',
+            message: 'mode must be one of: relay, tailscale, local.',
+          });
+        }
+        effectiveMode = body.mode;
+      }
+
+      let resolvedBaseUrl: string;
+      if (requestedBaseUrl) {
+        resolvedBaseUrl = requestedBaseUrl;
+      } else if (effectiveMode === 'tailscale') {
+        const tailscale = await detectTailscale({ port: boundPort });
+        resolvedBaseUrl =
+          currentSettings.tailscaleUrl ||
+          tailscale.suggestedHttpsUrl ||
+          tailscale.suggestedHttpUrl ||
+          detectLocalLanUrl(bindHost, boundPort);
+      } else if (effectiveMode === 'relay') {
+        const relayStatus = opts.getRelayStatus?.();
+        resolvedBaseUrl =
+          (relayStatus?.relayUrl ? relayStatus.publicUrl : undefined) ||
+          opts.publicUrl ||
+          currentSettings.relayUrl ||
+          relayStatus?.relayUrl ||
+          detectLocalLanUrl(bindHost, boundPort);
+      } else {
+        resolvedBaseUrl = detectLocalLanUrl(bindHost, boundPort);
+      }
+
+      const baseUrl = resolvedBaseUrl.replace(/\/+$/, '');
       const pairing = await opts.devices.createPairing({ name, platform, baseUrl });
       const pairUrl = new URL('axstudio://pair');
       pairUrl.searchParams.set('u', baseUrl);
@@ -551,6 +721,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       pairUrl.searchParams.set('c', pairing.code);
       return sendJson(res, 200, {
         ok: true,
+        mode: effectiveMode,
         pairUrl: pairUrl.toString(),
         baseUrl,
         nonce: pairing.nonce,
@@ -797,7 +968,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
           write(e.event.type, e.seq, e.event.data);
         if (last === undefined) {
           const d = await opts.hub.detail(session, { limit: 2, peek: true }).catch(() => null);
-          openDevSse(res, caller, (write, end) => {
+          openDevSse(req, res, caller, (write, end) => {
             if (d) {
               write('status', undefined, { sessionId: d.id, status: d.status });
               const running = d.turns.find((t) => t.status === 'running');
@@ -807,12 +978,12 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
           });
           return;
         }
-        openDevSse(res, caller, (write, end) => opts.hub.subscribe(session, last, relay(write), end));
+        openDevSse(req, res, caller, (write, end) => opts.hub.subscribe(session, last, relay(write), end));
         return;
       }
 
       const includeHeadless = url.searchParams.get('headless') === '1' || url.searchParams.get('internal') === '1';
-      openDevSse(res, caller, (write, end) => {
+      openDevSse(req, res, caller, (write, end) => {
         for (const reading of opts.hub.latestRateLimits()) {
           if (!isOpenCodeStatsReading(reading)) write('rate_limit', undefined, { reading });
         }
@@ -998,6 +1169,8 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         if (activeStreams.size >= MAX_DEV_STREAMS || (streamsPerDevice.get(caller.deviceId) ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
           return sendJson(res, 429, { ok: false, error: 'too_many_streams' });
         }
+        req.socket?.setNoDelay?.(true);
+        req.socket?.setKeepAlive?.(true, 15_000);
         releaseLatteStream = trackStreamStart(caller.deviceId, res);
         res.on('close', releaseLatteStream);
         res.on('error', releaseLatteStream);
@@ -1026,6 +1199,11 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       sendJson(res, status >= 400 && status < 600 ? status : 500, { ok: false, error: code, message: easy });
     });
   });
+
+  // Explicit HTTP timeout tuning for long-lived SSE & relay/proxy connections
+  server.keepAliveTimeout = 95_000;
+  server.headersTimeout = 100_000;
+  server.requestTimeout = 0;
 
   server.on('upgrade', (req, socket, head) => {
     void ptyBridge.handleUpgrade(req, socket, head);

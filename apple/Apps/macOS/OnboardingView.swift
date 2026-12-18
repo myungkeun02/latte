@@ -9,6 +9,13 @@ import StudioCore
 final class OnboardingCoordinator {
     var showWelcomeSheet = false
     var showPairSheet = false
+    var preferredPairingMode: RemoteConnectionMode?
+
+    /// Opens the iPhone pairing sheet pre-selected to the given connection mode (`relay` or `tailscale`).
+    func requestPair(mode: RemoteConnectionMode? = nil) {
+        preferredPairingMode = mode
+        request(.pair)
+    }
 
     /// Brings the main window forward and shows the matching sheet: `.pair` → iPhone pairing, otherwise the welcome sheet.
     func request(_ step: OnboardingView.Step) {
@@ -234,14 +241,16 @@ struct WelcomeSheetView: View {
 
 // MARK: - iPhone pairing sheet
 
-/// Focused iPhone pairing sheet: header, close button and the live QR card.
+/// Focused iPhone pairing sheet: header, close button, Cloud Relay | Tailscale mode selector, and live QR card.
 struct PairPhoneSheetView: View {
     @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
+    @Environment(OnboardingCoordinator.self) private var onboarding
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedMode: RemoteConnectionMode = .relay
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Image(systemName: "iphone.gen3")
                     .font(.title3)
@@ -261,14 +270,81 @@ struct PairPhoneSheetView: View {
                 .help("닫기")
                 .accessibilityLabel("닫기")
             }
-            PairingQRCard()
+
+            // Compact dual-mode selector right above the QR code: Cloud Relay vs. Tailscale.
+            HStack(spacing: 10) {
+                Picker("연결 방식", selection: $selectedMode) {
+                    ForEach(RemoteConnectionMode.allCases) { mode in
+                        Label(mode.shortTitle, systemImage: mode.symbol).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
+
+                Spacer(minLength: 8)
+
+                if selectedMode == .tailscale {
+                    let ts = daemon.tailscaleInfo
+                    Pill(
+                        text: ts.running ? (ts.dnsName ?? ts.ip ?? "Tailscale 연결됨") : (ts.installed ? "Tailscale 꺼짐" : "Tailscale 미설치"),
+                        symbol: ts.running ? "checkmark.circle.fill" : "exclamationmark.triangle",
+                        tint: ts.running ? .green : .orange,
+                        shrinks: true
+                    )
+                } else {
+                    RelayStatusBadge()
+                }
+            }
+
+            if selectedMode == .tailscale && !daemon.tailscaleInfo.running {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill").foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(daemon.tailscaleInfo.installed
+                             ? "이 맥에서 Tailscale이 아직 실행 중이 아니에요. Tailscale을 켜고 다시 시도하거나 Cloud Relay 모드를 선택해 주세요."
+                             : "이 맥에 Tailscale이 설치되어 있지 않아요. Tailscale을 설치하거나 VPN 없이 바로 연결되는 Cloud Relay를 사용해 보세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let note = daemon.tailscaleInfo.note, !note.isEmpty {
+                            Text(note)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.09), in: .rect(cornerRadius: 12))
+            }
+
+            PairingQRCard(mode: selectedMode)
         }
         .padding(22)
-        .frame(width: 600)
+        .frame(width: 620)
+        .task {
+            let settings = await daemon.refreshDaemonSettings(using: store.client)
+            let initial = onboarding.preferredPairingMode ?? settings?.connectionMode ?? daemon.pairingMode
+            onboarding.preferredPairingMode = nil
+            if selectedMode != initial {
+                selectedMode = initial
+            }
+            daemon.pairingMode = initial
+            if daemon.pairing == nil || daemon.pairing?.mode != initial || (daemon.pairing?.expiresAt ?? .distantFuture) < .now {
+                await daemon.createPairingSession(using: store.client, mode: initial)
+            }
+        }
+        .onChange(of: selectedMode) { _, newMode in
+            daemon.pairingMode = newMode
+            Task { await daemon.createPairingSession(using: store.client, mode: newMode) }
+        }
         // A QR made before the relay came up only carries the local address: remake it once the public URL changes.
         .onChange(of: daemon.activePublicURL) { old, new in
-            guard old != new, new != nil, daemon.state.isRunning, !daemon.isCreatingPairing else { return }
-            Task { await daemon.createPairingSession(using: store.client) }
+            guard selectedMode == .relay, old != new, new != nil, daemon.state.isRunning, !daemon.isCreatingPairing else { return }
+            Task { await daemon.createPairingSession(using: store.client, mode: .relay) }
         }
     }
 }
@@ -551,13 +627,28 @@ struct WorkspaceFolderList: View {
 struct PairingQRCard: View {
     @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
+    var mode: RemoteConnectionMode? = nil
     @State private var copied = false
+
+    private var activeMode: RemoteConnectionMode { mode ?? daemon.pairing?.mode ?? daemon.pairingMode }
 
     var body: some View {
         HStack(alignment: .top, spacing: 22) {
             qr
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 instructions
+                if let targetURL = daemon.pairing?.baseURL, !targetURL.isEmpty {
+                    HStack(spacing: 6) {
+                        Pill(text: activeMode.shortTitle, symbol: activeMode.symbol, tint: activeMode == .tailscale ? .indigo : .blue)
+                        Text(targetURL)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help("iPhone이 연결할 주소: \(targetURL)")
+                    }
+                }
                 if let code = daemon.pairing?.code {
                     codeBox(code)
                 }
@@ -574,8 +665,12 @@ struct PairingQRCard: View {
                     }
                 }
                 if daemon.pairing?.isLoopbackOnly == true {
-                    Label("지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 설정(⌘,)에서 클라우드 릴레이 URL을 넣고 적용하거나, Tailscale 주소로 데몬을 실행해 주세요.",
-                          systemImage: "exclamationmark.triangle")
+                    Label(
+                        activeMode == .tailscale
+                            ? "Tailscale 주소를 찾지 못해 로컬 주소로 생성됐어요. Tailscale을 켜거나 설정에서 Tailscale URL을 지정해 주세요."
+                            : "지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 설정 › 연결 & 원격에서 Cloud Relay URL을 설정하거나 Tailscale 모드로 전환해 주세요.",
+                        systemImage: "exclamationmark.triangle"
+                    )
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -588,7 +683,7 @@ struct PairingQRCard: View {
                 }
                 HStack(spacing: 8) {
                     Button {
-                        Task { await daemon.createPairingSession(using: store.client) }
+                        Task { await daemon.createPairingSession(using: store.client, mode: activeMode) }
                     } label: {
                         Label(daemon.pairing == nil ? "QR 만들기" : "QR 새로 만들기", systemImage: "arrow.clockwise")
                     }
@@ -598,7 +693,7 @@ struct PairingQRCard: View {
                         Button("데몬 시작", systemImage: "play.fill") {
                             Task {
                                 await daemon.startDaemon()
-                                if daemon.state.isRunning { await daemon.createPairingSession(using: store.client) }
+                                if daemon.state.isRunning { await daemon.createPairingSession(using: store.client, mode: activeMode) }
                             }
                         }
                         .buttonStyle(.glassProminent)
@@ -615,8 +710,8 @@ struct PairingQRCard: View {
         .padding(18)
         .glassEffect(.regular, in: .rect(cornerRadius: 20))
         .task {
-            if daemon.pairing == nil || (daemon.pairing?.expiresAt ?? .distantFuture) < .now {
-                await daemon.createPairingSession(using: store.client)
+            if mode == nil, (daemon.pairing == nil || (daemon.pairing?.expiresAt ?? .distantFuture) < .now) {
+                await daemon.createPairingSession(using: store.client, mode: activeMode)
             }
         }
         // Refresh right when the offer expires while this card is on screen.
@@ -626,7 +721,7 @@ struct PairingQRCard: View {
             guard wait > 0 else { return }
             try? await Task.sleep(for: .seconds(wait + 0.5))
             guard !Task.isCancelled else { return }
-            await daemon.createPairingSession(using: store.client)
+            await daemon.createPairingSession(using: store.client, mode: activeMode)
         }
     }
 

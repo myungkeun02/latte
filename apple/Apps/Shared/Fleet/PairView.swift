@@ -1,55 +1,162 @@
 import SwiftUI
 import StudioCore
 
-/// First run: paste the `axstudio://pair` link (or scan its QR on iPhone) and enter the 6-digit code.
+/// Onboarding / pairing screen: scan a QR code, paste an `axstudio://pair` link, or enter a
+/// Cloud Relay / Tailscale URL (`https://<host>.tail*.ts.net` or `http://100.x.y.z:47620`) manually.
 struct PairView: View {
+    private enum InputMode: String, CaseIterable, Identifiable {
+        case qrLink, manual
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .qrLink: "QR · 페어링 링크"
+            case .manual: "직접 주소 입력"
+            }
+        }
+    }
+
     @Environment(AppStore.self) private var store
     @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
+    @State private var inputMode: InputMode = .qrLink
     @State private var link = ""
+    @State private var manualServerURL = ""
+    @State private var manualNonce = ""
     @State private var code = ""
     @State private var busy = false
     @State private var error: String?
     @State private var scanning = false
     var initial: PairLink?
 
-    var parsed: PairLink? { PairLink(string: link) }
+    private var normalizedManualURL: URL? {
+        let trimmed = manualServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withScheme: String
+        if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+            withScheme = trimmed
+        } else if trimmed.hasPrefix("100.") || trimmed.hasPrefix("127.") || trimmed.hasPrefix("192.168.") || trimmed.hasPrefix("10.") {
+            withScheme = "http://\(trimmed)"
+        } else {
+            withScheme = "https://\(trimmed)"
+        }
+        guard let url = URL(string: withScheme), let host = url.host(), !host.isEmpty else { return nil }
+        return url
+    }
+
+    var parsed: PairLink? {
+        switch inputMode {
+        case .qrLink:
+            return PairLink(string: link)
+        case .manual:
+            if let direct = PairLink(string: manualServerURL) { return direct }
+            guard let url = normalizedManualURL else { return nil }
+            let n = manualNonce.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !n.isEmpty else { return nil }
+            let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            return PairLink(baseURL: url, nonce: n, code: cleanCode.isEmpty ? nil : cleanCode)
+        }
+    }
+
+    private var detectedURL: URL? {
+        parsed?.baseURL ?? (inputMode == .manual ? normalizedManualURL : nil)
+    }
+
+    private var cleanCode: String {
+        code.filter(\.isNumber)
+    }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 28) {
-                VStack(spacing: 14) {
-                    Text("AX").font(.system(size: 54, weight: .black, design: .rounded))
-                        .frame(width: 112, height: 112)
-                        .foregroundStyle(.white)
-                        .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(.black.gradient))
-                        .glassEffect(.regular, in: .rect(cornerRadius: 28))
-                    Text("AX DevStudio에 연결").font(.largeTitle.bold())
-                    Text("서버 맥에서 `ax app pair`를 실행하면 나오는 링크나 QR로 연결해요. 같은 tailnet에 있어야 해요.")
-                        .multilineTextAlignment(.center).foregroundStyle(.secondary)
+            VStack(spacing: 24) {
+                VStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.16))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 1)
+                            )
+                        Image(systemName: "terminal.fill")
+                            .font(.system(size: 40, weight: .semibold))
+                            .foregroundStyle(.tint)
+                    }
+                    .frame(width: 92, height: 92)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 24))
+
+                    Text("Latte에 연결").font(.largeTitle.bold())
+                    Text("맥의 QR 코드나 `axstudio://pair` 링크로 연결하세요.\nCloud Relay(어디서나)와 Tailscale(직접 연결)을 모두 지원해요.")
+                        .font(.callout)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.top, 40)
+                .padding(.top, 28)
 
-                GlassEffectContainer(spacing: 14) {
-                    VStack(spacing: 14) {
-                        HStack {
-                            Image(systemName: "link").foregroundStyle(.secondary)
-                            TextField("axstudio://pair?u=…", text: $link, axis: .vertical)
-                                .lineLimit(1...3)
-                                .autocorrectionDisabled()
+                Picker("입력 방식", selection: $inputMode) {
+                    ForEach(InputMode.allCases) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 340)
+
+                GlassEffectContainer(spacing: 12) {
+                    VStack(spacing: 12) {
+                        if inputMode == .qrLink {
+                            HStack(spacing: 10) {
+                                Image(systemName: "link").foregroundStyle(.secondary)
+                                TextField("axstudio://pair?u=…", text: $link, axis: .vertical)
+                                    .lineLimit(1...3)
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.URL)
+                                    #endif
                                 #if os(iOS)
-                                .textInputAutocapitalization(.never)
-                                .keyboardType(.URL)
-                                #endif
-                            #if os(iOS)
-                            Button { scanning = true } label: { Image(systemName: "qrcode.viewfinder").font(.title3) }
+                                Button { scanning = true } label: {
+                                    Image(systemName: "qrcode.viewfinder").font(.title3)
+                                }
                                 .buttonStyle(.glass)
-                            #endif
-                        }
-                        .padding(14)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+                                .accessibilityLabel("QR 코드 스캔")
+                                #endif
+                            }
+                            .padding(14)
+                            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+                        } else {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "globe").foregroundStyle(.secondary)
+                                    TextField("https://my-mac.tail1234.ts.net 또는 100.x.y.z:47620 / Relay URL", text: $manualServerURL)
+                                        .font(.callout.monospaced())
+                                        .autocorrectionDisabled()
+                                        #if os(iOS)
+                                        .textInputAutocapitalization(.never)
+                                        .keyboardType(.URL)
+                                        #endif
+                                }
+                                .padding(14)
+                                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
 
-                        HStack {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "key.horizontal").foregroundStyle(.secondary)
+                                    TextField("페어링 Nonce (링크의 n= 값)", text: $manualNonce)
+                                        .font(.callout.monospaced())
+                                        .autocorrectionDisabled()
+                                        #if os(iOS)
+                                        .textInputAutocapitalization(.never)
+                                        #endif
+                                }
+                                .padding(14)
+                                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
+
+                                Text("예: Cloud Relay (`https://<id>.relay…`), Tailscale Serve (`https://<host>.tail*.ts.net`), 또는 Tailscale IP (`http://100.x.y.z:47620`)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
                             Image(systemName: "number").foregroundStyle(.secondary)
                             TextField("6자리 코드", text: $code)
                                 .font(.title3.monospacedDigit())
@@ -63,8 +170,29 @@ struct PairView: View {
                     }
                 }
 
+                if let url = detectedURL {
+                    let mode = PairLink.classifyURL(url)
+                    HStack(spacing: 8) {
+                        Pill(
+                            text: mode == .tailscale ? "Tailscale 직접 연결" : "Cloud Relay 연결",
+                            symbol: mode.symbol,
+                            tint: mode == .tailscale ? .indigo : .blue
+                        )
+                        Text(url.absoluteString)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
                 if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 Button {
@@ -78,10 +206,11 @@ struct PairView: View {
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.large)
-                .disabled(parsed == nil || code.count < 6 || busy)
+                .disabled(parsed == nil || cleanCode.count < 6 || busy)
 
                 #if DEBUG
                 Button("개발용 가짜 서버(47790)") {
+                    inputMode = .qrLink
                     link = "axstudio://pair?u=http%3A%2F%2F127.0.0.1%3A47790&n=dev&c=123456"
                     code = "123456"
                 }
@@ -94,6 +223,7 @@ struct PairView: View {
         }
         .task(id: initial?.nonce) {
             guard let initial else { return }
+            inputMode = .qrLink
             let enc = { (v: String) in v.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "" }
             var l = "axstudio://pair?u=\(enc(initial.baseURL.absoluteString))&n=\(initial.nonce)"
             if let ci = initial.accessClientId, let cs = initial.accessClientSecret { l += "&ci=\(enc(ci))&cs=\(enc(cs))" }
@@ -103,10 +233,27 @@ struct PairView: View {
                 await pair() // a link that carries its code pairs at once
             }
         }
-        .onChange(of: link) { _, v in if let c = PairLink(string: v)?.code, code.isEmpty { code = c } }
+        .onChange(of: link) { _, v in
+            if let p = PairLink(string: v) {
+                if let c = p.code, code.isEmpty { code = c }
+                manualServerURL = p.baseURL.absoluteString
+                manualNonce = p.nonce
+            }
+        }
+        .onChange(of: manualServerURL) { _, v in
+            if let p = PairLink(string: v) {
+                manualServerURL = p.baseURL.absoluteString
+                manualNonce = p.nonce
+                if let c = p.code, code.isEmpty { code = c }
+            }
+        }
         #if os(iOS)
         .sheet(isPresented: $scanning) {
-            QRScannerSheet { value in link = value; scanning = false }
+            QRScannerSheet { value in
+                inputMode = .qrLink
+                link = value
+                scanning = false
+            }
         }
         #endif
     }
@@ -116,7 +263,7 @@ struct PairView: View {
         busy = true; error = nil
         defer { busy = false }
         do {
-            try await store.pair(link: p, code: code)
+            try await store.pair(link: p, code: cleanCode)
             router.showPairing = false
             dismiss()
         } catch { self.error = error.localizedDescription }

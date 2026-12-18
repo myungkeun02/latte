@@ -47,7 +47,8 @@ async function startTestDaemon(opts: {
   publicUrl?: string;
   extraRoots?: string[];
   getLastSeq?: () => number;
-  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
+  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean; machineId?: string };
+  detectTailscale?: DaemonServerOptions['detectTailscale'];
   invoke?: ConstructorParameters<typeof LocalDevService>[0]['invoke'];
   simulatorOps?: DaemonServerOptions['simulatorOps'];
   browserQaOps?: DaemonServerOptions['browserQaOps'];
@@ -92,6 +93,7 @@ async function startTestDaemon(opts: {
     latteRouter: opts.latteRouter,
     getLastSeq: opts.getLastSeq,
     getRelayStatus: opts.getRelayStatus,
+    detectTailscale: opts.detectTailscale,
     simulatorOps: opts.simulatorOps,
     browserQaOps: opts.browserQaOps,
   });
@@ -1226,5 +1228,169 @@ describe('@ax-devstudio/daemon', () => {
       body: JSON.stringify({ url: 'http://127.0.0.1:3000', screenshotPath: '/etc/evil.png' }),
     });
     expect(bQaBadPath.status).toBe(403);
+  });
+
+  it('persists daemon settings (0600), exposes connection status, and resolves pairing URLs by mode (tailscale, relay, local)', async () => {
+    const mockTailscale = {
+      installed: true,
+      running: true,
+      backendState: 'Running',
+      dnsName: 'dev-mac.tail1234.ts.net',
+      ip: '100.77.88.99',
+      tailnetName: 'dev-tailnet.ts.net',
+      suggestedHttpUrl: 'http://100.77.88.99:47620',
+      suggestedHttpsUrl: 'https://dev-mac.tail1234.ts.net',
+    };
+
+    const { daemon, baseUrl, axHome, localToken } = await startTestDaemon({
+      publicUrl: 'https://mac-1234.relay.example.com',
+      getRelayStatus: () => ({
+        relayUrl: 'https://relay.example.com',
+        publicUrl: 'https://mac-1234.relay.example.com',
+        connected: true,
+        machineId: 'mac-1234',
+      }),
+      detectTailscale: async () => mockTailscale,
+    });
+    const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
+
+    // 1. Verify HTTP server timeout hardening
+    expect(daemon.server.keepAliveTimeout).toBe(95_000);
+    expect(daemon.server.headersTimeout).toBe(100_000);
+    expect(daemon.server.requestTimeout).toBe(0);
+
+    // 2. GET /m/v1/app/settings returns defaults (`relay` when relayUrl configured) + connection info
+    const initial = (await fetch(`${baseUrl}/m/v1/app/settings`, { headers }).then((r) =>
+      r.json(),
+    )) as {
+      ok: boolean;
+      data: {
+        settings: Record<string, unknown>;
+        connection: {
+          mode: string;
+          relay: { configured: boolean; connected: boolean; url: string | null; machineId: string | null };
+          tailscale: typeof mockTailscale;
+          localUrl: string;
+        };
+      };
+    };
+    expect(initial.ok).toBe(true);
+    expect(initial.data.settings.connectionMode).toBe('relay');
+    expect(initial.data.settings.defaultAutoOrchestrate).toBe(true);
+    expect(initial.data.settings.defaultWorktree).toBe(true);
+    expect(initial.data.settings.notifyChat).toBe(true);
+    expect(initial.data.settings.notifyApprovals).toBe(true);
+    expect(initial.data.settings.notifySessionDone).toBe(true);
+    expect(initial.data.connection.mode).toBe('relay');
+    expect(initial.data.connection.relay).toEqual({
+      configured: true,
+      connected: true,
+      url: 'https://mac-1234.relay.example.com',
+      machineId: 'mac-1234',
+    });
+    expect(initial.data.connection.tailscale).toEqual(mockTailscale);
+    expect(initial.data.connection.localUrl).toMatch(/^http:\/\/.+:\d+$/);
+
+    // 3. Pairing with explicit mode='tailscale' falls back to tailscale.suggestedHttpsUrl when tailscaleUrl is unset
+    const pairTsAuto = (await fetch(`${baseUrl}/m/v1/app/pair`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'Tailscale iPhone', platform: 'ios', mode: 'tailscale' }),
+    }).then((r) => r.json())) as { ok: boolean; mode: string; baseUrl: string; pairUrl: string };
+    expect(pairTsAuto.ok).toBe(true);
+    expect(pairTsAuto.mode).toBe('tailscale');
+    expect(pairTsAuto.baseUrl).toBe('https://dev-mac.tail1234.ts.net');
+    expect(new URL(pairTsAuto.pairUrl).searchParams.get('u')).toBe('https://dev-mac.tail1234.ts.net');
+
+    // 4. POST /m/v1/app/settings validates invalid payloads cleanly
+    const badMode = await fetch(`${baseUrl}/m/v1/app/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ connectionMode: 'carrier-pigeon' }),
+    });
+    expect(badMode.status).toBe(400);
+
+    const badUrl = await fetch(`${baseUrl}/m/v1/app/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tailscaleUrl: 'ftp://invalid.example.com' }),
+    });
+    expect(badUrl.status).toBe(400);
+
+    const badBool = await fetch(`${baseUrl}/m/v1/app/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ notifyChat: 'yes' }),
+    });
+    expect(badBool.status).toBe(400);
+
+    // 5. POST /m/v1/app/settings partial update persists to <dataDir>/settings.json with mode 0600
+    const updated = (await fetch(`${baseUrl}/m/v1/app/settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        connectionMode: 'tailscale',
+        tailscaleUrl: 'http://100.77.88.99:47620/',
+        defaultWorktree: false,
+        workspaceRoot: '~/workspace',
+        notifySessionDone: false,
+      }),
+    }).then((r) => r.json())) as {
+      ok: boolean;
+      data: { settings: Record<string, unknown>; connection: { mode: string } };
+    };
+    expect(updated.ok).toBe(true);
+    expect(updated.data.settings.connectionMode).toBe('tailscale');
+    expect(updated.data.settings.tailscaleUrl).toBe('http://100.77.88.99:47620');
+    expect(updated.data.settings.defaultAutoOrchestrate).toBe(true);
+    expect(updated.data.settings.defaultWorktree).toBe(false);
+    expect(updated.data.settings.workspaceRoot).toBe('~/workspace');
+    expect(updated.data.settings.notifySessionDone).toBe(false);
+    expect(updated.data.connection.mode).toBe('tailscale');
+
+    const settingsFile = path.join(axHome, 'settings.json');
+    const st = await fs.stat(settingsFile);
+    expect(st.mode & 0o777).toBe(0o600);
+
+    // 6. Default pairing mode now inherits settings.connectionMode ('tailscale') and uses saved tailscaleUrl
+    const pairDefaultTs = (await fetch(`${baseUrl}/m/v1/app/pairing/create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'Tailscale iPad' }),
+    }).then((r) => r.json())) as { ok: boolean; mode: string; baseUrl: string; pairUrl: string };
+    expect(pairDefaultTs.ok).toBe(true);
+    expect(pairDefaultTs.mode).toBe('tailscale');
+    expect(pairDefaultTs.baseUrl).toBe('http://100.77.88.99:47620');
+    expect(new URL(pairDefaultTs.pairUrl).searchParams.get('u')).toBe('http://100.77.88.99:47620');
+
+    // 7. Explicit mode='relay' overrides default to relay public URL; explicit mode='local' uses localUrl
+    const pairRelay = (await fetch(`${baseUrl}/m/v1/app/pair/create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ mode: 'relay' }),
+    }).then((r) => r.json())) as { ok: boolean; mode: string; baseUrl: string };
+    expect(pairRelay.ok).toBe(true);
+    expect(pairRelay.mode).toBe('relay');
+    expect(pairRelay.baseUrl).toBe('https://mac-1234.relay.example.com');
+
+    const pairLocal = (await fetch(`${baseUrl}/m/v1/app/pair/create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ mode: 'local' }),
+    }).then((r) => r.json())) as { ok: boolean; mode: string; baseUrl: string };
+    expect(pairLocal.ok).toBe(true);
+    expect(pairLocal.mode).toBe('local');
+    expect(pairLocal.baseUrl).toBe(initial.data.connection.localUrl);
+
+    // 8. Verify hardened SSE headers on /m/v1/app/dev/stream
+    const ac = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/m/v1/app/dev/stream`, {
+      headers: { Authorization: `Bearer ${localToken}` },
+      signal: ac.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('cache-control')).toBe('no-cache, no-store, no-transform');
+    expect(sseRes.headers.get('x-accel-buffering')).toBe('no');
+    ac.abort();
   });
 });

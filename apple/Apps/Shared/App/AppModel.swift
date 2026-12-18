@@ -62,33 +62,49 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// Segments inside 플릿 & 사용량.
+/// Settings categories inside the redesigned Settings / Fleet view (backwards-compatible with legacy `FleetTab` anchors).
 enum FleetTab: String, CaseIterable, Identifiable, Hashable {
-    case usage, hosts, connection
+    case connection, models, usage, general, hosts
 
     var id: String { rawValue }
 
-    var title: String {
+    /// The four modern settings categories shown in the sidebar / grouped list.
+    static let settingsCategories: [FleetTab] = [.connection, .models, .usage, .general]
+
+    /// Maps legacy tab anchors (`.hosts`) onto one of the 4 modern categories.
+    var canonicalCategory: FleetTab {
         switch self {
-        case .usage: "사용량 & 한도"
-        case .hosts: "호스트 & 기기"
-        case .connection: "서버 연결"
+        case .hosts: .connection
+        default: self
         }
     }
 
-    var shortTitle: String {
+    var title: String {
         switch self {
-        case .usage: "사용량"
-        case .hosts: "호스트"
-        case .connection: "연결"
+        case .connection, .hosts: "연결 & 원격"
+        case .models: "AI 모델 & CLI"
+        case .usage: "사용량 & 한도"
+        case .general: "일반 & 알림"
+        }
+    }
+
+    var shortTitle: String { title }
+
+    var subtitle: String {
+        switch self {
+        case .connection, .hosts: "Cloud Relay · Tailscale · QR 페어링 · 데몬"
+        case .models: "CLI 버전 · 멀티모델 오케스트레이션"
+        case .usage: "5시간 · 7일 한도 · 오늘 토큰 사용량"
+        case .general: "알림 · 워크스페이스 · 단축키 · 앱 정보"
         }
     }
 
     var symbol: String {
         switch self {
+        case .connection, .hosts: "network"
+        case .models: "cpu"
         case .usage: "gauge.with.dots.needle.67percent"
-        case .hosts: "desktopcomputer"
-        case .connection: "link"
+        case .general: "slider.horizontal.3"
         }
     }
 }
@@ -102,8 +118,8 @@ final class Router {
     var devSession: String?
     /// Optional panel/tab deep-link target (`preview`, `terminal`, `diff`) from `axstudio://dev/<id>?panel=...`.
     var devPanel: String?
-    /// Selected segment inside 플릿 & 사용량.
-    var fleetTab: FleetTab = .usage
+    /// Selected settings category inside 설정 & 플릿.
+    var fleetTab: FleetTab = .connection
     var showPairing = false
     var usageAnchor: String?
     /// Incremented on route navigation so feature views dismiss any local modal sheets that would block the destination.
@@ -371,12 +387,13 @@ final class Router {
         return nil
     }
 
-    /// `axstudio://fleet/hosts`, `axstudio://nodes`, `axstudio://settings` → the matching 플릿 segment.
+    /// `axstudio://fleet/hosts`, `axstudio://nodes`, `axstudio://settings` → the matching settings category.
     static func fleetTab(forHost host: String?, pathId: String) -> FleetTab? {
-        if let tab = FleetTab(rawValue: pathId.lowercased()) { return tab }
+        if let tab = FleetTab(rawValue: pathId.lowercased()) { return tab.canonicalCategory }
         switch host {
-        case "nodes": return .hosts
+        case "nodes": return .connection
         case "settings": return .connection
+        case "models": return .models
         default: return nil
         }
     }

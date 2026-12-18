@@ -102,8 +102,13 @@ public final class AppStore {
     public private(set) var readSeq: [String: Int] = [:]
 
     @ObservationIgnored private var answeringCards: [String: UUID] = [:]
+    @ObservationIgnored private var pendingReactions: [Int: [String]] = [:]
     @ObservationIgnored private var seen = Set<Int>()
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var streamTaskId: UUID?
+    @ObservationIgnored private var disconnectGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var streamIsConnected = false
+    @ObservationIgnored var disconnectGraceDelay: Duration = .seconds(4)
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     /// Bumped by stop(): a start() still loading when the store stopped (or switched servers) must not open a stream.
     @ObservationIgnored private var lifecycle = 0
@@ -160,7 +165,7 @@ public final class AppStore {
             config = nil; client = nil; connection = .unpaired
             capabilities = Capabilities(); capabilitiesLoaded = false
             status = nil
-            timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; readSeq = [:]
+            timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; pendingReactions = [:]; readSeq = [:]
             channels = []; bots = nil; pending = []; seen = []; lastSeq = 0; oldestLoadedSeq = 0
             replyDraft = [:]; lastError = nil; toast = nil
             UserDefaults.standard.removeObject(forKey: oldPendingKey)
@@ -170,15 +175,18 @@ public final class AppStore {
 
     func adopt(_ c: ServerConfig) {
         let switching = config.map { $0.baseURL != c.baseURL || $0.deviceId != c.deviceId } ?? false
+        let tokenChanged = config.map { $0.token != c.token } ?? false
         if switching {
             stop()
             capabilities = Capabilities(); capabilitiesLoaded = false
             status = nil
-            timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; readSeq = [:]
+            timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; pendingReactions = [:]; readSeq = [:]
             channels = []; bots = nil; pending = []; seen = []; lastSeq = 0; oldestLoadedSeq = 0
             replyDraft = [:]
             let fc = fileCache
             Task { await fc.resetForServerSwitch() }
+        } else if tokenChanged {
+            stop()
         }
         config = c
         client = APIClient(config: c)
@@ -231,16 +239,28 @@ public final class AppStore {
     public func stop() {
         lifecycle += 1
         answeringCards.removeAll()
+        cancelDisconnectGrace()
+        streamIsConnected = false
+        streamTaskId = nil
         streamTask?.cancel(); streamTask = nil
         refreshTask?.cancel(); refreshTask = nil
     }
 
-    /// Called when the app comes back to the foreground.
-    public func resume() async {
+    /// Called when the app comes back to the foreground or when the user taps Reconnect.
+    public func resume(forceReconnect: Bool = false) async {
         guard client != nil else { return }
         if streamTask == nil { await start(); return }
-        // A stream waiting out its backoff (up to 30 s) or one that gave up: reconnect now instead.
-        if !connection.isLive, !isLocked { openStream() }
+        if forceReconnect {
+            cancelDisconnectGrace()
+            streamIsConnected = false
+            connection = .connecting
+            openStream()
+            await backfill()
+            await refreshRooms()
+            return
+        }
+        // A stream waiting out its backoff (up to 30 s) or dropped during grace window: reconnect now instead.
+        if (!connection.isLive || !streamIsConnected), !isLocked { openStream() }
         await backfill(); await refreshRooms()
     }
 
@@ -249,10 +269,37 @@ public final class AppStore {
         return false
     }
 
+    private func cancelDisconnectGrace() {
+        disconnectGraceTask?.cancel()
+        disconnectGraceTask = nil
+    }
+
+    private func reportTransientDisconnect(_ target: ConnectionState) {
+        streamIsConnected = false
+        guard connection.isLive else {
+            cancelDisconnectGrace()
+            connection = target
+            return
+        }
+        // ~4s grace period prevents transient Wi-Fi/relay drops from flashing offline banners in UI.
+        disconnectGraceTask?.cancel()
+        let delay = disconnectGraceDelay
+        disconnectGraceTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self, !self.streamIsConnected else { return }
+            self.connection = target
+            self.disconnectGraceTask = nil
+        }
+    }
+
     private func openStream() {
         streamTask?.cancel()
+        let taskId = UUID()
+        streamTaskId = taskId
         streamsOpened += 1
-        streamTask = Task { [weak self] in await self?.runStream() }
+        streamTask = Task { [weak self] in await self?.runStream(id: taskId) }
     }
 
     public func refreshRooms() async {
@@ -306,7 +353,14 @@ public final class AppStore {
         } catch {}
     }
 
-    private func runStream() async {
+    private func runStream(id: UUID) async {
+        defer {
+            if streamTaskId == id {
+                streamTask = nil
+                streamTaskId = nil
+                streamIsConnected = false
+            }
+        }
         var delay: Double = 1
         while !Task.isCancelled {
             guard let client else { return }
@@ -315,21 +369,30 @@ public final class AppStore {
             do {
                 // `.live` only once the server accepted the stream: flipping it early toggles the iPhone's live bar.
                 for try await m in SSE.stream(r, session: client.urlSession, announceOpen: true) {
-                    if m.event == SSE.openEvent { connection = .live; continue }
+                    if m.event == SSE.openEvent {
+                        cancelDisconnectGrace()
+                        streamIsConnected = true
+                        connection = .live
+                        delay = 1
+                        continue
+                    }
                     guard let data = m.data.data(using: .utf8), let e = try? AXJSON.decoder.decode(AppEvent.self, from: data) else { continue }
                     ingest(e, live: true)
                     delay = 1
                 }
                 if Task.isCancelled { return } // replaced by a newer stream (resume) or stopped
-                connection = .reconnecting("스트림이 끝났어요")
+                reportTransientDisconnect(.reconnecting("스트림이 끝났어요"))
             } catch let e as APIError {
                 if Task.isCancelled { return }
-                handle(e)
+                handle(e, transient: true)
                 if case .unauthorized = e { return }
                 if case .locked(let s) = e { try? await Task.sleep(for: .seconds(Double(s))); continue }
+            } catch is CancellationError {
+                if Task.isCancelled { return }
+                reportTransientDisconnect(.reconnecting("연결이 끊겼어요"))
             } catch {
                 if Task.isCancelled { return }
-                connection = .reconnecting(error.localizedDescription)
+                reportTransientDisconnect(.reconnecting(error.localizedDescription))
             }
             try? await Task.sleep(for: .seconds(delay))
             if Task.isCancelled { return }
@@ -338,12 +401,22 @@ public final class AppStore {
         }
     }
 
-    private func handle(_ e: APIError) {
+    private func handle(_ e: APIError, transient: Bool = false) {
         switch e {
-        case .unauthorized: connection = .offline("연결이 해제됐어요. 다시 연결해 주세요.")
-        case .locked(let s): connection = .locked(until: .now.addingTimeInterval(Double(s)))
-        case .offline: connection = .offline("서버에 닿지 않아요")
-        default: connection = .reconnecting(e.localizedDescription)
+        case .unauthorized:
+            cancelDisconnectGrace()
+            streamIsConnected = false
+            connection = .offline("연결이 해제됐어요. 다시 연결해 주세요.")
+        case .locked(let s):
+            cancelDisconnectGrace()
+            streamIsConnected = false
+            connection = .locked(until: .now.addingTimeInterval(Double(s)))
+        case .offline:
+            if transient { reportTransientDisconnect(.offline("서버에 닿지 않아요")) }
+            else if !connection.isLive { connection = .offline("서버에 닿지 않아요") }
+        default:
+            if transient { reportTransientDisconnect(.reconnecting(e.localizedDescription)) }
+            else if !connection.isLive { connection = .reconnecting(e.localizedDescription) }
         }
     }
 
@@ -369,7 +442,14 @@ public final class AppStore {
             if let id = e.cardId { openCards[id] = nil; closedCards[id] = e }
             return
         case .reaction:
-            if let t = e.target, let emoji = e.emoji { reactions[t, default: []].append(emoji) }
+            if let t = e.target, let emoji = e.emoji {
+                if let idx = pendingReactions[t]?.firstIndex(of: emoji) {
+                    pendingReactions[t]?.remove(at: idx)
+                    if pendingReactions[t]?.isEmpty == true { pendingReactions[t] = nil }
+                } else {
+                    reactions[t, default: []].append(emoji)
+                }
+            }
             return
         case .read:
             readSeq[e.room] = max(readSeq[e.room] ?? 0, e.upTo ?? 0)
@@ -683,10 +763,25 @@ public final class AppStore {
 
     public func react(_ seq: Int, emoji: String) {
         guard let client else { return }
+        let generation = lifecycle
         reactions[seq, default: []].append(emoji)
+        pendingReactions[seq, default: []].append(emoji)
         if emoji == "👍" { toast = "좋았다고 전했어요. 이런 걸 더 할게요." }
         else if emoji == "👎" { toast = "별로였다고 전했어요. 이런 건 덜 할게요." }
-        Task { _ = try? await client.post("messages/\(seq)/react", json: ["emoji": .string(emoji)], as: OKResponse.self) }
+        Task { [weak self] in
+            do {
+                let _: OKResponse = try await client.post("messages/\(seq)/react", json: ["emoji": .string(emoji)])
+            } catch {
+                guard let self, self.lifecycle == generation, self.client === client else { return }
+                if let idx = self.pendingReactions[seq]?.firstIndex(of: emoji) {
+                    self.pendingReactions[seq]?.remove(at: idx)
+                    if self.pendingReactions[seq]?.isEmpty == true { self.pendingReactions[seq] = nil }
+                    if let rIdx = self.reactions[seq]?.lastIndex(of: emoji) {
+                        self.reactions[seq]?.remove(at: rIdx)
+                    }
+                }
+            }
+        }
     }
 
     /// Answers a card and returns a typed `Result` without clobbering unrelated `lastError` state on the caller.

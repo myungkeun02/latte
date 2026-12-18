@@ -17,6 +17,7 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 
     static func reset(_ r: [String: Reply]) {
         _ = registered
+        SSE.defaultSessionOverride = .shared
         lock.withLock { routes = r; hits = [] }
     }
     static func count(_ path: String) -> Int { lock.withLock { hits.filter { $0 == path }.count } }
@@ -49,6 +50,10 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 
 @MainActor
 final class RefreshTests: XCTestCase {
+    override func tearDown() {
+        SSE.defaultSessionOverride = nil
+        super.tearDown()
+    }
     let config = ServerConfig(baseURL: URL(string: "http://stub.test")!, token: "t", deviceId: "test", deviceName: "test")
 
     func event(_ json: String) -> AppEvent { try! AXJSON.decoder.decode(AppEvent.self, from: Data(json.utf8)) }

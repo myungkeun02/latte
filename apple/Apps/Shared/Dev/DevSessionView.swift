@@ -35,6 +35,8 @@ struct DevSessionView: View {
     @State private var newTitle = ""
     @State private var reviewing = false
     @State private var loadingEarlier = false
+    @State private var suppressAutoFollow = false
+    @State private var confirmDelete = false
     @State private var subagent: DevSubagent?
     @State private var showingInstructions = false
     @State private var chatPaneWidth: CGFloat = 600
@@ -276,6 +278,20 @@ struct DevSessionView: View {
             Button("저장") { Task { await dev.rename(sessionId, title: newTitle) } }
             Button("취소", role: .cancel) {}
         }
+        .confirmationDialog("이 세션을 지울까요?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("지우기", role: .destructive) {
+                Task {
+                    if await dev.delete(sessionId) {
+                        RelayPTYStore.shared.close(sessionId: sessionId)
+                        layoutStore.reset(for: sessionId)
+                        router.devSession = nil
+                    }
+                }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("세션 대화 기록이 삭제되며 되돌릴 수 없어요.")
+        }
     }
 
     private var chatPane: some View {
@@ -318,7 +334,10 @@ struct DevSessionView: View {
                         if s.hasMore == true {
                             // everything loaded is shown in full; older pages come from the server on demand
                             Button {
+                                guard !loadingEarlier else { return }
                                 let anchorId = turns.first?.id
+                                nearBottom = false
+                                suppressAutoFollow = true
                                 loadingEarlier = true
                                 Task {
                                     await dev.loadEarlier(sessionId)
@@ -328,11 +347,13 @@ struct DevSessionView: View {
                                     if let anchorId {
                                         proxy.scrollTo(anchorId, anchor: .top)
                                     }
+                                    try? await Task.sleep(for: .milliseconds(200))
+                                    suppressAutoFollow = false
                                 }
                             } label: {
                                 HStack(spacing: 6) {
                                     if loadingEarlier { ProgressView().controlSize(.small) }
-                                    Label("이전 대화 더 보기", systemImage: "chevron.up.circle").font(.footnote)
+                                    Label(loadingEarlier ? "불러오는 중" : "이전 대화 더 보기", systemImage: "chevron.up.circle").font(.footnote)
                                 }
                             }
                             .buttonStyle(.glass).frame(maxWidth: .infinity).disabled(loadingEarlier)
@@ -455,7 +476,7 @@ struct DevSessionView: View {
 
     /// Keep up with the agent only while at the bottom; while the owner scrolls, remember it and catch up when the list rests.
     private func follow(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard nearBottom else { return }
+        guard nearBottom, !loadingEarlier, !suppressAutoFollow else { return }
         if scrollBusy { followPending = true; return }
         if animated { withAnimation(.snappy) { proxy.scrollTo("end", anchor: .bottom) } } else { proxy.scrollTo("end", anchor: .bottom) }
     }
@@ -696,13 +717,7 @@ struct DevSessionView: View {
                 Button("세션 ID 복사", systemImage: "doc.on.doc") { Clipboard.copy(sessionId) }
                 if session?.deletable == true {
                     Button("지우기", systemImage: "trash", role: .destructive) {
-                        Task {
-                            if await dev.delete(sessionId) {
-                                RelayPTYStore.shared.close(sessionId: sessionId)
-                                layoutStore.reset(for: sessionId)
-                                router.devSession = nil
-                            }
-                        }
+                        confirmDelete = true
                     }
                 }
             } label: { Label("더보기", systemImage: "ellipsis") }
@@ -1142,7 +1157,7 @@ struct DevTurnView: View {
                 // what the AI said and did, in the order it happened
                 ForEach(parts) { part in
                     switch part {
-                    case .text(let t, _): MarkdownView(text: t, compact: true, baseDirectory: sessionRepoPath)
+                    case .text(let t, _): MarkdownView(text: t, compact: true, baseDirectory: sessionRepoPath, streaming: isActiveTurn)
                     case .tools(let tools): ToolGroup(tools: tools, running: isActiveTurn, sessionId: sessionId)
                     }
                 }
@@ -1150,7 +1165,7 @@ struct DevTurnView: View {
                 if let tools = turn.tools, !tools.isEmpty {
                     ToolsSummary(tools: tools, expanded: $showTools, running: isActiveTurn, sessionId: sessionId)
                 }
-                if !turn.text.isEmpty { MarkdownView(text: turn.text, compact: true, baseDirectory: sessionRepoPath) }
+                if !turn.text.isEmpty { MarkdownView(text: turn.text, compact: true, baseDirectory: sessionRepoPath, streaming: isActiveTurn) }
             }
             let toolImages = toolOutputImageRefs
             if !toolImages.isEmpty {

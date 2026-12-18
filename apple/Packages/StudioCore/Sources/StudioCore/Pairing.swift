@@ -8,6 +8,20 @@ public struct PairLink: Equatable, Sendable {
     public var accessClientId: String?
     public var accessClientSecret: String?
 
+    public init(
+        baseURL: URL,
+        nonce: String,
+        code: String? = nil,
+        accessClientId: String? = nil,
+        accessClientSecret: String? = nil
+    ) {
+        self.baseURL = baseURL
+        self.nonce = nonce
+        self.code = code
+        self.accessClientId = accessClientId
+        self.accessClientSecret = accessClientSecret
+    }
+
     /// `axstudio://pair?u=<baseUrl>&n=<nonce>&c=<code>` (or the same query on an https link).
     public init?(string: String) {
         guard let comps = URLComponents(string: string.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
@@ -16,6 +30,25 @@ public struct PairLink: Equatable, Sendable {
         baseURL = url; nonce = n; code = items["c"].flatMap { $0.isEmpty ? nil : $0 }
         accessClientId = items["ci"].flatMap { $0.isEmpty ? nil : $0 }
         accessClientSecret = items["cs"].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Best-effort transport classification for UI badges (`tailscale`, `relay`, or `local`).
+    public var detectedMode: RemoteConnectionMode {
+        Self.classifyURL(baseURL)
+    }
+
+    public static func classifyURL(_ url: URL) -> RemoteConnectionMode {
+        let host = (url.host() ?? "").lowercased()
+        if host.hasSuffix(".ts.net") || isTailscaleCGNAT(host) {
+            return .tailscale
+        }
+        return .relay
+    }
+
+    public static func isTailscaleCGNAT(_ host: String) -> Bool {
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts[0] == 100 else { return false }
+        return (64...127).contains(parts[1])
     }
 }
 

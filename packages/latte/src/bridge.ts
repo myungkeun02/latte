@@ -460,31 +460,120 @@ function defaultFindBinary(name: string, override?: string): string | null {
   return null;
 }
 
-/** Extracts the first JSON object or array from an LLM response (handles fenced ```json blocks). */
-export function extractJsonFromText(raw: string): unknown | undefined {
-  const trimmed = raw.trim();
+/**
+ * Repairs common LLM JSON syntax mistakes:
+ * - Unescaped double quotes inside string values (e.g. `"지금은 "검증" 단계입니다."`)
+ * - Raw literal newlines/tabs inside string values
+ * - Trailing commas before `}` or `]`
+ */
+export function repairJsonText(input: string): string {
+  const s = input.trim();
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      if (ch === '"') {
+        // Peek ahead past whitespace to decide whether this closes the string or is an unescaped inner quote.
+        let j = i + 1;
+        while (j < s.length && (s[j] === ' ' || s[j] === '\t' || s[j] === '\n' || s[j] === '\r')) j++;
+        const next = j < s.length ? (s[j] ?? '') : '';
+        if (next === '' || next === ',' || next === '}' || next === ']' || next === ':') {
+          // If next is ',', double-check that after ',' comes a plausible JSON token (not prose like `", 그리고"`).
+          if (next === ',') {
+            let k = j + 1;
+            while (k < s.length && (s[k] === ' ' || s[k] === '\t' || s[k] === '\n' || s[k] === '\r')) k++;
+            const afterComma = k < s.length ? (s[k] ?? '') : '';
+            const validAfterComma =
+              afterComma === '"' ||
+              afterComma === '{' ||
+              afterComma === '[' ||
+              afterComma === ']' ||
+              afterComma === '}' ||
+              afterComma === '-' ||
+              afterComma === 't' ||
+              afterComma === 'f' ||
+              afterComma === 'n' ||
+              (afterComma >= '0' && afterComma <= '9');
+            if (!validAfterComma) {
+              out += '\\"';
+              continue;
+            }
+          }
+          inString = false;
+          out += ch;
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+
+  // Remove trailing commas before closing brackets/braces outside strings
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function tryParseJsonCandidate(slice: string): unknown | undefined {
+  const trimmed = slice.trim();
   if (!trimmed) return undefined;
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Try fenced code block
+    // Attempt lightweight repair for unescaped inner quotes / trailing commas
   }
+  try {
+    return JSON.parse(repairJsonText(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Extracts the first JSON object or array from an LLM response (handles fenced ```json blocks & quote repair). */
+export function extractJsonFromText(raw: string): unknown | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const direct = tryParseJsonCandidate(trimmed);
+  if (direct !== undefined) return direct;
+
   const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
   if (fenced?.[1]) {
-    try {
-      return JSON.parse(fenced[1].trim());
-    } catch {
-      // fall through
-    }
+    const parsed = tryParseJsonCandidate(fenced[1]);
+    if (parsed !== undefined) return parsed;
   }
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    try {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-    } catch {
-      // fall through
-    }
+    const parsed = tryParseJsonCandidate(trimmed.slice(firstBrace, lastBrace + 1));
+    if (parsed !== undefined) return parsed;
   }
   return undefined;
 }

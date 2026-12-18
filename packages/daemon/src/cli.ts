@@ -38,6 +38,7 @@ import { registerMachine, RelayTunnelClient } from './relay-client.js';
 import { createDaemonServer, DEFAULT_DAEMON_PORT } from './server.js';
 import {
   AppDeviceStore,
+  DaemonSettingsStore,
   DevOrgStore,
   generateDefaultMachineId,
   loadRelayCredentials,
@@ -247,6 +248,10 @@ export function createCli(): Command {
       const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
       const devOrg = new DevOrgStore(path.join(axHome, 'dev-studio', 'organize.json'));
       const telemetry = new LocalTelemetryStore(path.join(axHome, 'telemetry.db'));
+      const settings = new DaemonSettingsStore({
+        file: path.join(axHome, 'settings.json'),
+        defaultRelayUrl: relayUrl,
+      });
       const projectStore = new DevProjectStore(path.join(axHome, 'dev-studio', 'projects.json'), { seedIfMissing: false });
       const attentionStore = new AttentionStore(path.join(axHome, 'dev-studio', 'attention-state.json'));
       const localToken = await loadOrCreateSecret(path.join(axHome, 'local.token'));
@@ -319,6 +324,7 @@ export function createCli(): Command {
         devices,
         devOrg,
         telemetry,
+        settings,
         localToken,
         publicUrl,
         userHome,
@@ -331,6 +337,7 @@ export function createCli(): Command {
           ...(relayUrl ? { relayUrl } : {}),
           publicUrl,
           connected: Boolean(tunnel?.isConnected),
+          ...(relayUrl && machineId ? { machineId } : {}),
         }),
         onLog: (line) => console.log(line),
       });

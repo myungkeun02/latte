@@ -18,6 +18,7 @@ struct AppSidebar: View {
     @State private var expandedWorking: Set<String> = []
     @State private var expandedSessions: Set<String> = []
     @State private var search = ""
+    @State private var pendingDeleteSession: DevSession?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -36,6 +37,24 @@ struct AppSidebar: View {
                 dev.query = ""
                 Task { await dev.reload() }
             }
+        }
+        .confirmationDialog(
+            "‘\(pendingDeleteSession?.title.isEmpty == false ? (pendingDeleteSession?.title ?? "") : "이 세션")’을(를) 지울까요?",
+            isPresented: Binding(get: { pendingDeleteSession != nil }, set: { if !$0 { pendingDeleteSession = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("지우기", role: .destructive) {
+                guard let target = pendingDeleteSession else { return }
+                pendingDeleteSession = nil
+                Task {
+                    if await dev.delete(target.id), router.devSession == target.id {
+                        router.devSession = nil
+                    }
+                }
+            }
+            Button("취소", role: .cancel) { pendingDeleteSession = nil }
+        } message: {
+            Text("세션 대화 기록이 삭제되며 되돌릴 수 없어요.")
         }
     }
 
@@ -445,11 +464,7 @@ struct AppSidebar: View {
         }
         if s.deletable == true {
             Button("지우기", systemImage: "trash", role: .destructive) {
-                Task {
-                    if await dev.delete(s.id), router.devSession == s.id {
-                        router.devSession = nil
-                    }
-                }
+                pendingDeleteSession = s
             }
         }
     }

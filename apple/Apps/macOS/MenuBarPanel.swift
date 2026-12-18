@@ -217,15 +217,14 @@ struct MenuBarPanel: View {
         daemon.state.isRunning && daemon.activePublicURL == nil && !daemon.isRelayPending
     }
 
-    /// Subtle pointer to Settings, where the Cloud Relay URL lives.
+    /// Subtle pointer to Connection & Remote settings.
     private var relayHint: some View {
         Button {
-            openSettings()
-            NSApp.activate()
+            openMain { router.openFleet(.connection) }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "cloud")
-                Text("릴레이 설정은 설정(⌘,)에서…")
+                Text("원격 연결 설정 (Relay · Tailscale)…")
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").imageScale(.small)
             }
@@ -234,7 +233,7 @@ struct MenuBarPanel: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .help("밖에서 iPhone으로 연결하려면 설정에서 클라우드 릴레이를 켜 주세요.")
+        .help("밖에서 iPhone으로 연결하려면 설정 › 연결 & 원격에서 Cloud Relay 또는 Tailscale을 설정해 주세요.")
     }
 
     // MARK: Actions

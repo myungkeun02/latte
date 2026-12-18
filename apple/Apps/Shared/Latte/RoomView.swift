@@ -17,6 +17,7 @@ struct RoomView: View {
     @Environment(\.tabBarInset) private var tabBarInset
     var roomId: String
     @State private var loadingOlder = false
+    @State private var hasMoreOlder = true
     /// How many of the newest lines are drawn; older ones come with "이전 대화 더 보기".
     @State private var window = 120
     @State private var showSearch = false
@@ -72,17 +73,34 @@ struct RoomView: View {
                 }
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                    if store.timeline(roomId).count > window || store.timeline(roomId).count > 20 {
+                    if store.timeline(roomId).count > window || (hasMoreOlder && store.timeline(roomId).count > 20) {
                         Button {
+                            guard !loadingOlder else { return }
+                            let anchorId = items.list.first?.id
+                            loadingOlder = true
                             Task {
-                                loadingOlder = true
-                                if store.timeline(roomId).count > window { window += 150 } else { _ = await store.loadOlder(roomId); window += 150 }
-                                loadingOlder = false
+                                defer { loadingOlder = false }
+                                if store.timeline(roomId).count > window {
+                                    window += 150
+                                } else {
+                                    let loaded = await store.loadOlder(roomId)
+                                    hasMoreOlder = loaded
+                                    if loaded { window += 150 }
+                                }
+                                await Task.yield()
+                                if let anchorId {
+                                    proxy.scrollTo(anchorId, anchor: .top)
+                                }
                             }
                         } label: {
-                            Label(loadingOlder ? "불러오는 중" : "이전 대화 더 보기", systemImage: "arrow.up.circle").font(.footnote)
+                            HStack(spacing: 6) {
+                                if loadingOlder { ProgressView().controlSize(.small) }
+                                Label(loadingOlder ? "불러오는 중" : "이전 대화 더 보기", systemImage: "arrow.up.circle").font(.footnote)
+                            }
                         }
-                        .buttonStyle(.glass).frame(maxWidth: .infinity)
+                        .buttonStyle(.glass)
+                        .frame(maxWidth: .infinity)
+                        .disabled(loadingOlder)
                     }
                     let built = items
                     if roomId.isEmpty {
@@ -146,8 +164,16 @@ struct RoomView: View {
             .onChange(of: store.timeline(roomId).count) { _, _ in
                 if showSearch { recomputeSearchMatches() }
             }
-            .onChange(of: store.pending.count) { _, _ in withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
-            .onChange(of: awaitingReplySince) { _, _ in withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: store.pending.filter { $0.channel == roomId }.count) { old, new in
+                if new > old {
+                    withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
+            .onChange(of: awaitingReplySince) { _, since in
+                if since != nil && nearBottom {
+                    withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
             .onChange(of: showSearch) { _, on in
                 if on { recomputeSearchMatches() } else { cachedSearchMatches = [] }
             }
@@ -246,6 +272,7 @@ struct RoomView: View {
             refreshOpenImageHandler()
         }
         .onChange(of: roomId) { _, _ in
+            hasMoreOlder = true
             store.markRead(roomId)
             refreshOpenImageHandler()
         }
@@ -780,7 +807,8 @@ struct MessageBubble: View {
                         if case .remote(let ref) = desc.source { openImage(ref) }
                     }
                 }
-                if let text = event.text, !text.isEmpty {
+                let resolved = resolvedContent
+                if let text = resolved.text, !text.isEmpty {
                     MarkdownView(text: text, compact: true)
                         .padding(.horizontal, 14).padding(.vertical, 10)
                         .foregroundStyle(mine ? Color.white : Color.primary)
@@ -788,10 +816,10 @@ struct MessageBubble: View {
                         .contextMenu { menu }
                 }
                 if !mine {
-                    if let sections = event.sections?.filter({ !$0.body.isEmpty || !$0.heading.isEmpty }), !sections.isEmpty {
+                    if let sections = resolved.sections?.filter({ !$0.body.isEmpty || !$0.heading.isEmpty }), !sections.isEmpty {
                         LatteSectionsView(sections: sections)
                     }
-                    if let card = event.structuredCard, !card.items.isEmpty {
+                    if let card = resolved.structuredCard, !card.items.isEmpty {
                         LatteStructuredCardView(card: card)
                     }
                     if let id = event.devSession, !id.isEmpty {
@@ -809,7 +837,7 @@ struct MessageBubble: View {
                 if let choices = event.choices, !choices.isEmpty, showChoices {
                     ChoiceChips(choices: choices, roomId: roomId)
                 }
-                if !mine, showNextActions, let actions = event.nextActions {
+                if !mine, showNextActions, let actions = resolved.nextActions {
                     let clean = actions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                     if !clean.isEmpty {
                         LatteNextActionChips(actions: clean, roomId: roomId,
@@ -825,6 +853,37 @@ struct MessageBubble: View {
             .layoutPriority(1)
             if !mine { Spacer(minLength: 32) }
         }
+    }
+
+    /// Defensive fallback: if an assistant reply ever arrives with a JSON-encoded payload in `text`
+    /// (e.g. `{"text":..., "sections":..., "structuredCard":..., "nextActions":...}`), decode it into structured UI
+    /// so raw JSON never leaks into a chat bubble.
+    private struct InlineLatteEnvelope: Decodable {
+        var text: String?
+        var reply: String?
+        var message: String?
+        var sections: [LatteSection]?
+        var structuredCard: LatteStructuredCard?
+        var nextActions: [String]?
+    }
+
+    private var resolvedContent: (text: String?, sections: [LatteSection]?, structuredCard: LatteStructuredCard?, nextActions: [String]?) {
+        if event.isOwner {
+            return (event.text, event.sections, event.structuredCard, event.nextActions)
+        }
+        if let raw = event.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+           raw.hasPrefix("{"), raw.hasSuffix("}"),
+           let data = raw.data(using: .utf8),
+           let parsed = try? AXJSON.decoder.decode(InlineLatteEnvelope.self, from: data),
+           (parsed.text != nil || parsed.reply != nil || parsed.message != nil || parsed.sections != nil || parsed.structuredCard != nil) {
+            return (
+                parsed.text ?? parsed.reply ?? parsed.message,
+                event.sections ?? parsed.sections,
+                event.structuredCard ?? parsed.structuredCard,
+                event.nextActions ?? parsed.nextActions
+            )
+        }
+        return (event.text, event.sections, event.structuredCard, event.nextActions)
     }
 
     var bubbleShape: some Shape { RoundedRectangle(cornerRadius: 20, style: .continuous) }
@@ -881,7 +940,7 @@ struct ChoiceChips: View {
     var roomId: String
     var body: some View {
         GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 6) {
+            TodoFlow(spacing: 6, lineSpacing: 6) {
                 ForEach(choices) { c in
                     Button(c.label) { Haptics.tap(); store.choose(c, in: roomId) }
                         .buttonStyle(.glass).controlSize(.small)

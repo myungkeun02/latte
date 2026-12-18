@@ -61,6 +61,7 @@ final class DaemonManager {
         var code: String?
         var expiresAt: Date?
         var baseURL: String?
+        var mode: RemoteConnectionMode?
 
         /// The pair link points at this Mac's loopback address: a phone cannot reach it without a relay or tunnel.
         var isLoopbackOnly: Bool {
@@ -143,6 +144,9 @@ final class DaemonManager {
     private(set) var pairingQRImage: NSImage?
     private(set) var pairingError: String?
     private(set) var isCreatingPairing = false
+    var pairingMode: RemoteConnectionMode = .relay
+    private(set) var tailscaleInfo: TailscaleInfo = TailscaleInfo()
+    private(set) var daemonSettings: AppSettingsPayload?
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var installedCLICount: Int { cliStatuses.filter(\.installed).count }
@@ -742,10 +746,22 @@ final class DaemonManager {
 
     // MARK: Pairing
 
+    /// Fetches `GET /m/v1/app/settings` (Tailscale status, connection mode, preferences) from the daemon.
+    @discardableResult
+    func refreshDaemonSettings(using client: APIClient? = nil) async -> AppSettingsPayload? {
+        guard let c = localClient() ?? client else { return nil }
+        guard let env: ViewEnvelope<AppSettingsPayload> = try? await c.get("settings") else { return nil }
+        daemonSettings = env.data
+        tailscaleInfo = env.data.tailscale
+        return env.data
+    }
+
     /// Asks the daemon for a single-use pairing link (`POST /m/v1/app/pairing/create`, then `pair/create`),
     /// and renders it as a QR code. Pairing creation is local-only, so the local desktop token is tried first.
-    func createPairingSession(using client: APIClient?) async {
+    func createPairingSession(using client: APIClient?, mode: RemoteConnectionMode? = nil) async {
         guard !isCreatingPairing else { return }
+        if let mode { pairingMode = mode }
+        let selectedMode = pairingMode
         isCreatingPairing = true
         pairingError = nil
         defer { isCreatingPairing = false }
@@ -756,6 +772,8 @@ final class DaemonManager {
             pairingError = "로컬 데몬이 꺼져 있어요. 데몬을 시작하거나 터미널에서 `ax-devstudio pair`를 실행해 QR을 만들어 주세요."
             return
         }
+        _ = await refreshDaemonSettings(using: client)
+
         var clients: [APIClient] = []
         if let local = localClient() { clients.append(local) }
         if let client, !clients.contains(where: { $0.config.token == client.config.token }) { clients.append(client) }
@@ -766,16 +784,30 @@ final class DaemonManager {
         var body: [String: JSONValue] = [
             "name": .string("iPhone"),
             "platform": .string("ios"),
+            "mode": .string(selectedMode.rawValue),
         ]
-        let effectivePublic = activePublicURL
-        if let effectivePublic { body["baseUrl"] = .string(effectivePublic) }
+        let fallbackBase: String
+        switch selectedMode {
+        case .relay:
+            let effectivePublic = activePublicURL ?? daemonSettings?.relayPublicUrl ?? daemonSettings?.relayUrl
+            if let effectivePublic, !Self.isLoopbackURL(effectivePublic) {
+                body["baseUrl"] = .string(effectivePublic)
+                fallbackBase = effectivePublic
+            } else {
+                fallbackBase = baseURL.absoluteString
+            }
+        case .tailscale:
+            // Let the daemon resolve tailscaleUrl / suggestedHttpsUrl / suggestedHttpUrl automatically.
+            let tsCandidate = daemonSettings?.tailscaleUrl ?? tailscaleInfo.bestSuggestedURL
+            fallbackBase = tsCandidate ?? baseURL.absoluteString
+        }
 
         var lastError: Error?
         for c in clients {
             for path in ["pairing/create", "pair/create"] {
                 do {
                     let reply: JSONValue = try await c.post(path, json: body)
-                    if let session = Self.parsePairing(reply, fallbackBase: effectivePublic ?? baseURL.absoluteString) {
+                    if let session = Self.parsePairing(reply, fallbackBase: fallbackBase, fallbackMode: selectedMode) {
                         pairing = session
                         pairingQRImage = Self.makeQRImage(from: session.url)
                         return
@@ -799,7 +831,7 @@ final class DaemonManager {
         if case APIError.server(let status, _, _)? = lastError as? APIError, status == 403 {
             pairingError = "이 연결로는 QR을 만들 수 없어요. 맥에서 직접 실행 중인 데몬에서만 만들 수 있어요."
         } else {
-            pairingError = "이 데몬은 아직 앱에서 QR 만들기를 지원하지 않아요. 터미널에서 `ax-devstudio pair`를 실행하거나 플릿 › 서버 연결에서 직접 연결해 주세요."
+            pairingError = "이 데몬은 아직 앱에서 QR 만들기를 지원하지 않아요. 터미널에서 `ax-devstudio pair`를 실행하거나 설정 › 연결 & 원격에서 직접 연결해 주세요."
         }
     }
 
@@ -814,17 +846,18 @@ final class DaemonManager {
         guard let (data, response) = try? await URLSession.shared.data(for: r),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let v = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
-        return Self.parsePairing(v, fallbackBase: activePublicURL ?? baseURL.absoluteString)
+        return Self.parsePairing(v, fallbackBase: activePublicURL ?? baseURL.absoluteString, fallbackMode: pairingMode)
     }
 
-    /// Accepts `{ pairUrl | url, nonce, code, expiresAt, baseUrl }` (optionally inside `data`).
-    nonisolated static func parsePairing(_ reply: JSONValue, fallbackBase: String) -> PairingSession? {
+    /// Accepts `{ pairUrl | url, nonce, code, expiresAt, baseUrl, mode }` (optionally inside `data`).
+    nonisolated static func parsePairing(_ reply: JSONValue, fallbackBase: String, fallbackMode: RemoteConnectionMode? = nil) -> PairingSession? {
         let root: JSONValue = reply["data"].flatMap { $0.object.isEmpty ? nil : $0 } ?? reply
         let rawURL = root["pairUrl"]?.string ?? root["url"]?.string
         let parsed = rawURL.flatMap { PairLink(string: $0) }
         guard let nonce = root["nonce"]?.string ?? parsed?.nonce, !nonce.isEmpty else { return nil }
         let code = root["code"]?.string ?? root["code"]?.int.map { String(format: "%06d", $0) } ?? parsed?.code
         let base = root["baseUrl"]?.string ?? parsed?.baseURL.absoluteString ?? fallbackBase
+        let mode = root["mode"]?.string.flatMap { RemoteConnectionMode(rawValue: $0.lowercased()) } ?? fallbackMode
         let url: String = {
             if let rawURL, parsed != nil { return rawURL }
             var comps = URLComponents()
@@ -839,7 +872,7 @@ final class DaemonManager {
         guard !url.isEmpty else { return nil }
         let expires: Date? = root["expiresAt"]?.string.flatMap(AXJSON.parseDate)
             ?? root["expiresAt"]?.double.map { $0 > 10_000_000_000 ? Date(timeIntervalSince1970: $0 / 1000) : Date(timeIntervalSince1970: $0) }
-        return PairingSession(url: url, nonce: nonce, code: code, expiresAt: expires, baseURL: base)
+        return PairingSession(url: url, nonce: nonce, code: code, expiresAt: expires, baseURL: base, mode: mode)
     }
 
     func clearPairing() {

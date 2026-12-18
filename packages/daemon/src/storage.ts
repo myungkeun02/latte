@@ -263,7 +263,7 @@ function makeRoom(devices: AppDevice[]): void {
 }
 
 export class AppDeviceStore {
-  private readonly file: string;
+  readonly file: string;
   private readonly now: () => Date;
   private readonly random: (n: number) => Buffer;
   private chain: Promise<unknown> = Promise.resolve();
@@ -954,5 +954,209 @@ export class LocalTelemetryStore {
     } catch {
       /* already closed */
     }
+  }
+}
+
+/* ============================================================================
+ *  DaemonSettingsStore (`settings.json`, mode 0600)
+ * ========================================================================== */
+
+export type ConnectionMode = 'relay' | 'tailscale' | 'local';
+
+export interface DaemonSettings {
+  connectionMode: ConnectionMode;
+  relayUrl?: string;
+  tailscaleUrl?: string;
+  defaultAutoOrchestrate: boolean;
+  defaultWorktree: boolean;
+  workspaceRoot?: string;
+  notifyChat: boolean;
+  notifyApprovals: boolean;
+  notifySessionDone: boolean;
+}
+
+export interface DaemonSettingsStoreOptions {
+  file: string;
+  defaultRelayUrl?: string;
+}
+
+const CONNECTION_MODES = new Set<ConnectionMode>(['relay', 'tailscale', 'local']);
+
+export function isConnectionMode(v: unknown): v is ConnectionMode {
+  return typeof v === 'string' && CONNECTION_MODES.has(v as ConnectionMode);
+}
+
+export function defaultDaemonSettings(defaultRelayUrl?: string): DaemonSettings {
+  const relayUrl = validatePairingBaseUrl(defaultRelayUrl);
+  return {
+    connectionMode: relayUrl ? 'relay' : 'local',
+    ...(relayUrl ? { relayUrl } : {}),
+    defaultAutoOrchestrate: true,
+    defaultWorktree: true,
+    notifyChat: true,
+    notifyApprovals: true,
+    notifySessionDone: true,
+  };
+}
+
+function validateWorkspaceRootSetting(raw: unknown): string | undefined {
+  if (raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new DaemonHttpError(400, 'invalid_settings', 'workspaceRoot must be a string or null.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 512 || /[\0\r\n]/.test(trimmed)) {
+    throw new DaemonHttpError(400, 'invalid_settings', 'workspaceRoot contains invalid characters or exceeds 512 chars.');
+  }
+  return trimmed;
+}
+
+function validateOptionalUrlSetting(field: 'relayUrl' | 'tailscaleUrl', raw: unknown): string | undefined {
+  if (raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new DaemonHttpError(400, 'invalid_settings', `${field} must be a URL string or null.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const normalized = validatePairingBaseUrl(trimmed);
+  if (!normalized) {
+    throw new DaemonHttpError(400, 'invalid_settings', `${field} must be a valid http(s) URL.`);
+  }
+  return normalized;
+}
+
+export function validateAndApplySettingsPatch(
+  current: DaemonSettings,
+  patch: Record<string, unknown>,
+): DaemonSettings {
+  const next: DaemonSettings = { ...current };
+
+  if (patch.connectionMode !== undefined) {
+    if (!isConnectionMode(patch.connectionMode)) {
+      throw new DaemonHttpError(400, 'invalid_settings', 'connectionMode must be one of: relay, tailscale, local.');
+    }
+    next.connectionMode = patch.connectionMode;
+  }
+
+  if (patch.relayUrl !== undefined) {
+    const validated = validateOptionalUrlSetting('relayUrl', patch.relayUrl);
+    if (validated) next.relayUrl = validated;
+    else delete next.relayUrl;
+  }
+
+  if (patch.tailscaleUrl !== undefined) {
+    const validated = validateOptionalUrlSetting('tailscaleUrl', patch.tailscaleUrl);
+    if (validated) next.tailscaleUrl = validated;
+    else delete next.tailscaleUrl;
+  }
+
+  if (patch.workspaceRoot !== undefined) {
+    const validated = validateWorkspaceRootSetting(patch.workspaceRoot);
+    if (validated) next.workspaceRoot = validated;
+    else delete next.workspaceRoot;
+  }
+
+  const boolFields = [
+    'defaultAutoOrchestrate',
+    'defaultWorktree',
+    'notifyChat',
+    'notifyApprovals',
+    'notifySessionDone',
+  ] as const;
+
+  for (const key of boolFields) {
+    if (patch[key] !== undefined) {
+      if (typeof patch[key] !== 'boolean') {
+        throw new DaemonHttpError(400, 'invalid_settings', `${key} must be a boolean.`);
+      }
+      next[key] = patch[key];
+    }
+  }
+
+  return next;
+}
+
+export class DaemonSettingsStore {
+  readonly file: string;
+  private readonly defaultRelayUrl?: string;
+  private chain: Promise<unknown> = Promise.resolve();
+  private tmpSeq = 0;
+
+  constructor(opts: DaemonSettingsStoreOptions) {
+    this.file = opts.file;
+    this.defaultRelayUrl = validatePairingBaseUrl(opts.defaultRelayUrl);
+  }
+
+  async read(): Promise<DaemonSettings> {
+    let text: string;
+    try {
+      text = await fs.readFile(this.file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return defaultDaemonSettings(this.defaultRelayUrl);
+      }
+      throw err;
+    }
+
+    let raw: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return defaultDaemonSettings(this.defaultRelayUrl);
+      }
+      raw = parsed as Record<string, unknown>;
+    } catch {
+      return defaultDaemonSettings(this.defaultRelayUrl);
+    }
+
+    const base = defaultDaemonSettings(this.defaultRelayUrl);
+    const relayUrl =
+      'relayUrl' in raw
+        ? typeof raw.relayUrl === 'string'
+          ? validatePairingBaseUrl(raw.relayUrl)
+          : undefined
+        : base.relayUrl;
+    const tailscaleUrl =
+      typeof raw.tailscaleUrl === 'string' ? validatePairingBaseUrl(raw.tailscaleUrl) : undefined;
+    const workspaceRoot =
+      typeof raw.workspaceRoot === 'string' && raw.workspaceRoot.trim() && !/[\0\r\n]/.test(raw.workspaceRoot)
+        ? raw.workspaceRoot.trim().slice(0, 512)
+        : undefined;
+    const connectionMode: ConnectionMode = isConnectionMode(raw.connectionMode)
+      ? raw.connectionMode
+      : relayUrl
+        ? 'relay'
+        : 'local';
+
+    return {
+      connectionMode,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(tailscaleUrl ? { tailscaleUrl } : {}),
+      defaultAutoOrchestrate:
+        typeof raw.defaultAutoOrchestrate === 'boolean' ? raw.defaultAutoOrchestrate : base.defaultAutoOrchestrate,
+      defaultWorktree:
+        typeof raw.defaultWorktree === 'boolean' ? raw.defaultWorktree : base.defaultWorktree,
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+      notifyChat: typeof raw.notifyChat === 'boolean' ? raw.notifyChat : base.notifyChat,
+      notifyApprovals:
+        typeof raw.notifyApprovals === 'boolean' ? raw.notifyApprovals : base.notifyApprovals,
+      notifySessionDone:
+        typeof raw.notifySessionDone === 'boolean' ? raw.notifySessionDone : base.notifySessionDone,
+    };
+  }
+
+  update(patch: Record<string, unknown>): Promise<DaemonSettings> {
+    const run = this.chain.catch(() => undefined).then(async () => {
+      const current = await this.read();
+      const next = validateAndApplySettingsPatch(current, patch);
+      await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const tmp = `${this.file}.${process.pid}.${++this.tmpSeq}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      await fs.rename(tmp, this.file);
+      return next;
+    });
+    this.chain = run;
+    return run;
   }
 }

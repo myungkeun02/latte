@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Network
 import UserNotifications
 import StudioCore
 
@@ -50,6 +51,7 @@ struct AXMacApp: App {
         MacDelegate.router = r
         MacDelegate.daemon = m
         s.onEvent = { e in MacNotifier.maybeNotify(e, store: s) }
+        d.onSessionDone = { session in MacNotifier.maybeNotifySessionDone(session) }
     }
 
     var body: some Scene {
@@ -89,6 +91,7 @@ struct AXMacApp: App {
                     MacDelegate.router = router
                     MacDelegate.daemon = daemon
                     store.onEvent = { e in MacNotifier.maybeNotify(e, store: store) }
+                    dev.onSessionDone = { session in MacNotifier.maybeNotifySessionDone(session) }
                     if let u = PendingRoute.take() { _ = router.handle(u, store: store) }
                 }
         }
@@ -378,6 +381,12 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @MainActor static var openOnboarding: ((OnboardingView.Step) -> Void)?
     @MainActor static var didRunLaunchTasks = false
 
+    private var wakeObserver: NSObjectProtocol?
+    private var pathMonitor: NWPathMonitor?
+    private let pathQueue = DispatchQueue(label: "dev.axstudio.mac.nwpath", qos: .utility)
+    @MainActor private var lastNetworkSatisfied: Bool?
+    @MainActor private var reconnectDebounceTask: Task<Void, Never>?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         #if DEBUG
@@ -405,23 +414,84 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         #endif
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        startReconnectMonitors()
+    }
+
+    @MainActor
+    private func startReconnectMonitors() {
+        #if DEBUG
+        if Router.debugArgValue("-ax.debugServer") != nil || UserDefaults.standard.string(forKey: "ax.section") != nil { return }
+        #endif
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleReconnect(delay: .seconds(1), forceReconnect: true)
+            }
+        }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let prev = self.lastNetworkSatisfied
+                self.lastNetworkSatisfied = satisfied
+                guard satisfied else { return }
+                let recoveredFromDrop = (prev == false)
+                if recoveredFromDrop || MacDelegate.store?.connection.isLive != true {
+                    self.scheduleReconnect(delay: .milliseconds(1200), forceReconnect: recoveredFromDrop)
+                }
+            }
+        }
+        monitor.start(queue: pathQueue)
+        pathMonitor = monitor
+    }
+
+    @MainActor
+    private func scheduleReconnect(delay: Duration, forceReconnect: Bool) {
+        reconnectDebounceTask?.cancel()
+        reconnectDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, self != nil else { return }
+            guard let store = MacDelegate.store, store.config != nil else { return }
+            await MacDelegate.daemon?.refreshStatus()
+            if forceReconnect || !store.connection.isLive {
+                await store.resume(forceReconnect: forceReconnect)
+                await MacDelegate.dev?.reconnectOnForeground()
+            }
+        }
     }
 
     /// The menu bar keeps working with every window closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        pathMonitor?.cancel()
+        pathMonitor = nil
         MainActor.assumeIsolated {
+            reconnectDebounceTask?.cancel()
+            reconnectDebounceTask = nil
             RelayPTYStore.shared.closeAll()
             MacDelegate.daemon?.shutdown()
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        // Keep macOS MenuBarExtra & window status bar polling always active; quietly refresh on focus if >=60s elapsed.
+        // Keep macOS MenuBarExtra & window status bar polling always active; quietly refresh on focus if >=60s elapsed
+        // and heal disconnected SSE streams immediately.
         Task { @MainActor in
             await MacDelegate.dev?.refreshUsageIfStale(minInterval: 60)
             await MacDelegate.daemon?.refreshStatus()
+            if let store = MacDelegate.store, store.config != nil, !store.connection.isLive {
+                await store.resume()
+                await MacDelegate.dev?.reconnectOnForeground()
+            }
         }
     }
 
@@ -458,15 +528,37 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 enum MacNotifier {
     static func maybeNotify(_ e: AppEvent, store: AppStore) {
         guard !NSApp.isActive else { return }
-        guard e.kind == .card || (e.kind == .message && !e.isOwner && e.to == nil && (e.channel ?? "").isEmpty) else { return }
+        guard NotificationPreferences.shouldNotify(event: e) else { return }
         let c = UNMutableNotificationContent()
-        c.title = e.kind == .card ? "확인이 필요해요" : (e.author?.name ?? store.status?.assistant?.name ?? "라떼")
+        switch e.kind {
+        case .card:
+            c.title = "확인이 필요해요"
+        case .delegation:
+            c.title = e.state == "done" ? "작업이 완료됐어요" : "작업 상태를 확인해 주세요"
+        default:
+            c.title = e.author?.name ?? store.status?.assistant?.name ?? "라떼"
+        }
         c.body = e.previewLine
         c.threadIdentifier = e.channel ?? "chat"
         var info: [String: Any] = ["channel": e.channel ?? ""]
         if let id = e.cardId { info["cardId"] = id }
+        if let sid = e.devSession ?? e.botChannel, !sid.isEmpty { info["devSession"] = sid }
         c.userInfo = info
         c.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ax-\(e.seq)", content: c, trigger: nil))
+    }
+
+    static func maybeNotifySessionDone(_ session: DevSession) {
+        guard !NSApp.isActive else { return }
+        guard NotificationPreferences.shouldNotifySessionDone() else { return }
+        let c = UNMutableNotificationContent()
+        c.title = session.status == "error" ? "세션 오류 · \(session.repoName)" : "세션 완료 · \(session.repoName)"
+        c.body = session.title.isEmpty ? session.displayLine : "\(session.title) — \(session.displayLine)"
+        c.threadIdentifier = session.id
+        c.userInfo = ["devSession": session.id]
+        c.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "ax-dev-done-\(session.id)", content: c, trigger: nil)
+        )
     }
 }

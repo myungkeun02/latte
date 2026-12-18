@@ -13,6 +13,8 @@ struct MarkdownView: View {
     var compact = false
     /// Optional workspace / repository root used to resolve relative image & file paths.
     var baseDirectory: String? = nil
+    /// When true (actively streaming turn), bypasses global `blockCache` / `inlineCache` to prevent O(N²) cache churn.
+    var streaming = false
 
     struct InlineImageRef: Hashable {
         var alt: String
@@ -32,7 +34,7 @@ struct MarkdownView: View {
     }
 
     var body: some View {
-        let blocks = Self.cachedParse(text)
+        let blocks = streaming ? Self.parse(Self.stripTerminalCodes(text)) : Self.cachedParse(text)
         let allImages = blocks.flatMap { block -> [InlineImageRef] in
             if case .images(let refs) = block { return refs }
             return []
@@ -50,16 +52,16 @@ struct MarkdownView: View {
     func view(for block: Block, allImages: [InlineImageRef]) -> some View {
         switch block {
         case .heading(let level, let s):
-            Text(Self.inline(s)).font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
+            Text(Self.inline(s, cache: !streaming)).font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
                 .padding(.top, compact ? 2 : 6)
         case .paragraph(let s):
-            Text(Self.inline(s)).fixedSize(horizontal: false, vertical: true)
+            Text(Self.inline(s, cache: !streaming)).fixedSize(horizontal: false, vertical: true)
         case .bullet(let items):
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•").foregroundStyle(.secondary)
-                        Text(Self.inline(item)).fixedSize(horizontal: false, vertical: true)
+                        Text(Self.inline(item, cache: !streaming)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -68,14 +70,14 @@ struct MarkdownView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) { i, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(i + 1).").monospacedDigit().foregroundStyle(.secondary)
-                        Text(Self.inline(item)).fixedSize(horizontal: false, vertical: true)
+                        Text(Self.inline(item, cache: !streaming)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         case .quote(let s):
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 2).fill(.tint.opacity(0.6)).frame(width: 3)
-                Text(Self.inline(s)).foregroundStyle(.secondary)
+                Text(Self.inline(s, cache: !streaming)).foregroundStyle(.secondary)
             }
         case .code(let lang, let code):
             CodeBlock(language: lang, code: code)
@@ -260,11 +262,13 @@ struct MarkdownView: View {
     @MainActor static var inlineCache: [String: AttributedString] = [:]
     @MainActor static var blockCache: [String: [Block]] = [:]
 
-    @MainActor static func inline(_ s: String) -> AttributedString {
-        if let hit = inlineCache[s] { return hit }
+    @MainActor static func inline(_ s: String, cache: Bool = true) -> AttributedString {
+        if cache, let hit = inlineCache[s] { return hit }
         let v = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
-        if inlineCache.count > 4000 { inlineCache.removeAll() }
-        inlineCache[s] = v
+        if cache {
+            if inlineCache.count > 4000 { inlineCache.removeAll() }
+            inlineCache[s] = v
+        }
         return v
     }
 

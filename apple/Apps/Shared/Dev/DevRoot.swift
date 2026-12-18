@@ -746,6 +746,7 @@ struct DevListView: View {
     @State private var showArchived = false
     @State private var showSnoozed = false
     @State private var naming: Naming?
+    @State private var pendingDeleteSession: DevSession?
     /// 전체 (folders) · 확인 필요 (attention queue) · 진행 중 · 오케스트레이션 (coordinator → workers) · 오류.
     @State private var show: Show = .all
     enum Show: Hashable { case all, needsYou, live, orchestration, failed }
@@ -1180,6 +1181,24 @@ struct DevListView: View {
             if done, !folderFilter.isEmpty, !dev.sessions.isEmpty, !liveFolderKeys.contains(folderFilter) { folderFilter = "" }
         }
         .onChange(of: search) { _, v in if v.isEmpty && !dev.query.isEmpty { dev.query = ""; Task { await dev.reload() } } }
+        .confirmationDialog(
+            "‘\(pendingDeleteSession?.title.isEmpty == false ? (pendingDeleteSession?.title ?? "") : "이 세션")’을(를) 지울까요?",
+            isPresented: Binding(get: { pendingDeleteSession != nil }, set: { if !$0 { pendingDeleteSession = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("지우기", role: .destructive) {
+                guard let target = pendingDeleteSession else { return }
+                pendingDeleteSession = nil
+                Task {
+                    if await dev.delete(target.id), router.devSession == target.id {
+                        router.devSession = nil
+                    }
+                }
+            }
+            Button("취소", role: .cancel) { pendingDeleteSession = nil }
+        } message: {
+            Text("세션 대화 기록이 삭제되며 되돌릴 수 없어요.")
+        }
         .refreshable {
             let devStore = dev
             let hostFilter = devStore.hostFilter
@@ -1792,7 +1811,7 @@ struct DevListView: View {
         Divider()
         Button("세션 ID 복사", systemImage: "doc.on.doc") { Clipboard.copy(s.id) }
         if s.canStop { Button("멈추기", systemImage: "stop.fill") { Task { await dev.stop(s.id) } } }
-        if s.deletable == true { Button("지우기", systemImage: "trash", role: .destructive) { Task { await dev.delete(s.id) } } }
+        if s.deletable == true { Button("지우기", systemImage: "trash", role: .destructive) { pendingDeleteSession = s } }
     }
 }
 

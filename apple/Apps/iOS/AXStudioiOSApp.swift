@@ -21,6 +21,9 @@ struct AXiOSApp: App {
             guard let d else { return }
             l.sync(sessions: sessions, approvals: s?.approvalCount ?? 0, usageBar: d.usageStatusBar())
         }
+        d.onSessionDone = { session in
+            Notifier.maybeNotifySessionDone(session)
+        }
         s.onEvent = { [weak s] e in
             guard let s else { return }
             Notifier.maybeNotify(e, store: s)
@@ -459,16 +462,39 @@ enum DevLockScreenResponder {
 enum Notifier {
     static func maybeNotify(_ e: AppEvent, store: AppStore) {
         guard UIApplication.shared.applicationState != .active else { return }
-        guard e.kind == .card || (e.kind == .message && !e.isOwner && e.to == nil && (e.channel ?? "").isEmpty) else { return }
+        guard NotificationPreferences.shouldNotify(event: e) else { return }
         let c = UNMutableNotificationContent()
-        c.title = e.kind == .card ? "확인이 필요해요" : (e.author?.name ?? store.status?.assistant?.name ?? "라떼")
+        switch e.kind {
+        case .card:
+            c.title = "확인이 필요해요"
+        case .delegation:
+            c.title = e.state == "done" ? "작업이 완료됐어요" : "작업 상태를 확인해 주세요"
+        default:
+            c.title = e.author?.name ?? store.status?.assistant?.name ?? "라떼"
+        }
         c.body = e.previewLine
         c.threadIdentifier = e.channel ?? "chat"
         c.categoryIdentifier = e.kind == .card ? NotificationIDs.open : NotificationIDs.message
         c.userInfo = ["channel": e.channel ?? "", "seq": e.seq] as [String: Any]
         if let id = e.cardId { c.userInfo["cardId"] = id }
+        if let sid = e.devSession ?? e.botChannel, !sid.isEmpty { c.userInfo["devSession"] = sid }
         c.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ax-\(e.seq)", content: c, trigger: nil))
+    }
+
+    static func maybeNotifySessionDone(_ session: DevSession) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        guard NotificationPreferences.shouldNotifySessionDone() else { return }
+        let c = UNMutableNotificationContent()
+        c.title = session.status == "error" ? "세션 오류 · \(session.repoName)" : "세션 완료 · \(session.repoName)"
+        c.body = session.title.isEmpty ? session.displayLine : "\(session.title) — \(session.displayLine)"
+        c.threadIdentifier = session.id
+        c.categoryIdentifier = NotificationIDs.open
+        c.userInfo = ["devSession": session.id]
+        c.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "ax-dev-done-\(session.id)", content: c, trigger: nil)
+        )
     }
 }
 
