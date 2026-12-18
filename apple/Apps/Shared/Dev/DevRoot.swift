@@ -8,6 +8,7 @@ struct DevRoot: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.isActiveTab) private var isActiveTab
     @Environment(\.desktopDetailWidth) private var envDetailWidth
+    @Environment(\.isDesktopSplitShell) private var isDesktopSplitShell
     @State private var newSession = false
     /// Project the next new session starts in (set by a project header's "+").
     @State private var newSessionProject: String?
@@ -29,7 +30,14 @@ struct DevRoot: View {
 
     var body: some View {
         ZStack {
-            if useSplit { split } else { stack }
+            if isDesktopSplitShell {
+                // In SplitRoot (Mac & regular iPad), AppSidebar already IS the session tree — render detail directly!
+                desktopDetail
+            } else if useSplit {
+                split
+            } else {
+                stack
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
@@ -88,6 +96,18 @@ struct DevRoot: View {
                     DevSessionView(sessionId: ref.id, onOpenFanout: { activeFanoutId = $0 }).id(ref.id)
                 }
         }
+    }
+
+    /// Desktop detail pane when embedded inside `SplitRoot` (left `AppSidebar` already hosts the full session tree).
+    var desktopDetail: some View {
+        NavigationStack {
+            if let id = router.devSession {
+                DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: false).id(id)
+            } else {
+                DevOverview(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId, newSessionProject: $newSessionProject)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity)
     }
 
     /// List + session side by side (no nested split view: it squeezes the detail column on the Mac).
@@ -230,7 +250,8 @@ struct DevOverview: View {
                             ForEach(rows.prefix(6)) { r in
                                 Button { router.devSession = r.id } label: {
                                     DevSessionRow(session: r.session, showRepo: true, pinned: dev.org.isPinned(r.id),
-                                                  treeWorking: r.isEffectivelyWorking, treePill: DevTreeRowView.pill(for: r))
+                                                  treeWorking: r.isEffectivelyWorking, treePill: DevTreeRowView.pill(for: r),
+                                                  treeWorkingCount: r.workingBelowCount)
                                         .padding(.horizontal, 12).padding(.vertical, 6)
                                         .contentShape(.rect)
                                         .card(cornerRadius: 16)
@@ -263,35 +284,50 @@ struct DevOverview: View {
 
     private var hero: some View {
         let vendors = Vendor.activeHeaderVendors(from: dev.models)
-        return VStack(alignment: .leading, spacing: 10) {
-            Button { showProvidersInfo.toggle() } label: {
-                HStack(spacing: 6) {
-                    ForEach(vendors, id: \.self) { v in AgentLogo(vendor: v, size: 16).help(v.label) }
+        let corgiMood: LatteCorgiMood = dev.running.isEmpty ? .idle : .working
+        return HStack(alignment: .center, spacing: 18) {
+            LatteCorgiView(size: 88, mood: corgiMood)
+                .help(dev.running.isEmpty ? "라떼가 새 작업을 기다리고 있어요" : "에이전트 \(dev.running.count)개가 열심히 일하고 있어요")
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button { showProvidersInfo.toggle() } label: {
+                    HStack(spacing: 6) {
+                        ForEach(vendors, id: \.self) { v in AgentLogo(vendor: v, size: 16).help(v.label) }
+                        Text("멀티모델 하네스 · \(vendors.count)개 프로바이더")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .opacity(0.92)
+                    .contentShape(.rect)
                 }
-                .opacity(0.85)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("사용 가능한 AI: \(vendors.map(\.label).joined(separator: ", "))")
-            .popover(isPresented: $showProvidersInfo) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("사용 가능한 AI").font(.headline)
-                    ForEach(vendors, id: \.self) { v in
-                        let modelCount = dev.models.filter { ($0.vendor == .gemini ? .agy : $0.vendor) == v }.count
-                        HStack(spacing: 8) {
-                            AgentLogo(vendor: v, size: 18)
-                            Text(v.label).font(.subheadline)
-                            Spacer(minLength: 12)
-                            Text(modelCount > 0 ? "\(modelCount)개 모델" : "연결됨")
-                                .font(.caption).foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityLabel("사용 가능한 AI: \(vendors.map(\.label).joined(separator: ", "))")
+                .popover(isPresented: $showProvidersInfo) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("사용 가능한 AI").font(.headline)
+                        ForEach(vendors, id: \.self) { v in
+                            let modelCount = dev.models.filter { ($0.vendor == .gemini ? .agy : $0.vendor) == v }.count
+                            HStack(spacing: 8) {
+                                AgentLogo(vendor: v, size: 18)
+                                Text(v.label).font(.subheadline)
+                                Spacer(minLength: 12)
+                                Text(modelCount > 0 ? "\(modelCount)개 모델" : "연결됨")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    .padding(14)
+                    .presentationCompactAdaptation(.popover)
                 }
-                .padding(14)
-                .presentationCompactAdaptation(.popover)
+                Text("무엇을 만들까요?")
+                    .font(.title.weight(.semibold))
+                Text(dev.running.isEmpty
+                     ? "한 번 지시하면 하위 세션으로 나눠 병렬 작업하고 교차 검수해요."
+                     : "지금 에이전트 \(dev.running.count)개가 작업을 진행하고 있어요.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
-            Text("무엇을 만들까요?")
-                .font(.title.weight(.semibold))
+            Spacer(minLength: 0)
         }
     }
 
@@ -837,7 +873,7 @@ struct DevListView: View {
         let working = workingTree
         let showWorkingSection = show == .all && !working.roots.isEmpty && search.isEmpty && folderFilter.isEmpty
         let showIdleHint = show == .all && search.isEmpty && folderFilter.isEmpty && dev.loadedOnce && !dev.sessions.isEmpty && attn.items.isEmpty && openAsks.isEmpty && working.roots.isEmpty
-        let baseList = List(selection: Binding(get: { router.devSession }, set: { router.devSession = $0 })) {
+        let baseList = List {
             Section {
                 VStack(alignment: .leading, spacing: isCompactLandscape ? 4 : 8) {
                     DevFleetStrip(
@@ -1606,13 +1642,41 @@ struct DevListView: View {
         return actions(
             DevTreeRowView(row: r, showRepo: showRepo, pinned: dev.org.isPinned(r.id),
                            parentTitle: r.detachedParent.map(parentTitle),
-                           onToggle: { withAnimation(.snappy) { toggle(r.id) } }),
-            r.session
+                           onToggle: { withAnimation(.snappy) { toggle(r.id) } },
+                           onSelect: { router.devSession = r.id }),
+            r.session,
+            wrapInSelectButton: false
         )
     }
 
-    @ViewBuilder func actions<V: View>(_ content: V, _ s: DevSession) -> some View {
-        let base = content.tag(s.id)
+    @ViewBuilder func actions<V: View>(_ content: V, _ s: DevSession, wrapInSelectButton: Bool = true) -> some View {
+        let selected = router.devSession == s.id
+        let rowView = Group {
+            if wrapInSelectButton {
+                Button { router.devSession = s.id } label: {
+                    content
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+            } else {
+                content
+            }
+        }
+        let base = rowView
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.13) : .clear)
+                    .overlay(alignment: .leading) {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(Color.accentColor)
+                                .frame(width: 3)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .padding(.horizontal, 4)
+            )
             .contextMenu { rowMenu(s) }
         #if os(iOS)
         let withSwipe = base
@@ -1797,6 +1861,8 @@ struct DevSessionRow: View {
     var treeWorking = false
     /// Tree rollup pill (e.g. "하위 3 · 작업 중 1"), built by `DevTreeRowView.pill(for:)`.
     var treePill: Pill? = nil
+    /// Exact count of working descendants in the tree (used to merge subsession progress into one single pill).
+    var treeWorkingCount: Int = 0
     /// Sub-session style: smaller avatar, lighter title, and an explicit live / idle indicator next to the time.
     var subStyle = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1888,11 +1954,8 @@ struct DevSessionRow: View {
                 if hasBadges {
                     // wraps instead of running off the row on a 375pt iPhone / narrow split pane (pills never shrink)
                     TodoFlow(spacing: 5, lineSpacing: 4) {
-                        if let treePill { treePill }
-                        if let w = work {
-                            Pill(text: "하위 \(w.done)/\(w.total)", symbol: "point.3.connected.trianglepath.dotted", tint: w.busy ? .purple : w.failed ? .red : w.done < w.total ? .orange : .green)
-                                .help("이 세션이 맡긴 하위 작업 \(w.total)개 중 \(w.done)개가 끝났어요. 보라: 진행 중 · 주황: 남은 작업 있음 · 빨강: 실패 · 초록: 모두 끝")
-                        }
+                        // Single deduplicated subsession pill: never show both `↳ 하위 N · 작업 중 M` and `하위 X/Y` side by side.
+                        mergedSubsessionPill
                         if session.resumable == true && !session.isBusy {
                             Pill(text: "재개 가능", symbol: "arrow.clockwise", tint: .blue)
                         }
@@ -1917,6 +1980,37 @@ struct DevSessionRow: View {
     }
     /// Progress of everything this session runs (nil when it runs nothing).
     var work: DevWorkProgress? { dev.workProgress(of: session) }
+    /// One merged subsession pill combining tree rollup + orchestration completion so two "하위 …" badges never collide.
+    @ViewBuilder var mergedSubsessionPill: some View {
+        if let treePill, let w = work {
+            if treeWorkingCount > 0 {
+                Pill(
+                    text: "완료 \(w.done)/\(w.total) · 작업 중 \(treeWorkingCount)",
+                    symbol: "arrow.turn.down.right",
+                    tint: .green
+                )
+                .help("하위 작업 \(w.total)개 중 \(w.done)개 완료 · \(treeWorkingCount)개 작업 중")
+            } else if w.done > 0 {
+                Pill(
+                    text: "완료 \(w.done)/\(w.total)",
+                    symbol: "arrow.turn.down.right",
+                    tint: w.failed ? .red : w.busy ? .purple : (w.done == w.total ? .green : .orange)
+                )
+                .help("하위 작업 \(w.total)개 중 \(w.done)개가 끝났어요.")
+            } else {
+                treePill
+            }
+        } else if let treePill {
+            treePill
+        } else if let w = work {
+            Pill(
+                text: "하위 \(w.done)/\(w.total)",
+                symbol: "point.3.connected.trianglepath.dotted",
+                tint: w.busy ? .purple : w.failed ? .red : w.done < w.total ? .orange : .green
+            )
+            .help("이 세션이 맡긴 하위 작업 \(w.total)개 중 \(w.done)개가 끝났어요. 보라: 진행 중 · 주황: 남은 작업 있음 · 빨강: 실패 · 초록: 모두 끝")
+        }
+    }
     var hasBadges: Bool {
         work != nil || (session.resumable == true && !session.isBusy) || dev.usageForSession(session.id) != nil
             || treePill != nil || session.participants.count > 1 || session.pr != nil || (session.unreadMessages ?? 0) > 0 || !(session.subagents ?? []).isEmpty
@@ -1931,6 +2025,7 @@ struct DevTreeRowView: View {
     var pinned: Bool
     var parentTitle: String?
     var onToggle: () -> Void
+    var onSelect: (() -> Void)? = nil
 
     /// Width of one rail column; the depth-1 rail sits under the main row's avatar centre.
     static let column: CGFloat = 18
@@ -1944,8 +2039,7 @@ struct DevTreeRowView: View {
     private var mainRow: some View {
         HStack(alignment: .top, spacing: 4) {
             disclosure(height: 42)
-            DevSessionRow(session: row.session, showRepo: showRepo, pinned: pinned, parentTitle: parentTitle,
-                          treeWorking: row.isEffectivelyWorking, treePill: Self.pill(for: row))
+            rowContent(subStyle: false)
         }
     }
 
@@ -1954,8 +2048,7 @@ struct DevTreeRowView: View {
         return HStack(alignment: .top, spacing: 0) {
             Color.clear.frame(width: lead, height: 1)
             HStack(alignment: .top, spacing: 2) {
-                DevSessionRow(session: row.session, showRepo: showRepo, pinned: pinned, parentTitle: parentTitle,
-                              treeWorking: row.isEffectivelyWorking, treePill: Self.pill(for: row), subStyle: true)
+                rowContent(subStyle: true)
                 if row.childCount > 0 { disclosure(height: 34) }
             }
             .padding(.leading, 8).padding(.trailing, 4).padding(.vertical, 2)
@@ -1966,6 +2059,30 @@ struct DevTreeRowView: View {
                          origin: Self.railOrigin, column: Self.column, elbowY: 19)
                 .fill(Color.secondary.opacity(0.4))
                 .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private func rowContent(subStyle: Bool) -> some View {
+        let rowView = DevSessionRow(
+            session: row.session,
+            showRepo: showRepo,
+            pinned: pinned,
+            parentTitle: parentTitle,
+            treeWorking: row.isEffectivelyWorking,
+            treePill: Self.pill(for: row),
+            treeWorkingCount: row.workingBelowCount,
+            subStyle: subStyle
+        )
+        if let onSelect {
+            Button(action: onSelect) {
+                rowView
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+        } else {
+            rowView
         }
     }
 

@@ -595,6 +595,14 @@ struct DevSessionView: View {
                 panelTab = .issues
                 panel = true
             }
+        case "simulator", "sim":
+            if supportsSplitWorkspace {
+                workspace.root = workspace.root.ensuring(.simulator, axis: .horizontal, ratio: 0.52)
+                layoutStore.save(workspace, for: sessionId)
+            } else {
+                panelTab = .simulator
+                panel = true
+            }
         default:
             break
         }
@@ -713,6 +721,12 @@ struct DevSessionView: View {
                 .toggleStyle(.button)
                 .help("브라우저 미리보기·디자인 모드 패널 토글")
 
+                Toggle(isOn: Binding(get: { workspace.root.contains(.simulator) }, set: { _ in togglePane(.simulator) })) {
+                    Label("시뮬레이터", systemImage: DevPaneKind.simulator.symbol)
+                }
+                .toggleStyle(.button)
+                .help("iOS 시뮬레이터 라이브 패널 토글")
+
                 Toggle(isOn: Binding(get: { workspace.root.contains(.terminal) }, set: { _ in togglePane(.terminal) })) {
                     Label("터미널", systemImage: workspace.root.contains(.terminal) ? "terminal.fill" : DevPaneKind.terminal.symbol)
                 }
@@ -751,7 +765,7 @@ struct DevSessionView: View {
             }
         }
         ToolbarItem(placement: .primaryAction) {
-            Button { askLatteAboutSession() } label: { Label("라떼에게 묻기", systemImage: "cup.and.saucer") }
+            Button { askLatteAboutSession() } label: { Label("라떼에게 묻기", systemImage: "pawprint.fill") }
                 .help("이 세션의 상태·최근 오류를 라떼에게 물어봐요")
                 .disabled(session == nil)
         }
@@ -1139,7 +1153,7 @@ struct DevTurnView: View {
                 // what the AI said and did, in the order it happened
                 ForEach(parts) { part in
                     switch part {
-                    case .text(let t, _): MarkdownView(text: t, compact: true)
+                    case .text(let t, _): MarkdownView(text: t, compact: true, baseDirectory: sessionRepoPath)
                     case .tools(let tools): ToolGroup(tools: tools, running: isActiveTurn, sessionId: sessionId)
                     }
                 }
@@ -1147,7 +1161,11 @@ struct DevTurnView: View {
                 if let tools = turn.tools, !tools.isEmpty {
                     ToolsSummary(tools: tools, expanded: $showTools, running: isActiveTurn, sessionId: sessionId)
                 }
-                if !turn.text.isEmpty { MarkdownView(text: turn.text, compact: true) }
+                if !turn.text.isEmpty { MarkdownView(text: turn.text, compact: true, baseDirectory: sessionRepoPath) }
+            }
+            let toolImages = toolOutputImageRefs
+            if !toolImages.isEmpty {
+                MarkdownImageGalleryStrip(refs: toolImages, allRefs: toolImages, baseDirectory: sessionRepoPath)
             }
             if let atts = turn.attachments, !atts.isEmpty {
                 let imgs = Self.uniqueDescriptors(atts.filter(\.isImage).map(FileDescriptor.from(attachment:)))
@@ -1274,10 +1292,31 @@ struct DevTurnView: View {
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderless)
-            MarkdownView(text: turn.text, compact: true)
+            MarkdownView(text: turn.text, compact: true, baseDirectory: sessionRepoPath)
         }
         .padding(14)
         .card(cornerRadius: 20, tint: fromChild ? .indigo : .teal)
+    }
+
+    private var sessionRepoPath: String? {
+        let p = dev.session(sessionId)?.repoPath ?? ""
+        return p.isEmpty ? nil : p
+    }
+
+    /// Generated image paths appearing in tool outputs (excluding any already shown inline in the turn's markdown text).
+    private var toolOutputImageRefs: [MarkdownView.InlineImageRef] {
+        guard let tools = turn.tools, !tools.isEmpty else { return [] }
+        let alreadyInText = Set(MarkdownView.extractImageRefs(from: turn.text).map(\.rawPath))
+        var out: [MarkdownView.InlineImageRef] = []
+        var seen = alreadyInText
+        for t in tools {
+            for blob in [t.output, t.summary].compactMap({ $0 }) where !blob.isEmpty {
+                for ref in MarkdownView.extractImageRefs(from: blob) {
+                    if seen.insert(ref.rawPath).inserted { out.append(ref) }
+                }
+            }
+        }
+        return out
     }
 
     /// A message from one of this session's own sub-sessions (its report).
@@ -1605,6 +1644,8 @@ struct DevComposer: View {
     @State private var clipboardImage = false
     /// The 옵션 popover (thinking depth, approvals, collaboration, context).
     @State private var showOptions = false
+    /// Popover for automatic multi-model orchestration & cross-review team.
+    @State private var showAutoOrch = false
     @FocusState private var focused: Bool
     @State private var voice = VoiceInputController()
     @AppStorage(VoiceInputSettings.autoSendKey) private var autoSendVoice = VoiceInputSettings.defaultAutoSend
@@ -1809,6 +1850,7 @@ struct DevComposer: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     if multi { multiPill } else { modelChip }
+                    if session.parentId == nil { autoOrchestratePill }
                     // non-default approval mode only (계획만 · 모두 묻기); 자동 lives in 옵션
                     if (session.approvalMode ?? "auto") != "auto" { modeMenu }
                     // fixed thinking depth only; 자동 lives in 옵션 (effortMenu already hides itself for Antigravity)
@@ -1868,6 +1910,132 @@ struct DevComposer: View {
         .buttonStyle(.plain)
         .contextMenu {
             Button("한 AI로", systemImage: "person") { setMulti(false) }
+        }
+    }
+
+    /// Root-session toggle + popover for built-in multi-model auto-orchestration & cross-review.
+    var autoOrchestratePill: some View {
+        let on = session.isAutoOrchestrateEnabled
+        return Button { showAutoOrch.toggle() } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                Text("자동 협업")
+                Text(on ? "ON" : "OFF")
+                    .font(.system(size: 9, weight: .bold))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(on ? Color.indigo.opacity(0.22) : Color.primary.opacity(0.08)))
+            }
+            .lineLimit(1)
+            .controlChip(tint: on ? .indigo : nil)
+        }
+        .buttonStyle(.plain)
+        .help(on ? "자동 멀티모델 협업 켜짐 · 클릭해서 추천 팀 구성 보기" : "자동 멀티모델 협업 꺼짐 · 클릭해서 켜기")
+        .popover(isPresented: $showAutoOrch, arrowEdge: .top) {
+            autoOrchestratePopover
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var effectiveRecommendedTeam: DevOrchestrationTeam? {
+        if let team = session.recommendedTeam { return team }
+        if let pid = dev.projectId(of: session), let p = dev.project(pid) {
+            return DevOrchestrationTeam(
+                coordinator: p.roles.coordinator,
+                ui: p.roles.ui,
+                backend: p.roles.backend,
+                review: p.roles.review
+            )
+        }
+        return nil
+    }
+
+    private var autoOrchestratePopover: some View {
+        let on = session.isAutoOrchestrateEnabled
+        let team = effectiveRecommendedTeam
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { session.isAutoOrchestrateEnabled },
+                    set: { next in
+                        Task { await dev.setAutoOrchestrate(sessionId: session.id, enabled: next) }
+                    }
+                )) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .foregroundStyle(.indigo)
+                        Text("자동 멀티모델 협업")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            Text("작업을 자동으로 하위 세션으로 나누고 다른 회사 모델끼리 교차 검수해요")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let team {
+                Divider().opacity(0.5)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("추천 팀 구성")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    if !team.coordinator.isEmpty {
+                        teamRoleRow("지휘자", symbol: "star.fill", tint: .orange, models: [team.coordinator])
+                    }
+                    if !team.ui.isEmpty {
+                        teamRoleRow("UI", symbol: "paintbrush.fill", tint: .pink, models: team.ui)
+                    }
+                    if !team.backend.isEmpty {
+                        teamRoleRow("백엔드", symbol: "server.rack", tint: .blue, models: team.backend)
+                    }
+                    if !team.review.isEmpty {
+                        teamRoleRow("교차 검수", symbol: "checkmark.shield.fill", tint: .green, models: team.review)
+                    }
+                }
+                .opacity(on ? 1.0 : 0.55)
+            } else if !dev.models.isEmpty {
+                Divider().opacity(0.5)
+                let vendors = Vendor.activeHeaderVendors(from: dev.models)
+                HStack(spacing: 6) {
+                    ForEach(vendors, id: \.self) { v in AgentLogo(vendor: v, size: 15) }
+                    Text("연결된 \(vendors.count)개 프로바이더 모델로 자동 배정돼요")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 310, alignment: .leading)
+    }
+
+    private func teamRoleRow(_ title: String, symbol: String, tint: Color, models: [String]) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 72, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(models, id: \.self) { m in
+                    HStack(spacing: 5) {
+                        AgentLogo(vendor: dev.model(m)?.vendor ?? Vendor.of(model: m), size: 13)
+                        Text(dev.model(m)?.chipLabel ?? plainModelName(m))
+                            .font(.caption)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
         }
     }
 

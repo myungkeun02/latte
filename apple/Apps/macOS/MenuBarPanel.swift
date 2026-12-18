@@ -46,9 +46,7 @@ struct MenuBarPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 28, height: 28)
+            LatteCorgiAvatar(size: 20, animated: false)
             VStack(alignment: .leading, spacing: 2) {
                 Text("AX DevStudio").font(.headline)
                 HStack(spacing: 5) {

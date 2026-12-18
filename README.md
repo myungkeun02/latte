@@ -1,145 +1,204 @@
+<div align="center">
+
+<img src="./docs/assets/latte-corgi-icon.png" alt="AX DevStudio — Latte the Welsh Corgi" width="140" />
+
 # AX DevStudio
 
-> **Open-source, Apple-native Multi-AI Coding Orchestration Studio** — orchestrate Claude Code, OpenAI Codex, Antigravity (`agy`), OpenCode, Gemini CLI, DeepSeek, and Kimi across your Mac(s) and iPhone with a Dev-Only Control Tower (**Latte**), Zero-Postgres local daemon, and self-hostable Cloud Relay & APNs Push server.
+### Apple-Native Multi-AI Coding Orchestration Studio
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg)](https://nodejs.org)
-[![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-black.svg)](#apple-native-app)
+**Give one task to one session — AX DevStudio automatically fans out across different AI models, enforces cross-vendor code review, runs live Browser & iOS Simulator QA, and reports back to your Mac and iPhone.**
 
----
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
+[![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
+[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#apple-native-experience)
+[![Zero Postgres](https://img.shields.io/badge/Daemon-Zero--DB%20Local--First-6366F1.svg?style=flat-square)](#architecture)
 
-## Why AX DevStudio?
+[Features](#-key-features) · [Auto-Orchestration Harness](#-built-in-multi-model-cross-review-harness) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [CLI Reference](#-cli-reference) · [Contributing](./CONTRIBUTING.md)
 
-Modern AI-assisted engineering quickly fragments across terminal windows, multiple AI vendors, git worktrees, and machines. **AX DevStudio** unifies them into one fast, native, zero-Electron workflow:
-
-- **True Cross-Vendor Collaboration**: Invoke Claude Code, Codex, Antigravity (`agy`), OpenCode, DeepSeek, and Kimi in the same session (`@mentions`, `each` / `relay` modes, cross-family `discuss` / `build` / `ship` pipelines with mandatory cross-vendor review, and in-turn `consult_agent` second opinions).
-- **Keep-Alive Official CLI Pool + Unified Auto-Mode Safety**: Keeps official CLI binaries warm (`claude stream-json`, `codex app-server`, `acp`) with zero `--dangerously-*` bypasses. One shared permission policy engine auto-approves safe in-workspace work and escalates destructive/external/secret operations to owner approval cards.
-- **Dev-Only Control Tower ("Latte")**: A dedicated engineering chief-of-staff that monitors sessions, PRs, CI checks, and rate limits; speaks in exact file paths and error logs; supports on-device Apple Speech voice control; and attaches inline via `LatteAsk` on any Diff, PR, Session, or Attention item.
-- **Orca-Parity Review & Orchestration Harness**:
-  - Coordinator → Worker **Task DAG orchestration** (up to 12 tasks, 3-strike circuit breaker, 11 stdio MCP tools)
-  - Parallel **Worktree Fan-out Compare** with hunk-level cherry-picking and protected-branch merge guards
-  - **Inline Diff Annotator** & Git Commit / Hook-Fix / Push / PR / CI-Fix loop
-  - **Resizable Split Workspace** (Chat, Diff, Browser Preview + **Design Mode** DOM/React Fiber grabber, Embedded PTY Terminal, PRs, GitHub/Linear Issues)
-  - Unified **"Needs You" Attention Queue** + 5h/7d **Subscription Rate-Limit & Burn-Rate Monitor** with auto-continue & fallback
-- **Mac + iPhone Anywhere (Zero Tailscale Required)**: Pair your iPhone in 10 seconds by scanning a QR code using the lightweight, self-hostable **Cloud Relay + Centralized APNs Push Server** — complete with Dynamic Island Live Activities, lock-screen `DEV_PERM`/`DEV_ASK` approvals, subdomain-isolated `WKWebView` previews, and WebSocket PTY terminals.
+</div>
 
 ---
 
-## Architecture
+## ✨ Why AX DevStudio?
+
+AI coding workflows today shatter across half a dozen terminals, separate vendor CLIs, manual git worktrees, unreviewed agent diffs, and tethered desks. **AX DevStudio** brings everything into one native, zero-Electron Apple studio built around a simple premise:
+
+> **One prompt in. Multi-model execution, cross-vendor verification, and visual QA out.**
+
+| | What AX DevStudio Does Out of the Box |
+|---|---|
+| 🤖 **Built-In Multi-Model Harness** | Enabled by default on every root session. Automatically splits multi-file work into parallel **git worktree subsessions** using the best **live-detected models** installed on your Mac (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Gemini`) and attaches mandatory **cross-family review** (`Anthropic` ↔ `OpenAI` ↔ `Google` / `DeepSeek`). |
+| 🐶 **Meet Latte (Dev Control Tower)** | Our animated Welsh Corgi engineering chief-of-staff monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
+| 🧪 **Autonomous Browser & iOS Simulator QA** | Built-in right-side **Live iOS Simulator** (`xcrun simctl`) and **Browser Preview + Design Mode** (`aside` CLI / Chromium QA) let agents boot simulators, capture screenshots, test live DOM/UI, and verify visually before declaring done. |
+| 🗂️ **Familiar Session-First Workspace** | Clean developer sidebar with **Main-Session Working Rollup** (when subsessions work, the root session rises cleanly to the top; expand `>` to inspect nested worker trees), inline generated image previews, built-in `FileViewer`, PTY terminal, and diff annotator. |
+| 📱 **Mac + iPhone Anywhere (Zero Tailscale)** | Pair your iPhone in 10 seconds via QR code using the self-hostable **Cloud Relay + APNs Push Server** — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
+| 🔄 **Live Model Discovery & Safe CLI Updater** | Dynamically probes installed CLIs for their latest models and checks/updates `claude`, `codex`, `opencode`, `gemini`, `agy`, and `aside` safely (allowlisted `execFile` only — never `curl \| sh`). |
+
+---
+
+## 🧠 Built-In Multi-Model Cross-Review Harness
+
+Unlike tools that leave orchestration up to manual prompts, AX DevStudio ships with an **Auto-Orchestrate & Cross-Vendor Review Harness** built directly into the runtime (`packages/core/src/dev-studio/harness.ts`) and turned **ON by default** (toggleable per session with one click in the composer):
+
+```mermaid
+flowchart LR
+    Owner["You: One Task"] --> Coord["Main Coordinator Session"]
+    Coord -->|"Simple question / 1-file fix"| Direct["Answer or Fix Directly"]
+    Coord -->|"Feature / Refactor (orchestrate_plan)"| W1["Worker 1 (Worktree)\ne.g. Claude Opus · UI"]
+    Coord -->|"Parallel Task"| W2["Worker 2 (Worktree)\ne.g. Codex / OpenCode · Backend"]
+    W1 --> R1["Cross-Family Reviewer\n(Different Vendor Required)"]
+    W2 --> R2["Cross-Family Reviewer\n(Different Vendor Required)"]
+    R1 -->|"Findings → worker_send"| W1
+    R2 -->|"Findings → worker_send"| W2
+    R1 -->|"PASS + Browser / Simulator QA"| Synth["Main Session\nFinal Verification & Report"]
+    R2 -->|"PASS + Full Tests"| Synth
+```
+
+- **Dynamic Team Recommendation**: Inspects the actual CLIs installed on your machine via `model-catalog.ts` and assigns complementary flagship models across distinct model families — no stale hardcoded model lists.
+- **Strict Cross-Vendor Verification**: Reviewers are always selected from a **different model family** than the implementer (`collab.ts` enforces this at code level; `harness.ts` encodes it into every orchestration DAG).
+- **3-Strike Circuit Breaker & Auto-Wake**: Worker tasks retry up to 3 times without tripping on rate-limit holds; when all workers settle, AX DevStudio wakes the main session once with an aggregated report.
+- **Built-In Visual QA Tools (`ax` MCP Server)**: Every agent receives standardized stdio MCP tools across Claude, Codex, and ACP CLIs:
+  - Orchestration: `orchestrate_plan`, `worker_status`, `worker_read`, `worker_send`, `propose_subsession`, `consult_agent`, `cleanup_children`, `wait_for_ci`
+  - Visual & Interactive QA: `browser_show`, `browser_qa` (`aside` / Chromium), `sim_status`, `sim_boot`, `sim_screenshot`, `sim_open_url`
+  - Owner Interaction: `report_status`, `ask_owner`
+
+---
+
+## 🍎 Apple-Native Experience
+
+Built 100% in **SwiftUI** for **macOS, iPadOS, and iOS 26.1+ (Liquid Glass)** — fast startup, low memory footprint, native gestures, keyboard shortcuts, and Widgets:
+
+- **Unified Session-First Sidebar**: `+ 새 세션`, animated Welsh Corgi **Latte** shortcut, attention badge, `작업 중` main-session rollup (`>` expandable subsession trees), session search, compact token/rate-limit footer, and 1-click Settings / CLI Updates / iPhone QR.
+- **Resizable Split Workspace**: Pair your session chat side-by-side with **Diff Annotator**, **Browser Preview + Design Mode** (DOM/React Fiber inspector), **Live iOS Simulator Pane**, **Embedded SwiftTerm PTY Terminal**, **PRs**, and **GitHub/Linear Issues**.
+- **Inline Media & Built-In File Viewer**: Generated PNG/JPG/WebP/GIF images render inline as tappable thumbnails opening the built-in `ImageGalleryViewer`; workspace file paths open directly in `FileViewer` (code, PDF, media, QuickLook).
+- **Clean Token & Subscription Rate-Limit Monitor**: Track 5-hour / 7-day windows, burn rate, and per-session token usage across Claude, Codex, OpenCode, and Antigravity with automatic rate-limit wait & fallback.
+
+---
+
+## 🏗️ Architecture
 
 ```mermaid
 flowchart TB
     subgraph Apple["Apple Native Apps (SwiftUI · macOS / iPadOS / iOS 26.1+)"]
-        App["Latte Control Tower · Dev Studio · Attention Inbox · Fleet & Usage"]
-        Tools["Diff Annotator · Fan-out Compare · Browser Design Mode · SwiftTerm PTY"]
+        Shell["Session-First Sidebar · Animated Latte Corgi · Usage & CLI Updates"]
+        Workspace["Dev Session · Diff Annotator · Browser Preview · Live iOS Simulator · PTY"]
     end
 
-    subgraph Cloud["services/relay-push (Self-Hostable Cloud Relay & APNs Push)"]
+    subgraph Cloud["services/relay-push (Optional Self-Hostable Relay & APNs Push)"]
         Relay["*.relay.<domain> Subdomain Router + Multiplexed Tunnel"]
         Push["Centralized APNs HTTP/2 Service (Alert + Live Activity)"]
     end
 
     subgraph Daemon["packages/daemon (Zero-Postgres Local Mac/Linux Daemon)"]
-        Core["packages/core — DevHub · AgentPool · Policy · Orchestration · Worktrees"]
+        Core["packages/core — Harness · AgentPool · Policy · Orchestration · Simulator · Browser QA"]
         Latte["packages/latte — Dev-Only Latte (node:sqlite + 14 Dev Tools + Proactive)"]
+        Updater["CLI Version Checker & Safe Allowlisted Updater + Live Model Catalog"]
         PTY["WebSocket PTY (/m/v1/app/dev/pty) + Local Preview Proxy"]
     end
 
-    Apple <-->|"HTTPS / SSE / WSS PTY\n(LAN Direct or Cloud Relay)"| Relay
+    Apple <-->|"HTTPS / SSE / WSS PTY\n(Localhost, LAN, or Cloud Relay)"| Relay
     Relay <==>|"Outbound Persistent TLS Tunnel"| Daemon
     Daemon -->|"POST /v1/push/send"| Push
     Push -->|"APNs Alert & Dynamic Island"| Apple
     Daemon <--> Core
     Daemon <--> Latte
+    Daemon <--> Updater
     Daemon <--> PTY
 ```
 
----
+### Monorepo Layout
 
-## Monorepo Layout
-
-| Path | Package | Description |
+| Path | Package | Responsibility |
 |---|---|---|
-| `packages/core` | `@ax-devstudio/core` | Zero-DB multi-AI DevStudio engine (session scanner, keep-alive `AgentPool`, Auto-Mode policy, `CollabRunner`, `OrchestrationDesk`, `FanoutDesk`, `PrFeedbackWatcher`, `CiWakeWatcher`, `DevHub`, `devnode`). |
-| `packages/latte` | `@ax-devstudio/latte` | Zero-Postgres Dev-Only Latte Control Tower (`node:sqlite`, Act-First planner, 14 dev tools, proactive `planFlush`, inline `LatteAsk` HTTP/SSE). |
-| `packages/daemon` | `@ax-devstudio/daemon` | Standalone HTTP/SSE/PTY daemon, pairing & QR generator, Relay tunnel client, Push/LiveActivity monitor, and `ax-devstudio` CLI. |
-| `services/relay-push` | `@ax-devstudio/relay-push` | Lightweight, privacy-by-design Cloud Relay (subdomain routing preserving `WKWebView` `ax_web` cookies, zero-buffered SSE, 423 lockout) + APNs HTTP/2 Push server (`Dockerfile` + `fly.toml.example`). |
-| `apple` | `AXDevStudio` + `StudioCore` | Native SwiftUI macOS / iPadOS / iOS / Widgets apps (XcodeGen + Swift Package). |
+| [`packages/core`](./packages/core) | `@ax-devstudio/core` | Zero-DB DevStudio engine: live model catalog, multi-model cross-review harness, keep-alive `AgentPool`, Auto-Mode safety policy, `CollabRunner`, `OrchestrationDesk`, `FanoutDesk`, `simulator.ts` (`simctl`), `browser-qa.ts` (`aside`/Chromium), `DevHub`, and stdio `ax` MCP server. |
+| [`packages/latte`](./packages/latte) | `@ax-devstudio/latte` | Zero-Postgres Dev-Only Control Tower (`node:sqlite`, Act-First planner, 14 dev tools, proactive briefings, inline `LatteAsk` HTTP/SSE). |
+| [`packages/daemon`](./packages/daemon) | `@ax-devstudio/daemon` | Standalone HTTP/SSE/PTY daemon, QR pairing, Relay tunnel client, Push/Live Activity monitor, safe CLI auto-updater, and `ax-devstudio` CLI. |
+| [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | Privacy-by-design Cloud Relay (per-machine subdomain isolation, zero-buffered SSE, lockout guard) + APNs HTTP/2 Push server (`Dockerfile` + `fly.toml.example`). |
+| [`apple`](./apple) | `AXDevStudio` + `StudioCore` | Native SwiftUI macOS / iPadOS / iOS / Widgets apps (XcodeGen + Swift Package). |
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 ### Prerequisites
 - **Node.js 22+** (Node 24 recommended for built-in `node:sqlite`) and **pnpm**
-- At least one supported coding CLI installed (`claude`, `codex`, `agy`, `opencode`, `gemini`) or an OpenAI-compatible API key
+- One or more official coding CLIs installed (`claude`, `codex`, `agy`, `opencode`, `gemini`, optionally `aside`)
 - For Apple native apps: **macOS 26.1+ / Xcode 27+** and [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
 
-### 1. Install, Build & Test the Backend Workspace
+### 1. Clone, Build & Test the Backend
 
 ```bash
+git clone https://github.com/ax-devstudio/ax-devstudio.git
+cd ax-devstudio
 pnpm install
 pnpm build
 pnpm test
 ```
 
-### 2. Check Your Local AI Environment
+### 2. Build & Install the Native macOS App
 
 ```bash
-node packages/daemon/dist/cli.js doctor
+# Builds Release AXDevStudio.app with bundled local daemon launcher and installs to /Applications
+apple/scripts/mac-install.sh
+open /Applications/AXDevStudio.app
 ```
 
-### 3. Start the Local Daemon & Generate a Pairing QR Code
+On first launch, **AXDevStudio** automatically starts the bundled local daemon, connects over `127.0.0.1`, discovers your installed AI CLIs and latest models, and greets you with a single-screen Latte onboarding sheet.
+
+### 3. Pair Your iPhone / iPad (Optional)
+
+- **Same Wi-Fi / LAN**: Click the QR icon (`⇧⌘P`) in the sidebar footer and scan from the iOS app.
+- **Anywhere via Self-Hosted Cloud Relay**: See [`services/relay-push/README.md`](./services/relay-push/README.md) for 1-command Docker / Fly.io deployment:
 
 ```bash
-# Terminal 1: Start the local daemon (HTTP + SSE + Dev-Latte + PTY)
-node packages/daemon/dist/cli.js serve
-
-# Terminal 2: Generate a 6-digit pairing QR code for iPhone / iPad / Mac
-node packages/daemon/dist/cli.js pair
-```
-
-### 4. (Optional) Self-Host the Cloud Relay & APNs Push Server
-
-See [`services/relay-push/README.md`](./services/relay-push/README.md) for local testing, Docker, and Fly.io one-command deployment:
-
-```bash
+# 1. Start or deploy the relay
 pnpm --filter @ax-devstudio/relay-push dev
-```
 
-Then register your Mac and connect your daemon to your relay:
-
-```bash
-# 1. Register your machine with the Cloud Relay (saves ~/.ax-devstudio/relay.json with mode 0600)
+# 2. Register your Mac (stores credentials in ~/.ax-devstudio/relay.json with mode 0600)
 node packages/daemon/dist/cli.js relay register --relay https://relay.example.com --token "$AX_RELAY_REG_TOKEN"
 
-# 2. Start the daemon connected to the relay (auto-registers if open registration is enabled)
+# 3. Serve connected to the relay
 node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 ```
 
-### 5. Build the Apple Native App (macOS / iPadOS / iOS)
+---
+
+## 🛠️ CLI Reference
 
 ```bash
-cd apple
-swift test --package-path Packages/StudioCore
-xcodegen generate
-open AXDevStudio.xcodeproj
+# Inspect installed AI CLIs, versions, Node runtime, and workspace health
+node packages/daemon/dist/cli.js doctor
+
+# Start the local daemon (HTTP + SSE + Dev-Latte + PTY + Simulator/Browser QA)
+node packages/daemon/dist/cli.js serve
+
+# Generate a 6-digit QR pairing code for iPhone / iPad / Mac
+node packages/daemon/dist/cli.js pair
+
+# Check installed vs. latest versions of claude, codex, opencode, gemini, agy, aside
+node packages/daemon/dist/cli.js cli status
+
+# Safely update one CLI or all outdated CLIs (and immediately refresh model catalog)
+node packages/daemon/dist/cli.js cli update all
 ```
 
 ---
 
-## Security & Privacy
+## 🔒 Security & Privacy
 
-- **Zero-telemetry local-first execution**: Your source code, transcripts, and CLI credentials stay on your own machine (`~/.ax-devstudio/`).
-- **No credential exfiltration**: Official CLI binaries are executed directly using your existing login; API keys and tokens are automatically masked from prompts, logs, and instructions views.
-- **Privacy-by-design Relay**: `services/relay-push` never logs request/response bodies, `Authorization` headers, cookies, or push tokens, and isolates `WKWebView` origins per machine via subdomains.
+- **Local-first, zero telemetry**: Source code, session transcripts, and credentials remain on your machine (`~/.ax-devstudio/`).
+- **No `--dangerously-*` bypasses**: Official CLIs run warm under one shared permission policy engine that auto-allows safe in-workspace actions and escalates destructive, secret, or external operations to interactive approval cards.
+- **No `curl | sh` updaters**: Every CLI update, Simulator call (`xcrun simctl`), and Browser QA invocation uses strictly allowlisted `execFile` arguments without shell interpolation.
+- **Automatic secret masking**: API keys, bearer tokens, private keys, and URL credentials are scrubbed from logs, transcripts, and instruction views.
+- **Privacy-by-design Relay**: `services/relay-push` never logs request/response bodies, `Authorization` headers, cookies, or push tokens.
 
 ---
 
-## Contributing
+## 🤝 Contributing
 
-Contributions, bug reports, and new ACP CLI provider adapters are warmly welcome! See [`CONTRIBUTING.md`](./CONTRIBUTING.md) to get started.
+Contributions, bug reports, UI polish, and new ACP/CLI provider adapters are warmly welcome! Please read [`CONTRIBUTING.md`](./CONTRIBUTING.md) before opening a pull request.
 
-## License
+## 📄 License
 
-[MIT](./LICENSE)
+Released under the [MIT License](./LICENSE).

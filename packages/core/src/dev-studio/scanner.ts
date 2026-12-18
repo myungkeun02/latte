@@ -2096,6 +2096,8 @@ export function studioSummary(s: StoredStudioSession): DevSessionSummary {
     ...(s.background ? { background: true } : {}),
     ...(s.feature ? { feature: s.feature } : {}),
     ...(s.workerRole ? { workerRole: s.workerRole } : {}),
+    ...(s.autoOrchestrate !== undefined ? { autoOrchestrate: s.autoOrchestrate } : {}),
+    ...(s.recommendedTeam ? { recommendedTeam: s.recommendedTeam } : {}),
     ...(openAsks.length ? { openAsks: openAsks.length, latestAsk: openAsks.at(-1) } : {}),
     deletable: true,
   };
@@ -2147,6 +2149,8 @@ export function overlaySummary(base: DevSessionSummary, o: StoredStudioSession):
     ...(o.background ? { background: true } : {}),
     ...(o.feature ? { feature: o.feature } : {}),
     ...(o.workerRole ? { workerRole: o.workerRole } : {}),
+    ...(o.autoOrchestrate !== undefined ? { autoOrchestrate: o.autoOrchestrate } : {}),
+    ...(o.recommendedTeam ? { recommendedTeam: o.recommendedTeam } : {}),
     ...(() => {
       const openAsks = storedOpenAsks(o);
       return openAsks.length ? { openAsks: openAsks.length, latestAsk: openAsks.at(-1) } : {};

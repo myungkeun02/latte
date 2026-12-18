@@ -3,7 +3,7 @@ import WebKit
 import StudioCore
 
 enum DevPanelTab: String, CaseIterable, Identifiable {
-    case changes, pr, issues, preview, terminal, sessions
+    case changes, pr, issues, preview, simulator, terminal, sessions
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -11,6 +11,7 @@ enum DevPanelTab: String, CaseIterable, Identifiable {
         case .pr: "PR"
         case .issues: "이슈"
         case .preview: "미리보기"
+        case .simulator: "시뮬레이터"
         case .terminal: "터미널"
         case .sessions: "세션"
         }
@@ -21,6 +22,7 @@ enum DevPanelTab: String, CaseIterable, Identifiable {
         case .pr: "arrow.triangle.pull"
         case .issues: "smallcircle.filled.circle"
         case .preview: "globe"
+        case .simulator: "iphone"
         case .terminal: "terminal"
         case .sessions: "point.3.connected.trianglepath.dotted"
         }
@@ -81,6 +83,9 @@ struct DevPanel: View {
                     onOpenChatPane: onClosePanel
                 )
                 .id(sessionId)
+            case .simulator:
+                DevSimulatorPaneView(sessionId: sessionId)
+                    .id(sessionId)
             case .terminal:
                 DevTerminalPaneView(
                     sessionId: sessionId,
@@ -304,7 +309,7 @@ struct PRPanel: View {
                 Haptics.tap()
                 ask(about: nil, all: prs)
             } label: {
-                Label("라떼에게 묻기", systemImage: "cup.and.saucer").font(.caption.weight(.semibold))
+                Label("라떼에게 묻기", systemImage: "pawprint.fill").font(.caption.weight(.semibold))
             }
             .buttonStyle(.glass)
             .controlSize(.small)
@@ -419,7 +424,7 @@ struct PRCard: View {
                     Button("GitHub에서 열기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small)
                 }
                 if let onAskLatte {
-                    Button("라떼에게 묻기", systemImage: "cup.and.saucer") { onAskLatte(pr) }
+                    Button("라떼에게 묻기", systemImage: "pawprint.fill") { onAskLatte(pr) }
                         .buttonStyle(.glass).controlSize(.small)
                 }
                 if let sid = sessionId, pr.state == "OPEN", pr.checks?.state == "failure" {

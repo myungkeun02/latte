@@ -57,6 +57,45 @@ export {
 
 // Stores & queues
 export {
+  recommendOrchestrationRoles,
+  recommendOrchestrationTeam,
+  crossFamilyReviewerFor,
+  defaultCoordinatorBlock,
+} from './dev-studio/harness.js';
+export {
+  isValidSimulatorTarget,
+  validateSimulatorUrl,
+  isValidBundleId,
+  parsePngDimensions,
+  parseSimctlDevices,
+  selectBestIphoneSimulator,
+  listSimulators,
+  bootSimulator,
+  captureSimulatorScreenshot,
+  openSimulatorUrl,
+  launchSimulatorApp,
+  type SimulatorExec,
+  type SimulatorExecOpts,
+  type SimulatorDevice,
+  type SimulatorListResult,
+  type SimulatorBootResult,
+  type SimulatorScreenshotResult,
+  type SimulatorActionResult,
+} from './dev-studio/simulator.js';
+export {
+  validateBrowserQaUrl,
+  detectBrowserEngines,
+  extractHtmlTitle,
+  checkDomSelector,
+  runBrowserQa,
+  type BrowserQaExec,
+  type BrowserQaStatus,
+  type DetectBrowserEnginesOpts,
+  type BrowserQaInput,
+  type BrowserQaResult,
+  type BrowserQaExecOpts,
+} from './dev-studio/browser-qa.js';
+export {
   DevProjectStore,
   PROJECT_ID_RE,
   COORDINATOR_VENDORS,
@@ -277,7 +316,12 @@ export {
   type AcpCliSpec,
 } from './dev-studio/agents/acp-registry.js';
 export { AgentPool } from './dev-studio/agents/pool.js';
-export { SubsessionBroker } from './dev-studio/agents/subsession-broker.js';
+export {
+  SubsessionBroker,
+  SIMULATOR_TOOLS,
+  BROWSER_QA_TOOL,
+  AX_TOOLS,
+} from './dev-studio/agents/subsession-broker.js';
 export {
   autoVerdict,
   commandReason,

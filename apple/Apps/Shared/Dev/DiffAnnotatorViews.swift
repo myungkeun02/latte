@@ -60,7 +60,7 @@ struct AnnotatablePatchView: View {
                     title: "변경 리뷰"
                 )
             } label: {
-                Label("라떼에게 묻기", systemImage: "cup.and.saucer")
+                Label("라떼에게 묻기", systemImage: "pawprint.fill")
                     .font(.caption2.weight(.semibold))
             }
             .buttonStyle(.glass)

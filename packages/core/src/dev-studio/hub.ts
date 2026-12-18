@@ -2548,6 +2548,8 @@ export class DevHub {
       }).catch(() => undefined);
     } else if (action === 'resume' && body.automated === true) {
       this.invalidateHostList(r.host);
+    } else if (action === 'setAutoOrchestrate') {
+      this.invalidateHostList(r.host);
     } else if (
       (action === 'send' && (body.collab === undefined || body.collab === null) && !res.queued)
       || action === 'review' || action === 'applyReview' || action === 'resume'

@@ -39,6 +39,7 @@ import { DevBus } from './bus.js';
 import { interruptedResumePrompt, isSessionResumable, LiveTurnJournal, MAX_RESUME_ATTEMPTS } from './live-journal.js';
 import { CollabRunner, type CollabExec } from './collab.js';
 import { DevProjectStore, isCoordinatorCapableModel, isProjectMainSession, projectCoordinatorBlock, type DevStudioProject } from './dev-projects.js';
+import { defaultCoordinatorBlock, recommendOrchestrationRoles } from './harness.js';
 import { buildInvocation } from './invocation.js';
 import { OrchestrationDesk } from './orchestration.js';
 import type { PrCache } from './prs.js';
@@ -58,7 +59,7 @@ import {
 import { devRateLimitKey } from './opencode-usage.js';
 import { buildDevUsageEvent, defaultDevAccount, DevUsageLedger, type DevUsageEvent } from './usage-rollup.js';
 import {
-  isDirectApiModel, resolveDevModel, resolveSpokenDevModel,
+  devModels, isDirectApiModel, resolveDevModel, resolveSpokenDevModel,
   type DevModelOption, type DevPermission, type DevRateLimitReading, type DevReviewPayload, type DevSubsessionProposal,
   type DevSessionStatus, type DevSessionSummary, type DevTool, type DevTurn, type DevTurnUsage, type DevWorkerRole,
   type DevQueuedMessage, type DevUsageLimitState, type HostId, type StoredStudioSession, type Vendor,
@@ -467,6 +468,8 @@ export interface RunnerDeps {
   fetch?: typeof fetch;
   /** Whether OpenAI Codex CLI runs are enabled on this host (default true unless explicitly disabled). */
   codexEnabled?: boolean;
+  /** Optional supplier of available Dev Studio models for dynamic multi-model team recommendation. */
+  availableModels?: () => readonly DevModelOption[];
   /** Opens a web page in the owner's app browser-live screen (`browser_show` MCP tool). */
   browserShow?: import('./types.js').DevBrowserShowHandler;
   /** Shared Dev Studio project registry store (`<axHome>/dev-studio/projects.json`). */
@@ -1387,6 +1390,24 @@ export class DevRunner {
     return enabled;
   }
 
+  /** Enables or disables built-in multi-model auto-orchestration for a session (default `true` on root sessions). */
+  async setAutoOrchestrate(sessionId: string, enabled: boolean): Promise<boolean> {
+    await this.editQueue(sessionId, (_q, s) => {
+      s.autoOrchestrate = enabled;
+      delete s.projectBlockHash;
+    });
+    this.changed(sessionId);
+    return enabled;
+  }
+
+  /** Returns live available models on this host for dynamic multi-model harness recommendations. */
+  availableModels(): readonly DevModelOption[] {
+    if (this.deps.availableModels) return this.deps.availableModels();
+    return devModels(this.deps.userHome, {
+      codexEnabled: this.deps.codexEnabled !== false,
+    });
+  }
+
   /** Assigns or clears the Dev Studio project id on a session's overlay (creating the overlay if absent when assigning). */
   async setProject(sessionId: string, projectId: string | null, opts?: { emit?: boolean }): Promise<string | null> {
     if (!projectId) {
@@ -1716,6 +1737,7 @@ export class DevRunner {
     reportTo?: string;
     confined?: boolean;
     prFeedback?: boolean;
+    autoOrchestrate?: boolean;
     issueRef?: DevIssueRef;
     fanoutId?: string;
     projectId?: string;
@@ -1751,6 +1773,7 @@ export class DevRunner {
       ...(input.worktree ? { worktree: true } : {}),
       ...(input.confined ? { confined: true } : {}),
       ...(input.prFeedback ? { prFeedback: true } : {}),
+      ...(typeof input.autoOrchestrate === 'boolean' ? { autoOrchestrate: input.autoOrchestrate } : {}),
       ...(branch ? { branch } : {}),
       ...(input.issueRef ? { issueRef: input.issueRef } : {}),
       ...(input.fanoutId ? { fanoutId: input.fanoutId } : {}),
@@ -1960,12 +1983,16 @@ export class DevRunner {
           const slash = model.vendor === 'claude' && !!resumeId && /^\/compact(\s|$)/.test(effectivePrompt);
           const sessionSource = overlay?.source ?? fresh?.summary.source ?? loaded.summary.source;
           const coordinatorCapable = isCoordinatorCapableModel(model.id, { source: sessionSource });
-          const sessionProject = overlay?.projectId && !overlay.parentId && !overlay.confined && coordinatorCapable
+          const isRootSession = !overlay?.parentId && !loaded.summary.parentId && !overlay?.confined && !loaded.summary.confined;
+          const autoOrchestrateEnabled = overlay?.autoOrchestrate !== false;
+          const sessionProject = overlay?.projectId && isRootSession && coordinatorCapable && autoOrchestrateEnabled
             ? await this.getProject(overlay.projectId)
             : undefined;
           const isMain = Boolean(sessionProject && isProjectMainSession(sessionProject, input.sessionId, this.hostId));
-          const projectBlock = sessionProject && sessionProject.orchestration !== 'off'
-            ? projectCoordinatorBlock(sessionProject, { isMain })
+          const projectBlock = isRootSession && coordinatorCapable && autoOrchestrateEnabled
+            ? sessionProject
+              ? (sessionProject.orchestration !== 'off' ? projectCoordinatorBlock(sessionProject, { isMain }) : undefined)
+              : defaultCoordinatorBlock(recommendOrchestrationRoles(this.availableModels()), { hasAside: hasAside() })
             : undefined;
           const projectBlockHash = projectBlock
             ? crypto.createHash('sha256').update(projectBlock).digest('hex').slice(0, 16)

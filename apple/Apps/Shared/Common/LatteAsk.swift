@@ -121,7 +121,7 @@ struct LatteAskSheet: View {
     private var working: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                ProgressView()
+                LatteCorgiAvatar(size: 26, mood: .thinking, animated: true)
                 Text("라떼가 보고 있어요…").foregroundStyle(.secondary)
             }
             Text("내용에 따라 몇 분 걸릴 수 있어요.").font(.footnote).foregroundStyle(.tertiary)
@@ -131,7 +131,10 @@ struct LatteAskSheet: View {
 
     @ViewBuilder private func answer(_ a: LatteAnswer) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("라떼", systemImage: "cup.and.saucer.fill").font(.caption.weight(.semibold)).foregroundStyle(.brown)
+            HStack(spacing: 6) {
+                LatteCorgiAvatar(size: 18, animated: false)
+                Text("라떼").font(.caption.weight(.semibold)).foregroundStyle(.brown)
+            }
             if a.failed == true {
                 Text(a.text ?? "답을 받지 못했어요.").foregroundStyle(.secondary)
             } else {

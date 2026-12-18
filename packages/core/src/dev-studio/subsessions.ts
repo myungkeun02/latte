@@ -19,8 +19,11 @@ import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ASK_OWNER_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec } from './agents/subsession-broker.js';
+import { ASK_OWNER_TOOL, BROWSER_QA_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SIMULATOR_TOOLS, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec } from './agents/subsession-broker.js';
+import { insideWorkspace, isSecretPath } from './agents/policy.js';
+import { runBrowserQa } from './browser-qa.js';
 import { detectCiWaitsFromText, parseGithubRepoSlug, parsePrInput } from './ci-wake.js';
+import { bootSimulator, captureSimulatorScreenshot, listSimulators, openSimulatorUrl } from './simulator.js';
 import type { DevRunner } from './runner.js';
 import { gitCmd, loadStudioSession, studioSessionsDir } from './scanner.js';
 import {
@@ -398,6 +401,8 @@ export class SubsessionDesk {
       if (tool === BROWSER_SHOW_TOOL) return this.browserShow(sessionId, args);
       if (tool === CLEANUP_CHILDREN_TOOL) return this.cleanupChildren(sessionId, args);
       if (tool === WAIT_FOR_CI_TOOL) return this.waitForCi(sessionId, args);
+      if ((SIMULATOR_TOOLS as readonly string[]).includes(tool)) return this.handleSimulatorTool(sessionId, tool, args);
+      if (tool === BROWSER_QA_TOOL) return this.browserQa(sessionId, args);
       if ((ORCHESTRATE_TOOLS as readonly string[]).includes(tool)) return this.runner.orchestration.handleTool(sessionId, tool, args);
       return this.propose(sessionId, args, signal);
     });
@@ -729,6 +734,116 @@ export class SubsessionDesk {
     });
     if (!res.ok) throw new Error(res.message);
     return res.message;
+  }
+
+  private async resolveScreenshotPath(sessionId: string, rawPath: string, kind: 'sim' | 'web'): Promise<string> {
+    const clean = rawPath.trim();
+    if (clean) {
+      if (/[\x00-\x1f\x7f]/.test(clean) || clean.length > 400) {
+        throw new Error('Invalid screenshot file path.');
+      }
+      const loaded = await this.runner.load(sessionId);
+      const workspace = loaded?.overlay?.repoPath || loaded?.summary.repoPath || '';
+      if (!workspace) throw new Error('Workspace path is unavailable for custom screenshotPath.');
+      const resolved = path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(workspace, clean);
+      if (
+        !insideWorkspace(resolved, {
+          cwd: workspace,
+          ...(this.runner.deps.userHome ? { home: this.runner.deps.userHome } : {}),
+          strictCwd: true,
+        })
+        || isSecretPath(resolved)
+      ) {
+        throw new Error('Screenshot path must be inside the session workspace and not a secret file.');
+      }
+      return resolved.toLowerCase().endsWith('.png') ? resolved : `${resolved}.png`;
+    }
+    const safeId = sessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48) || 'session';
+    const stamp = Date.now().toString(36);
+    const rand = crypto.randomBytes(3).toString('hex');
+    return path.join(this.runner.deps.axHome, 'dev-studio', 'screenshots', `${safeId}-${kind}-${stamp}-${rand}.png`);
+  }
+
+  /** Built-in iOS Simulator MCP tools (`sim_status`, `sim_boot`, `sim_screenshot`, `sim_open_url`). */
+  async handleSimulatorTool(sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> {
+    if (tool === 'sim_status') {
+      const res = await listSimulators();
+      if (!res.available) throw new Error(res.error ?? 'macOS Xcode Simulator unavailable on this host.');
+      const bootedLines = res.booted.length
+        ? res.booted.map((d) => `- [Booted] ${d.name} (${d.runtime}) — ${d.udid}`)
+        : ['- (none booted)'];
+      const shutdownLines = res.devices
+        .filter((d) => d.state !== 'Booted')
+        .slice(0, 12)
+        .map((d) => `- [${d.state}] ${d.name} (${d.runtime}) — ${d.udid}`);
+      return [
+        `Available iOS Simulators (${res.devices.length} total, ${res.booted.length} booted):`,
+        'Booted:',
+        ...bootedLines,
+        ...(shutdownLines.length ? ['Shutdown (top 12):', ...shutdownLines] : []),
+      ].join('\n');
+    }
+
+    if (tool === 'sim_boot') {
+      const udid = str(args.udid).trim() || undefined;
+      const openApp = args.openApp === true;
+      const res = await bootSimulator(udid, { openApp });
+      if (!res.ok) throw new Error(res.error ?? 'Failed to boot simulator.');
+      const label = res.name ? `${res.name}${res.runtime ? ` (${res.runtime})` : ''}` : res.udid;
+      return `${res.alreadyBooted ? 'Simulator already booted' : 'Booted simulator'}: ${label} (UDID: ${res.udid})${res.openedApp ? ' [Simulator.app opened]' : ''}`;
+    }
+
+    if (tool === 'sim_screenshot') {
+      const udid = str(args.udid).trim() || undefined;
+      const savePath = await this.resolveScreenshotPath(sessionId, str(args.path), 'sim');
+      const res = await captureSimulatorScreenshot(udid, { savePath });
+      if (!res.ok) throw new Error(res.error ?? 'Failed to capture simulator screenshot.');
+      const dims = res.width && res.height ? ` (${res.width}x${res.height})` : '';
+      return `Captured iOS Simulator screenshot${dims} for ${res.udid}: ${res.path}`;
+    }
+
+    if (tool === 'sim_open_url') {
+      const url = str(args.url).trim();
+      if (!url) throw new Error('"url" is required.');
+      const udid = str(args.udid).trim() || undefined;
+      const res = await openSimulatorUrl(url, udid);
+      if (!res.ok) throw new Error(res.error ?? 'Failed to open URL in simulator.');
+      return res.message ?? `Opened ${res.url} in simulator (${res.udid}).`;
+    }
+
+    throw new Error(`Unknown simulator tool: ${tool}`);
+  }
+
+  /** Built-in autonomous Chromium / `aside` browser QA MCP tool (`browser_qa`). */
+  async browserQa(sessionId: string, args: Record<string, unknown>): Promise<string> {
+    const url = str(args.url).trim();
+    if (!url) throw new Error('"url" is required.');
+    const waitMs = typeof args.waitMs === 'number' && Number.isFinite(args.waitMs) ? args.waitMs : undefined;
+    const checkSelector = str(args.checkSelector).trim() || undefined;
+    const rawEngine = str(args.engine).trim();
+    const engine = rawEngine === 'aside' || rawEngine === 'chromium' || rawEngine === 'auto' ? rawEngine : 'auto';
+    const screenshotPath = await this.resolveScreenshotPath(sessionId, str(args.screenshotPath), 'web');
+
+    const res = await runBrowserQa(
+      {
+        url,
+        screenshotPath,
+        ...(waitMs !== undefined ? { waitMs } : {}),
+        ...(checkSelector ? { checkSelector } : {}),
+        engine,
+      },
+      { userHome: this.runner.deps.userHome },
+    );
+    if (!res.ok) throw new Error(res.error ?? res.summary ?? 'Browser QA failed.');
+    const parts = [
+      `Browser QA passed (${res.engine}): ${res.url}`,
+      ...(res.title ? [`Title: ${res.title}`] : []),
+      ...(res.domLength !== undefined ? [`DOM size: ${res.domLength} chars`] : []),
+      ...(res.selector ? [`Selector "${res.selector}": ${res.selectorMatched === false ? 'NOT FOUND' : 'matched'}`] : []),
+      ...(res.screenshotPath ? [`Screenshot saved: ${res.screenshotPath}${res.width && res.height ? ` (${res.width}x${res.height})` : ''}`] : []),
+      ...(res.summary ? [`Summary: ${res.summary}`] : []),
+    ];
+    return parts.join('\n');
   }
 
   /** `cleanup_children` MCP tool: archive this coordinator's finished children via the hub's shared rules. */

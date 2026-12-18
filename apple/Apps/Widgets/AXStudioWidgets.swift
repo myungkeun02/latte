@@ -326,7 +326,7 @@ struct LatteWidgetView: View {
         let s = entry.snapshot
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "cup.and.saucer.fill").foregroundStyle(.brown)
+                Image(systemName: "pawprint.fill").foregroundStyle(.brown)
                 Text("라떼").font(.headline)
                 Spacer()
                 if s.unread > 0 {
@@ -507,7 +507,7 @@ struct WaitingLine: View {
 struct OpenLatteControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "ax.control.latte") {
-            ControlWidgetButton(action: OpenLatteIntent()) { Label("라떼", systemImage: "cup.and.saucer.fill") }
+            ControlWidgetButton(action: OpenLatteIntent()) { Label("라떼", systemImage: "pawprint.fill") }
         }
         .displayName("라떼에게 말하기")
     }

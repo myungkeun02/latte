@@ -72,12 +72,8 @@ struct WelcomeSheetView: View {
     var body: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 8)
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 68, height: 68)
-                .clipShape(.rect(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            LatteCorgiView(size: 76, mood: .happy)
+                .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                 .accessibilityHidden(true)
             Text("AX DevStudio")
                 .font(.title.weight(.semibold))

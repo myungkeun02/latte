@@ -87,7 +87,11 @@ struct RoomView: View {
                     let built = items
                     if roomId.isEmpty {
                         if store.timeline(roomId).count <= 2 {
-                            LatteWelcomeHeader(name: assistantName, canWrite: channel?.canWrite ?? true) { prompt in
+                            LatteWelcomeHeader(
+                                name: assistantName,
+                                canWrite: channel?.canWrite ?? true,
+                                isThinking: awaitingReplySince != nil || store.latteTyping
+                            ) { prompt in
                                 Haptics.tap()
                                 store.send(prompt, in: roomId)
                             }
@@ -524,6 +528,7 @@ private struct EmptyRoomHint: View {
 struct LatteWelcomeHeader: View {
     var name: String
     var canWrite: Bool
+    var isThinking: Bool = false
     var onPrompt: (String) -> Void
 
     struct Starter: Identifiable {
@@ -541,9 +546,8 @@ struct LatteWelcomeHeader: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "cup.and.saucer.fill")
-                .font(.system(size: 36)).foregroundStyle(Color.brown)
-                .padding(18)
+            LatteCorgiView(size: 86, mood: isThinking ? .thinking : .idle)
+                .padding(8)
                 .glassEffect(.regular, in: .circle)
             VStack(spacing: 4) {
                 Text("\(name) 컨트롤 타워").font(.title3.weight(.semibold))
@@ -705,8 +709,11 @@ struct RoomHeader: View {
     var body: some View {
         let channel = store.channels.first { $0.id == roomId }
         HStack(spacing: 8) {
-            Avatar(name: roomId.isEmpty ? "라떼" : (channel?.label ?? roomId), emoji: roomId.isEmpty ? "☕" : channel?.emoji, size: 28,
-                   tint: roomId.isEmpty ? .brown : nil)
+            if roomId.isEmpty {
+                LatteCorgiAvatar(size: 28, mood: store.latteTyping ? .thinking : .idle, animated: true)
+            } else {
+                Avatar(name: channel?.label ?? roomId, emoji: channel?.emoji, size: 28, tint: nil)
+            }
             VStack(alignment: .leading, spacing: 0) {
                 Text(roomId.isEmpty ? (store.status?.assistant?.name ?? "라떼") : (channel?.label ?? roomId)).font(.headline).lineLimit(1)
                 Text(roomId.isEmpty ? "개발 컨트롤 타워 · \(store.connection.label)" : (channel?.groupName ?? ""))
@@ -747,7 +754,11 @@ struct MessageBubble: View {
         HStack(alignment: .bottom, spacing: 8) {
             if mine { Spacer(minLength: 48) }
             if !mine {
-                Avatar(name: speaker, emoji: speakerEmoji, size: 30, tint: roomId.isEmpty && event.author == nil ? .brown : nil)
+                if roomId.isEmpty && event.author == nil {
+                    LatteCorgiAvatar(size: 30, animated: false)
+                } else {
+                    Avatar(name: speaker, emoji: speakerEmoji, size: 30, tint: nil)
+                }
             }
             VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
                 if !mine {
@@ -834,7 +845,6 @@ struct MessageBubble: View {
     var bubbleShape: some Shape { RoundedRectangle(cornerRadius: 20, style: .continuous) }
     var speaker: String { event.author?.name ?? (roomId.isEmpty ? (store.status?.assistant?.name ?? "라떼") : (store.channels.first { $0.id == roomId }?.leader?.name ?? "에이전트")) }
     var speakerEmoji: String? {
-        if event.author == nil && roomId.isEmpty { return "☕" }
         if let id = event.author?.id { return store.bots?.groups.flatMap(\.bots).first { $0.id == id }?.emoji }
         return nil
     }
@@ -1226,7 +1236,11 @@ struct TypingIndicator: View {
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            Avatar(name: who, emoji: roomId.isEmpty ? "☕" : nil, size: 30, tint: roomId.isEmpty ? .brown : nil)
+            if roomId.isEmpty {
+                LatteCorgiAvatar(size: 30, mood: .thinking, animated: true)
+            } else {
+                Avatar(name: who, emoji: nil, size: 30, tint: nil)
+            }
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
                     ForEach(0..<3) { i in

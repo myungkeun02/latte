@@ -1031,10 +1031,16 @@ public final class DevStore {
         do {
             let d: DevSessionDetail = try await client.view("devstudio", query: ["session": id, "limit": "30"])
             guard connGen == connectionGen, openLoadGen[id] == gen else { return }
-            if let s = d.session {
+            if var s = d.session {
+                if s.autoOrchestrate == nil, let ao = d.autoOrchestrate { s.autoOrchestrate = ao }
+                if s.recommendedTeam == nil, let team = d.recommendedTeam { s.recommendedTeam = team }
                 let clean = normalizedSession(s)
                 // a refresh of a session already on screen keeps the older pages loaded above (dropping them jumped the list)
                 details[id] = Self.keepingEarlierPages(old: details[id], page: clean)
+                if let i = sessions.firstIndex(where: { $0.id == id }) {
+                    if let ao = clean.autoOrchestrate { sessions[i].autoOrchestrate = ao }
+                    if let team = clean.recommendedTeam { sessions[i].recommendedTeam = team }
+                }
                 reapplyLocalAskExpiry(id)
                 lastEventIds[id] = clean.streamSeq.map(String.init)
                 openFailed[id] = nil
@@ -1718,6 +1724,45 @@ public final class DevStore {
     func setEffortLocally(_ id: String, _ effort: String?) {
         if details[id] != nil { details[id]?.effort = effort }
         if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].effort = effort }
+    }
+
+    /// Toggles automatic multi-model orchestration & cross-review for a root session.
+    public func setAutoOrchestrate(sessionId: String, enabled: Bool) async {
+        let old = session(sessionId)?.autoOrchestrate
+        setAutoOrchestrateLocally(sessionId, enabled)
+        guard let client = client() else {
+            setAutoOrchestrateLocally(sessionId, old)
+            return
+        }
+        do {
+            let r: JSONValue = try await client.action(
+                "devstudio",
+                "setAutoOrchestrate",
+                ["sessionId": .string(sessionId), "enabled": .bool(enabled)],
+                as: JSONValue.self
+            )
+            if let serverEnabled = r["autoOrchestrate"]?.bool ?? r["enabled"]?.bool {
+                setAutoOrchestrateLocally(sessionId, serverEnabled)
+            }
+            if let teamValue = r["recommendedTeam"],
+               let data = try? JSONEncoder().encode(teamValue),
+               let team = try? AXJSON.decoder.decode(DevOrchestrationTeam.self, from: data) {
+                setRecommendedTeamLocally(sessionId, team)
+            }
+        } catch {
+            self.error = error.localizedDescription
+            setAutoOrchestrateLocally(sessionId, old)
+        }
+    }
+
+    func setAutoOrchestrateLocally(_ id: String, _ enabled: Bool?) {
+        if details[id] != nil { details[id]?.autoOrchestrate = enabled }
+        if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].autoOrchestrate = enabled }
+    }
+
+    func setRecommendedTeamLocally(_ id: String, _ team: DevOrchestrationTeam?) {
+        if details[id] != nil { details[id]?.recommendedTeam = team }
+        if let i = sessions.firstIndex(where: { $0.id == id }) { sessions[i].recommendedTeam = team }
     }
 
     /// "새 대화로 시작": the AIs forget the conversation so far (the transcript stays on screen).

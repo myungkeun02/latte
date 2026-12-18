@@ -15,6 +15,8 @@ import {
   defaultProjectSessionTitle, DevProjectStore, isCoordinatorCapableModel, isCoordinatorCapableSessionModel, isProjectMainSession, PROJECT_ID_RE, projectCoordinatorBlock, resolveProjectRepo,
   type DevStudioProject,
 } from './dev-projects.js';
+import { defaultCoordinatorBlock, recommendOrchestrationTeam } from './harness.js';
+import { hasAside } from './tools-rule.js';
 import { FanoutDesk, type FanoutHunkPatch } from './fanout.js';
 import {
   buildFixChecksPrompt, buildHookFailureFixPrompt, commitWorkspace, createWorkspacePr, draftCommitOrPr, pushWorkspace, readGitBranchStatus, type GitRunner,
@@ -51,7 +53,7 @@ import { SshAuthorizedKeysStore, type ManagedSshKey, type SshKeyAddResult, type 
 import type {
   DevChildReportSender, DevCleanupChildrenHandler, DevDiff, DevFanoutCompare, DevFanoutGroup, DevIssueList, DevIssueRef, DevOpenAsk, DevPR, DevQueuedMessage, DevRateLimitReading, DevRepoInfo, DevSessionDetail, DevSessionSummary, DevSimulator, DevTurn, DevWaitForCiHandler, DevWebPreview, HostId,
 } from './types.js';
-import { DEV_EFFORTS, DEV_VENDORS, publicTurn, readCodexConfiguredModel, resolveDevModel, type CollabStatus, type DevApprovalMode, type DevEffort } from './types.js';
+import { DEV_EFFORTS, DEV_VENDORS, devModels, publicTurn, readCodexConfiguredModel, resolveDevModel, type CollabStatus, type DevApprovalMode, type DevEffort, type RecommendedOrchestrationTeam } from './types.js';
 
 export interface DevHealthDetail {
   ok: boolean;
@@ -186,7 +188,7 @@ export function linkSubagentTools(turns: DevTurn[], refs: SubagentRef[]): DevTur
 export const DEV_ACTIONS = [
   'create', 'send', 'invite', 'uninvite', 'message', 'fork', 'stop', 'permission', 'subsession', 'answerAsk', 'delete', 'rename',
   'review', 'applyReview', 'queue', 'approvalMode', 'instructions', 'effort', 'warm', 'clearContext', 'files', 'resume',
-  'pruneWorktrees', 'prFeedback', 'fanoutCreate', 'fanoutPick', 'fanoutDiscard',
+  'pruneWorktrees', 'prFeedback', 'setAutoOrchestrate', 'fanoutCreate', 'fanoutPick', 'fanoutDiscard',
   'gitCommit', 'gitPush', 'gitCreatePr', 'gitDraft', 'gitFixChecks', 'createFromIssue', 'setProject',
 ] as const;
 
@@ -383,6 +385,10 @@ export class LocalDevService implements DevBackend {
       ...(o.apiDisabledReason ? { apiDisabledReason: o.apiDisabledReason } : {}),
       ...(o.fetch ? { fetch: o.fetch } : {}),
       codexEnabled: this.codexEnabled,
+      availableModels: () => devModels(this.userHome, {
+        codexEnabled: this.codexEnabled,
+        ...(this.codexModel !== undefined ? { codexModel: this.codexModel } : {}),
+      }),
       projectStore: this.projectStore,
       prCache: this.prCache,
       ...(o.archivedSessions ? { archivedSessions: o.archivedSessions } : {}),
@@ -653,6 +659,21 @@ export class LocalDevService implements DevBackend {
     return this.ghCredentials.envFor({ ...input, ...(project ? { project } : {}) });
   }
 
+  /** Returns the live dynamically recommended multi-model team for this host. */
+  recommendedTeam(): RecommendedOrchestrationTeam {
+    return recommendOrchestrationTeam(
+      devModels(this.userHome, {
+        codexEnabled: this.codexEnabled,
+        ...(this.codexModel !== undefined ? { codexModel: this.codexModel } : {}),
+      }),
+    );
+  }
+
+  /** Enables or disables built-in multi-model auto-orchestration for a session. */
+  async setAutoOrchestrate(sessionId: string, enabled: boolean): Promise<boolean> {
+    return this.runner.setAutoOrchestrate(sessionId, enabled);
+  }
+
   private async decorate(s: DevSessionSummary, mainIds?: ReadonlySet<string>): Promise<DevSessionSummary> {
     // a session this runner is not running may still work in its own desktop app (the scanner tells from its transcript)
     const own = this.runner.status(s.id);
@@ -705,6 +726,10 @@ export class LocalDevService implements DevBackend {
     if (orch) out.orchestration = orch;
     const fanout = this.fanout.summaryForSession(s.id, s.fanoutId);
     if (fanout) out.fanout = fanout;
+    if (!out.parentId && !out.confined) {
+      out.autoOrchestrate = out.autoOrchestrate !== false;
+      out.recommendedTeam = out.recommendedTeam ?? this.recommendedTeam();
+    }
     return out;
   }
 
@@ -1007,6 +1032,7 @@ export class LocalDevService implements DevBackend {
         ...(str(b.branchPrefix) ? { branchPrefix: str(b.branchPrefix) } : {}),
         ...(b.confined === true ? { confined: true } : {}),
         ...(b.prFeedback === true ? { prFeedback: true } : {}),
+        ...(typeof b.autoOrchestrate === 'boolean' ? { autoOrchestrate: b.autoOrchestrate } : {}),
         ...(projectId ? { projectId } : {}),
       });
       await audit('devstudio.create', created.id, {
@@ -1181,6 +1207,16 @@ export class LocalDevService implements DevBackend {
       return { prFeedback: enabled };
     }
 
+    if (action === 'setAutoOrchestrate') {
+      const sessionId = str(b.sessionId);
+      if (!sessionId || typeof b.enabled !== 'boolean') {
+        throw appError(400, 'invalid_input', '세션과 자동 오케스트레이션 여부(enabled: true | false)를 알려 주세요.');
+      }
+      const enabled = await this.setAutoOrchestrate(sessionId, b.enabled);
+      await audit('devstudio.auto_orchestrate', sessionId, { enabled });
+      return { autoOrchestrate: enabled, recommendedTeam: this.recommendedTeam() };
+    }
+
     if (action === 'warm') {
       // opening a session: start its agent now so the first answer comes sooner (never an error for the app)
       const sessionId = str(b.sessionId);
@@ -1223,13 +1259,18 @@ export class LocalDevService implements DevBackend {
       const vendors = [...new Set(participants.map((m) => resolveDevModel(m).vendor))];
       const hasCoordinatorModel = participants.some((m) => isCoordinatorCapableSessionModel(m, { source: sessionSource }));
       const brief = loaded.overlay?.parentId ? loaded.turns.find((t) => t.role === 'user')?.text : undefined;
-      const project = loaded.overlay?.projectId && !loaded.overlay.parentId && !loaded.overlay.confined && hasCoordinatorModel
+      const isRootSession = !loaded.overlay?.parentId && !loaded.summary.parentId && !loaded.overlay?.confined && !loaded.summary.confined;
+      const autoOrchestrateEnabled = loaded.overlay?.autoOrchestrate !== false;
+      const project = loaded.overlay?.projectId && isRootSession && hasCoordinatorModel && autoOrchestrateEnabled
         ? await this.projectStore.get(loaded.overlay.projectId).catch(() => undefined)
         : undefined;
       const isMain = Boolean(project && isProjectMainSession(project, sessionId, this.hostId));
-      const projectInstructions = project && project.orchestration !== 'off'
-        ? projectCoordinatorBlock(project, { isMain })
+      const projectInstructions = isRootSession && hasCoordinatorModel && autoOrchestrateEnabled
+        ? project
+          ? (project.orchestration !== 'off' ? projectCoordinatorBlock(project, { isMain }) : undefined)
+          : defaultCoordinatorBlock(this.recommendedTeam(), { hasAside: hasAside() })
         : undefined;
+      const projectInstructionsLabel = project ? '프로젝트 오케스트레이션 지침' : '기본 멀티모델 오케스트레이션 지침';
       const repoRoot = await gitCmd(repoPath, ['rev-parse', '--show-toplevel'], 3000).then((x) => x.trim()).catch(() => '');
       return {
         instructions: await collectInstructions({
@@ -1237,7 +1278,7 @@ export class LocalDevService implements DevBackend {
           vendors,
           home: this.userHome,
           ...(brief ? { brief } : {}),
-          ...(projectInstructions ? { projectInstructions } : {}),
+          ...(projectInstructions ? { projectInstructions, projectInstructionsLabel } : {}),
           ...(repoRoot ? { repoRoot } : {}),
         }),
       };

@@ -378,6 +378,10 @@ public struct DevSession: Decodable, Sendable, Hashable, Identifiable {
     public var projectMain: Bool?
     /// A page this session opened for the owner in the app's browser screen (login, captcha, a result to look at).
     public var live: LiveView?
+    /// Whether automatic multi-model orchestration & cross-review is enabled for this root session (defaults to true).
+    public var autoOrchestrate: Bool?
+    /// Dynamically recommended multi-model team for this session (coordinator / UI / backend / cross-review).
+    public var recommendedTeam: DevOrchestrationTeam?
 
     // detail only
     public var turns: [DevTurn]?
@@ -399,6 +403,8 @@ public struct DevSession: Decodable, Sendable, Hashable, Identifiable {
     /// 모든 작업 묻기 (off = 자동 모드, the server default).
     public var asksEverything: Bool { approvalMode == "ask" }
     public var isPlanMode: Bool { approvalMode == "plan" }
+    /// True for root sessions when automatic multi-model orchestration & cross-review is enabled (server default: on).
+    public var isAutoOrchestrateEnabled: Bool { parentId == nil && (autoOrchestrate ?? true) }
     /// A desktop-app conversation that has not been continued here yet: the next message makes the app's own copy.
     public var willCopyDesktop: Bool { copyOf == nil && clearedAt == nil && (source == "claude-code" || source == "antigravity") }
     /// The Claude app link of this desktop conversation (Remote Control on), when it is a valid claude.ai link.
@@ -561,6 +567,7 @@ public struct DevSession: Decodable, Sendable, Hashable, Identifiable {
         case id, host, source, title, repoName, repoPath, repoRemote, branch, model, participants, status, updatedAt, createdAt, turnCount
         case lastLine, parentId, worktree, pr, unreadMessages, waiting, openAsks, latestAsk, ownerAsks, deletable, approvalMode, effort, copyOf, remoteUrl, clearedAt, queue, lastTurnStatus, backgroundTasks
         case resumable, usageLimit, orchestration, confined, issueRef, fanoutId, fanout, statusNote, projectId, background, live, projectMain
+        case autoOrchestrate, recommendedTeam
         case turns, firstIndex, hasMore, gitStatus, gitDiffStat, streamSeq, subagents, collab, plugins, attach
     }
 
@@ -611,6 +618,8 @@ public struct DevSession: Decodable, Sendable, Hashable, Identifiable {
         background = opt(.background)
         live = opt(.live)
         projectMain = opt(.projectMain)
+        autoOrchestrate = opt(.autoOrchestrate)
+        recommendedTeam = opt(.recommendedTeam)
         turns = opt(.turns)
         firstIndex = opt(.firstIndex)
         hasMore = opt(.hasMore)
@@ -1617,9 +1626,58 @@ extension DevHost {
     public init(id: String, label: String, online: Bool) { self.id = id; self.label = label; self.online = online }
 }
 
+/// Dynamically recommended multi-model orchestration team for a root session.
+public struct DevOrchestrationTeam: Codable, Sendable, Hashable {
+    public var coordinator: String
+    public var ui: [String]
+    public var backend: [String]
+    public var review: [String]
+    public init(coordinator: String, ui: [String] = [], backend: [String] = [], review: [String] = []) {
+        self.coordinator = coordinator; self.ui = ui; self.backend = backend; self.review = review
+    }
+
+    enum CodingKeys: String, CodingKey { case coordinator, ui, backend, review }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        coordinator = (try? c.decodeIfPresent(String.self, forKey: .coordinator)) ?? ""
+        ui = (try? c.decodeIfPresent([String].self, forKey: .ui)) ?? []
+        backend = (try? c.decodeIfPresent([String].self, forKey: .backend)) ?? []
+        review = (try? c.decodeIfPresent([String].self, forKey: .review)) ?? []
+    }
+}
+
 public struct DevSessionDetail: Decodable, Sendable {
     public var session: DevSession?
     public var models: [DevModel]?
+    public var autoOrchestrate: Bool?
+    public var recommendedTeam: DevOrchestrationTeam?
+
+    public var isAutoOrchestrateEnabled: Bool {
+        (session?.parentId == nil) && (autoOrchestrate ?? session?.autoOrchestrate ?? true)
+    }
+
+    public init(
+        session: DevSession? = nil,
+        models: [DevModel]? = nil,
+        autoOrchestrate: Bool? = nil,
+        recommendedTeam: DevOrchestrationTeam? = nil
+    ) {
+        self.session = session
+        self.models = models
+        self.autoOrchestrate = autoOrchestrate
+        self.recommendedTeam = recommendedTeam
+    }
+
+    enum CodingKeys: String, CodingKey { case session, models, autoOrchestrate, recommendedTeam }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try? c.decodeIfPresent(DevSession.self, forKey: .session)
+        models = try? c.decodeIfPresent([DevModel].self, forKey: .models)
+        autoOrchestrate = try? c.decodeIfPresent(Bool.self, forKey: .autoOrchestrate)
+        recommendedTeam = try? c.decodeIfPresent(DevOrchestrationTeam.self, forKey: .recommendedTeam)
+    }
 }
 
 public struct DevDiff: Decodable, Sendable {

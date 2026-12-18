@@ -24,6 +24,7 @@ import {
   safeReadRepoFile,
   saveRelayCredentials,
   type DaemonServer,
+  type DaemonServerOptions,
 } from '../src/index.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -47,6 +48,9 @@ async function startTestDaemon(opts: {
   extraRoots?: string[];
   getLastSeq?: () => number;
   getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
+  invoke?: ConstructorParameters<typeof LocalDevService>[0]['invoke'];
+  simulatorOps?: DaemonServerOptions['simulatorOps'];
+  browserQaOps?: DaemonServerOptions['browserQaOps'];
 } = {}): Promise<{
   daemon: DaemonServer;
   baseUrl: string;
@@ -65,7 +69,12 @@ async function startTestDaemon(opts: {
   const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
   const devOrg = new DevOrgStore(path.join(axHome, 'dev-studio', 'organize.json'));
   const telemetry = new LocalTelemetryStore(path.join(axHome, 'telemetry.db'));
-  const local = new LocalDevService({ axHome, userHome, hostId: 'local' });
+  const local = new LocalDevService({
+    axHome,
+    userHome,
+    hostId: 'local',
+    ...(opts.invoke ? { invoke: opts.invoke, persistCache: false } : {}),
+  });
   const hub = new DevHub({ local, localLabel: 'Test Host' });
   const localToken = 'local-test-secret-token-12345';
 
@@ -83,6 +92,8 @@ async function startTestDaemon(opts: {
     latteRouter: opts.latteRouter,
     getLastSeq: opts.getLastSeq,
     getRelayStatus: opts.getRelayStatus,
+    simulatorOps: opts.simulatorOps,
+    browserQaOps: opts.browserQaOps,
   });
   const addr = await daemon.listen(0, '127.0.0.1');
   cleanups.push(async () => {
@@ -981,4 +992,239 @@ describe('@ax-devstudio/daemon', () => {
     expect(freshStudio.data.models.some((m) => m.id === 'claude:haiku')).toBe(true);
     expect(freshStudio.data.models.some((m) => m.id === 'agy:gemini-4-neon-high')).toBe(true);
   }, 20_000);
+
+  it('round-trips setAutoOrchestrate persistence and recommendedTeam across DevStudio HTTP API', async () => {
+    const prompts: string[] = [];
+    const { baseUrl, localToken, userHome } = await startTestDaemon({
+      invoke: async (_bin, _args, opts) => {
+        prompts.push(opts.input ?? '');
+        const out = [
+          JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cli-auto-1' }),
+          JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Completed.' }] } }),
+          JSON.stringify({ type: 'result', subtype: 'success', result: 'Completed.', session_id: 'cli-auto-1' }),
+        ].join('\n') + '\n';
+        opts.onStdout?.(out);
+        return { ok: true, stdout: out, stderr: '', code: 0 };
+      },
+    });
+    const repo = path.join(userHome, 'dev', 'auto-repo');
+    await fs.mkdir(repo, { recursive: true });
+    const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
+
+    // Capabilities advertise setAutoOrchestrate, simulator, and browser
+    const caps = await fetch(`${baseUrl}/m/v1/app/capabilities`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; features: string[]; actions: Record<string, string[]> }>,
+    );
+    expect(caps.actions.devstudio).toContain('setAutoOrchestrate');
+    expect(caps.features).toContain('simulator');
+    expect(caps.features).toContain('browser');
+
+    // Create standalone root session (autoOrchestrate defaults to true)
+    const created = await fetch(`${baseUrl}/m/v1/app/views/devstudio/create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ repoPath: repo, prompt: 'Build multi-module feature', models: ['claude:opus'] }),
+    }).then(
+      (r) =>
+        r.json() as Promise<{
+          ok: boolean;
+          data: {
+            sessionId: string;
+            session: {
+              autoOrchestrate?: boolean;
+              recommendedTeam?: { coordinator: string; ui: string[]; backend: string[]; review: string[] };
+            };
+          };
+        }>,
+    );
+    expect(created.ok).toBe(true);
+    const sessionId = created.data.sessionId;
+    for (let i = 0; i < 100 && prompts.length < 1; i++) await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 30));
+    expect(created.data.session.autoOrchestrate).toBe(true);
+    expect(created.data.session.recommendedTeam?.coordinator).toBeTruthy();
+    expect(created.data.session.recommendedTeam?.review.length).toBeGreaterThan(0);
+    expect(prompts[0]).toContain('## 기본 멀티모델 자동 오케스트레이션 지침');
+
+    // Disable autoOrchestrate via HTTP action & verify persistence on detail + list
+    const disabled = await fetch(`${baseUrl}/m/v1/app/views/devstudio/setAutoOrchestrate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId, enabled: false }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { autoOrchestrate: boolean; recommendedTeam: { coordinator: string } } }>);
+    expect(disabled.ok).toBe(true);
+    expect(disabled.data.autoOrchestrate).toBe(false);
+    expect(disabled.data.recommendedTeam.coordinator).toBeTruthy();
+
+    const detailOff = await fetch(`${baseUrl}/m/v1/app/views/devstudio?session=${encodeURIComponent(sessionId)}`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { session: { autoOrchestrate: boolean }; recommendedTeam: { coordinator: string } } }>,
+    );
+    expect(detailOff.ok).toBe(true);
+    expect(detailOff.data.session.autoOrchestrate).toBe(false);
+    expect(detailOff.data.recommendedTeam.coordinator).toBeTruthy();
+
+    // Re-enable autoOrchestrate via HTTP action & verify re-injection on next turn
+    const enabled = await fetch(`${baseUrl}/m/v1/app/views/devstudio/setAutoOrchestrate`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId, enabled: true }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { autoOrchestrate: boolean } }>);
+    expect(enabled.ok).toBe(true);
+    expect(enabled.data.autoOrchestrate).toBe(true);
+
+    const beforeCount = prompts.length;
+    await fetch(`${baseUrl}/m/v1/app/views/devstudio/send`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId, prompt: 'Continue refactoring' }),
+    });
+    for (let i = 0; i < 100 && prompts.length <= beforeCount; i++) await new Promise((res) => setTimeout(res, 10));
+    expect(prompts.at(-1)).toContain('## 기본 멀티모델 자동 오케스트레이션 지침');
+  });
+
+  it('serves built-in iOS Simulator and Chromium/aside Browser QA endpoints with strict validation', async () => {
+    const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1]);
+    const simUdid = '11111111-1111-4111-8111-111111111111';
+
+    const { baseUrl, localToken } = await startTestDaemon({
+      simulatorOps: {
+        listSimulators: async () => ({
+          available: true,
+          devices: [{ udid: simUdid, name: 'iPhone 17 Pro', runtime: 'iOS 26.0', state: 'Booted', isAvailable: true }],
+          booted: [{ udid: simUdid, name: 'iPhone 17 Pro', runtime: 'iOS 26.0', state: 'Booted', isAvailable: true }],
+        }),
+        bootSimulator: async (udid, o) => ({
+          ok: true,
+          udid: udid ?? simUdid,
+          name: 'iPhone 17 Pro',
+          runtime: 'iOS 26.0',
+          alreadyBooted: true,
+          ...(o?.openApp ? { openedApp: true } : {}),
+        }),
+        captureSimulatorScreenshot: async (udid) => ({
+          ok: true,
+          mimeType: 'image/png',
+          base64: fakePng.toString('base64'),
+          width: 1,
+          height: 1,
+          udid: udid ?? 'booted',
+        }),
+        openSimulatorUrl: async (url, udid) => ({
+          ok: true,
+          url,
+          udid: udid ?? 'booted',
+          message: `Opened ${url}`,
+        }),
+      },
+      browserQaOps: {
+        detectBrowserEngines: () => ({
+          available: true,
+          preferredEngine: 'chromium',
+          aside: { installed: false },
+          chromium: { installed: true, path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', source: 'system' },
+          playwrightInstalled: false,
+        }),
+        runBrowserQa: async (input) => ({
+          ok: true,
+          engine: 'chromium',
+          url: input.url,
+          title: 'Local Dev App',
+          domLength: 1024,
+          ...(input.checkSelector ? { selector: input.checkSelector, selectorMatched: true } : {}),
+          screenshotBase64: fakePng.toString('base64'),
+          mimeType: 'image/png',
+          width: 1,
+          height: 1,
+          summary: `Rendered ${input.url}`,
+        }),
+      },
+    });
+    const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
+
+    // 1. Simulator devices
+    const devicesRes = await fetch(`${baseUrl}/m/v1/app/simulator/devices`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { available: boolean; devices: unknown[]; booted: unknown[] } }>,
+    );
+    expect(devicesRes.ok).toBe(true);
+    expect(devicesRes.data.available).toBe(true);
+    expect(devicesRes.data.booted).toHaveLength(1);
+
+    // 2. Simulator boot + invalid UDID rejection
+    const bootRes = await fetch(`${baseUrl}/m/v1/app/simulator/boot`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ udid: simUdid, openApp: true }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { ok: boolean; udid: string; openedApp: boolean } }>);
+    expect(bootRes.ok).toBe(true);
+    expect(bootRes.data.udid).toBe(simUdid);
+    expect(bootRes.data.openedApp).toBe(true);
+
+    const badBoot = await fetch(`${baseUrl}/m/v1/app/simulator/boot`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ udid: 'bad-udid' }),
+    });
+    expect(badBoot.status).toBe(400);
+
+    // 3. Simulator screenshot binary PNG & ?format=json
+    const shotBin = await fetch(`${baseUrl}/m/v1/app/simulator/screenshot?udid=${simUdid}`, { headers });
+    expect(shotBin.status).toBe(200);
+    expect(shotBin.headers.get('content-type')).toBe('image/png');
+    const shotBuf = Buffer.from(await shotBin.arrayBuffer());
+    expect(shotBuf.subarray(0, 4).toString('hex')).toBe('89504e47');
+
+    const shotJson = await fetch(`${baseUrl}/m/v1/app/simulator/screenshot?format=json`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { mimeType: string; base64: string; width: number } }>,
+    );
+    expect(shotJson.ok).toBe(true);
+    expect(shotJson.data.mimeType).toBe('image/png');
+    expect(shotJson.data.width).toBe(1);
+
+    // 4. Simulator open-url (valid + blocked scheme)
+    const openOk = await fetch(`${baseUrl}/m/v1/app/simulator/open-url`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'axstudio://pair?c=123456', udid: simUdid }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { ok: boolean } }>);
+    expect(openOk.ok).toBe(true);
+    expect(openOk.data.ok).toBe(true);
+
+    const openBad = await fetch(`${baseUrl}/m/v1/app/simulator/open-url`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'javascript:alert(1)' }),
+    });
+    expect(openBad.status).toBe(400);
+
+    // 5. Browser QA status & run (valid + blocked file:// + blocked outside screenshotPath)
+    const bStatus = await fetch(`${baseUrl}/m/v1/app/browser/status`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { available: boolean; preferredEngine: string } }>,
+    );
+    expect(bStatus.ok).toBe(true);
+    expect(bStatus.data.available).toBe(true);
+    expect(bStatus.data.preferredEngine).toBe('chromium');
+
+    const bQaOk = await fetch(`${baseUrl}/m/v1/app/browser/qa`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'http://127.0.0.1:3000', checkSelector: '#app' }),
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { ok: boolean; title: string; selectorMatched: boolean } }>);
+    expect(bQaOk.ok).toBe(true);
+    expect(bQaOk.data.title).toBe('Local Dev App');
+    expect(bQaOk.data.selectorMatched).toBe(true);
+
+    const bQaBadUrl = await fetch(`${baseUrl}/m/v1/app/browser/qa`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'file:///etc/passwd' }),
+    });
+    expect(bQaBadUrl.status).toBe(400);
+
+    const bQaBadPath = await fetch(`${baseUrl}/m/v1/app/browser/qa`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: 'http://127.0.0.1:3000', screenshotPath: '/etc/evil.png' }),
+    });
+    expect(bQaBadPath.status).toBe(403);
+  });
 });

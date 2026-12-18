@@ -376,11 +376,13 @@ struct DevAttentionLatteAskButton: View {
             )
         } label: {
             if compact {
-                Image(systemName: "cup.and.saucer")
+                LatteCorgiAvatar(size: 16, animated: false)
                     .accessibilityLabel("라떼에게 묻기")
             } else {
-                Label("라떼에게 묻기", systemImage: "cup.and.saucer")
-                    .font(.caption.weight(.semibold))
+                HStack(spacing: 5) {
+                    LatteCorgiAvatar(size: 15, animated: false)
+                    Text("라떼에게 묻기").font(.caption.weight(.semibold))
+                }
             }
         }
         .buttonStyle(.glass)

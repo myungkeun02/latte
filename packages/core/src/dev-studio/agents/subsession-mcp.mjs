@@ -239,7 +239,77 @@ const WAIT_FOR_CI = {
   },
 };
 
-const TOOLS = [TOOL, CONSULT, ORCHESTRATE_PLAN, WORKER_STATUS, WORKER_READ, WORKER_SEND, REPORT_STATUS, ASK_OWNER, BROWSER_SHOW, CLEANUP_CHILDREN, WAIT_FOR_CI];
+const SIM_STATUS = {
+  name: 'sim_status',
+  description: 'List available and booted macOS iOS Simulator devices (UDID, name, runtime, state).',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+};
+
+const SIM_BOOT = {
+  name: 'sim_boot',
+  description: 'Boot a target iOS Simulator by UDID (or the best available iPhone simulator when udid is omitted) so xcodebuild tests and visual UI verification can run.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      udid: { type: 'string', description: 'Optional simulator UUID (omit to boot the best available iPhone simulator).' },
+      openApp: { type: 'boolean', description: 'Also open the macOS Simulator GUI app (default false).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const SIM_SCREENSHOT = {
+  name: 'sim_screenshot',
+  description: 'Capture a live PNG screenshot of the booted (or specified) iOS Simulator and save it to a file path so you can inspect the UI visually.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      udid: { type: 'string', description: 'Optional simulator UUID (defaults to "booted").' },
+      path: { type: 'string', description: 'Optional output PNG file path inside the workspace (defaults to a managed AX screenshot path).' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const SIM_OPEN_URL = {
+  name: 'sim_open_url',
+  description: 'Open an http(s) URL or custom app deep link inside the booted (or specified) iOS Simulator.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      url: { type: 'string', description: 'Validated http://, https://, or custom app URL scheme to open.' },
+      udid: { type: 'string', description: 'Optional simulator UUID (defaults to "booted").' },
+    },
+    required: ['url'],
+    additionalProperties: false,
+  },
+};
+
+const BROWSER_QA = {
+  name: 'browser_qa',
+  description: [
+    'Verify a web page (http:// or https://) autonomously using `aside` CLI (when installed) or headless Chromium.',
+    'Checks DOM rendering (and optional CSS selector), captures a PNG screenshot to disk so you can inspect it visually, and returns the page title, DOM length, and screenshot path.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      url: { type: 'string', description: 'The http:// or https:// URL to render and verify.' },
+      screenshotPath: { type: 'string', description: 'Optional output PNG path inside the workspace (defaults to a managed AX screenshot path).' },
+      waitMs: { type: 'number', description: 'Optional render settle wait in ms (0-15000, default 1500).' },
+      checkSelector: { type: 'string', description: 'Optional CSS selector (e.g. "#app", ".dashboard", "h1") to verify in the rendered DOM.' },
+      engine: { type: 'string', enum: ['auto', 'aside', 'chromium'], description: 'Optional QA engine override (default "auto").' },
+    },
+    required: ['url'],
+    additionalProperties: false,
+  },
+};
+
+const TOOLS = [
+  TOOL, CONSULT, ORCHESTRATE_PLAN, WORKER_STATUS, WORKER_READ, WORKER_SEND,
+  REPORT_STATUS, ASK_OWNER, BROWSER_SHOW, CLEANUP_CHILDREN, WAIT_FOR_CI,
+  SIM_STATUS, SIM_BOOT, SIM_SCREENSHOT, SIM_OPEN_URL, BROWSER_QA,
+];
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result });

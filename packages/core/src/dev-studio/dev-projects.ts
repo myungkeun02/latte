@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ACP_VENDORS } from './agents/acp-registry.js';
 import { parseTestCommand } from './collab.js';
+import { recommendOrchestrationRoles } from './harness.js';
 import { maskSecrets } from './instructions.js';
 import { FAMILY_KO, modelFamily } from './external-hooks.js';
 import { hasBlockedPathFragment } from './scanner.js';
@@ -53,7 +54,7 @@ const HOST_ID_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const MAX_PROJECTS = 100;
 const MAX_REPOS = 20;
 const MAX_NOTES_CHARS = 2000;
-const MAX_ROLE_MODELS = 6;
+const MAX_ROLE_MODELS = 8;
 const CONTROL_CHAR_RE = /[\0\r\n]/;
 const MAIN_SESSION_CONTROL_RE = /[\x00-\x1f\x7f]/;
 
@@ -358,13 +359,20 @@ export function normalizeProjectInput(
     primaryRepo = repos[0]!;
   }
 
-  // Roles
-  const baseRoles: DevProjectRoles = existing?.roles ?? {
-    coordinator: DEFAULT_PROJECT_ROLES.coordinator,
-    ui: [...DEFAULT_PROJECT_ROLES.ui],
-    backend: [...DEFAULT_PROJECT_ROLES.backend],
-    review: [...DEFAULT_PROJECT_ROLES.review],
+  // Roles: new projects default to dynamically recommended multi-model roles from `knownModels`
+  const defaultNewRoles = (): DevProjectRoles => {
+    const knownOptions: DevModelOption[] = [...opts.knownModels].map((id) => ({ ...resolveDevModel(id), id }));
+    if (!knownOptions.length) {
+      return {
+        coordinator: DEFAULT_PROJECT_ROLES.coordinator,
+        ui: [...DEFAULT_PROJECT_ROLES.ui],
+        backend: [...DEFAULT_PROJECT_ROLES.backend],
+        review: [...DEFAULT_PROJECT_ROLES.review],
+      };
+    }
+    return recommendOrchestrationRoles(knownOptions);
   };
+  const baseRoles: DevProjectRoles = existing?.roles ?? defaultNewRoles();
   const rawRoles = input.roles;
   if (rawRoles !== undefined && (!rawRoles || typeof rawRoles !== 'object' || Array.isArray(rawRoles))) {
     throw badInput('invalid_input', '역할별 모델 설정(roles) 형식이 올바르지 않아요.');
@@ -1119,6 +1127,7 @@ export function projectCoordinatorBlock(
     '9. 집계 결과로 깨어나면 그 실행에서 나온 PR 중 열린 것이 남았는지 반드시 확인한다(`gh pr list --state open` + 각 작업 결과의 PR 주소). 열린 PR이 하나라도 있으면 턴을 끝내지 말고 교차 검토 PASS·전체 테스트 확인 → 지적은 만든 하위 세션에 돌려 고치게 하고 → 병합 → 프로젝트 출시 흐름대로 배포·확인까지 이어간다. 끝낼 수 없는 PR은 이유와 선택지를 담아 `ask_owner` 질문 카드로 오너에게 남긴 뒤에만 턴을 끝낸다.',
     '10. 병합과 배포를 마친 뒤에는 `cleanup_children`을 호출해 끝난 하위 세션을 정리한다(먼저 `dryRun: true`로 확인해도 된다).',
     '11. PR의 CI 완료를 기다리며 턴을 마칠 때는 반드시 `wait_for_ci` MCP 도구를 호출해 PR 번호/URL을 등록한 뒤 턴을 끝낸다(체크가 끝나면 AX가 이 세션을 자동으로 깨워 준다).',
+    '12. 자율 QA: 웹/프론트엔드 변경은 `aside` CLI(설치된 경우) 또는 내장 `browser_qa` / `browser_show`(오른쪽 브라우저 패널)로 렌더링과 스크린샷을 확인하고, iOS/SwiftUI 변경은 `sim_boot`, `xcodebuild test`, `sim_screenshot`으로 시뮬레이터에서 시각적으로 검증한 뒤 완료 보고한다.',
   );
   return lines.join('\n');
 }

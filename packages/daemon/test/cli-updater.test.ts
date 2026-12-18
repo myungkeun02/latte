@@ -26,7 +26,9 @@ describe('CLI version checker and safe updater', () => {
     expect(extractSemver('2.1.333 (Claude Code)')).toBe('2.1.333');
     expect(extractSemver('codex-cli 0.172.0')).toBe('0.172.0');
     expect(extractSemver('opencode v2.5.1')).toBe('2.5.1');
+    expect(extractSemver('2.26.1218.1125')).toBe('2.26.1218.1125');
     expect(compareSemver('0.172.0', '0.173.0')).toBe(-1);
+    expect(compareSemver('2.26.1218.1125', '2.26.1218.1200')).toBe(-1);
     expect(compareSemver('2.5.1', '2.5.1')).toBe(0);
     expect(compareSemver('2.6.0', '2.5.9')).toBe(1);
     expect(compareSemver('1.0.0-beta.1', '1.0.0')).toBe(-1);
@@ -38,6 +40,7 @@ describe('CLI version checker and safe updater', () => {
     expect(detectInstallMethod('opencode', '/opt/homebrew/bin/opencode', '/opt/homebrew/Cellar/opencode/2.5.1/bin/opencode')).toBe('brew');
     expect(detectInstallMethod('gemini', '/opt/homebrew/bin/gemini', '/opt/homebrew/Cellar/gemini-cli/0.71.1/bin/gemini')).toBe('brew');
     expect(detectInstallMethod('agy', '/Users/u/.local/bin/agy', '/Users/u/.local/bin/agy')).toBe('app-managed');
+    expect(detectInstallMethod('aside', '/Users/u/.local/bin/aside', '/Users/u/.local/bin/aside')).toBe('native');
 
     expect(buildUpdateCommand('claude', 'native', '/bin/claude')).toEqual({
       cmd: '/bin/claude',
@@ -60,6 +63,11 @@ describe('CLI version checker and safe updater', () => {
       preview: 'brew upgrade gemini-cli',
     });
     expect(buildUpdateCommand('agy', 'app-managed')).toBeNull();
+    expect(buildUpdateCommand('aside', 'native', '/Users/u/.local/bin/aside')).toEqual({
+      cmd: '/Users/u/.local/bin/aside',
+      args: ['update'],
+      preview: 'aside update',
+    });
   });
 
   it('detects outdated versions and runs allowlisted update safely', async () => {

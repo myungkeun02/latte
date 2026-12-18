@@ -21,14 +21,32 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
+import path from 'node:path';
 import {
+  bootSimulator,
+  captureSimulatorScreenshot,
+  detectBrowserEngines,
   HOST_ID_RE,
+  isAllowedRepoPath,
   isOpenCodeStatsReading,
+  isValidSimulatorTarget,
+  listSimulators,
   MAX_ATTACH_BYTES,
+  openSimulatorUrl,
+  runBrowserQa,
   UDID_RE,
+  validateBrowserQaUrl,
+  validateSimulatorUrl,
   validProxyPort,
+  type BrowserQaInput,
+  type BrowserQaResult,
+  type BrowserQaStatus,
   type DevHub,
   type SeqEvent,
+  type SimulatorActionResult,
+  type SimulatorBootResult,
+  type SimulatorListResult,
+  type SimulatorScreenshotResult,
 } from '@ax-devstudio/core';
 import {
   createDevicesView,
@@ -51,7 +69,7 @@ import {
   type ManagedCliId,
 } from './cli-updater.js';
 import { runDoctor } from './doctor.js';
-import { FILE_VIEWER_MAX_BYTES, safeReadRepoFile } from './latte-bridge.js';
+import { FILE_VIEWER_MAX_BYTES, isBlockedSecretPath, safeReadRepoFile } from './latte-bridge.js';
 import { PtyWebSocketBridge } from './pty-ws.js';
 import type { LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import {
@@ -103,6 +121,18 @@ export interface DaemonServerOptions {
   getLastSeq?: () => number;
   /** Returns current outbound Cloud Relay tunnel status for `GET /m/v1/app/status`. */
   getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
+  /** Optional override for built-in iOS Simulator control operations (primarily for tests). */
+  simulatorOps?: {
+    listSimulators?: () => Promise<SimulatorListResult>;
+    bootSimulator?: (udid?: string, opts?: { openApp?: boolean }) => Promise<SimulatorBootResult>;
+    captureSimulatorScreenshot?: (udid?: string) => Promise<SimulatorScreenshotResult>;
+    openSimulatorUrl?: (url: string, udid?: string) => Promise<SimulatorActionResult>;
+  };
+  /** Optional override for built-in browser QA operations (primarily for tests). */
+  browserQaOps?: {
+    detectBrowserEngines?: () => BrowserQaStatus;
+    runBrowserQa?: (input: BrowserQaInput) => Promise<BrowserQaResult>;
+  };
   onLog?: (line: string) => void;
 }
 
@@ -451,7 +481,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
     if (rest === 'capabilities') {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates'];
+      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates', 'simulator', 'browser'];
       if (opts.push) features.push('push');
       if (opts.activity) features.push('liveactivity');
       if (opts.latteRouter) features.push('latte', 'latte-ask', 'read-sync');
@@ -567,6 +597,131 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         afterVersion: result.afterVersion,
       });
       return sendJson(res, 200, { ok: true, data: { result, results: [result] } });
+    }
+
+    // 4b. Built-in iOS Simulator control endpoints
+    if (rest === 'simulator/devices') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const data = await (opts.simulatorOps?.listSimulators ?? (() => listSimulators()))();
+      return sendJson(res, 200, { ok: true, data });
+    }
+
+    if (rest === 'simulator/boot') {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const raw = await readBody(req, 8 * 1024);
+      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+      const udid = typeof parsed.value.udid === 'string' && parsed.value.udid.trim() ? parsed.value.udid.trim() : undefined;
+      if (udid && !UDID_RE.test(udid)) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_udid', message: '유효한 시뮬레이터 UDID가 아니에요.' });
+      }
+      const openApp = parsed.value.openApp === true;
+      const data = await (opts.simulatorOps?.bootSimulator ?? ((u, o) => bootSimulator(u, o)))(udid, { openApp });
+      if (!data.ok) {
+        return sendJson(res, 503, { ok: false, error: 'simulator_unavailable', message: data.error ?? '시뮬레이터를 부팅하지 못했어요.', data });
+      }
+      return sendJson(res, 200, { ok: true, data });
+    }
+
+    if (rest === 'simulator/screenshot') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const udid = url.searchParams.get('udid')?.trim() || undefined;
+      if (udid && !isValidSimulatorTarget(udid)) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_udid', message: '유효한 시뮬레이터 UDID가 아니에요.' });
+      }
+      const format = url.searchParams.get('format')?.trim().toLowerCase();
+      const data = await (opts.simulatorOps?.captureSimulatorScreenshot ?? ((u) => captureSimulatorScreenshot(u)))(udid);
+      if (!data.ok || !data.base64) {
+        return sendJson(res, 503, { ok: false, error: 'simulator_unavailable', message: data.error ?? '시뮬레이터 스크린샷을 캡처하지 못했어요.' });
+      }
+      if (format === 'json') {
+        return sendJson(res, 200, { ok: true, data });
+      }
+      const png = Buffer.from(data.base64, 'base64');
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': png.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(png);
+      return;
+    }
+
+    if (rest === 'simulator/open-url') {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const raw = await readBody(req, 8 * 1024);
+      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      const parsed = parseJsonBody(raw);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+      const rawUrl = typeof parsed.value.url === 'string' ? parsed.value.url.trim() : '';
+      const checkedUrl = validateSimulatorUrl(rawUrl);
+      if (!checkedUrl.ok) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_url', message: checkedUrl.error });
+      }
+      const udid = typeof parsed.value.udid === 'string' && parsed.value.udid.trim() ? parsed.value.udid.trim() : undefined;
+      if (udid && !isValidSimulatorTarget(udid)) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_udid', message: '유효한 시뮬레이터 UDID가 아니에요.' });
+      }
+      const data = await (opts.simulatorOps?.openSimulatorUrl ?? ((u, id) => openSimulatorUrl(u, id)))(checkedUrl.url, udid);
+      if (!data.ok) {
+        return sendJson(res, 503, { ok: false, error: 'simulator_unavailable', message: data.error ?? '시뮬레이터에서 URL을 열지 못했어요.', data });
+      }
+      return sendJson(res, 200, { ok: true, data });
+    }
+
+    // 4c. Built-in Chromium / `aside` browser QA endpoints
+    if (rest === 'browser/status') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const data = (opts.browserQaOps?.detectBrowserEngines ?? (() => detectBrowserEngines({ userHome })))();
+      return sendJson(res, 200, { ok: true, data });
+    }
+
+    if (rest === 'browser/qa') {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const raw = await readBody(req, 16 * 1024);
+      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      const parsed = parseJsonBody(raw);
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+      const rawUrl = typeof parsed.value.url === 'string' ? parsed.value.url.trim() : '';
+      const checkedUrl = validateBrowserQaUrl(rawUrl);
+      if (!checkedUrl.ok) {
+        return sendJson(res, 400, { ok: false, error: 'invalid_url', message: checkedUrl.error });
+      }
+      let screenshotPath: string | undefined;
+      if (typeof parsed.value.screenshotPath === 'string' && parsed.value.screenshotPath.trim()) {
+        const resolved = path.resolve(parsed.value.screenshotPath.trim());
+        const parentDir = path.dirname(resolved);
+        if (
+          !isAllowedRepoPath(parentDir, userHome, opts.extraRoots ?? [])
+          || isBlockedSecretPath(path.basename(resolved), resolved)
+        ) {
+          return sendJson(res, 403, { ok: false, error: 'forbidden_path', message: '허용된 작업 공간 안의 안전한 경로에만 스크린샷을 저장할 수 있어요.' });
+        }
+        screenshotPath = resolved;
+      }
+      const waitMs = typeof parsed.value.waitMs === 'number' && Number.isFinite(parsed.value.waitMs)
+        ? parsed.value.waitMs
+        : undefined;
+      const checkSelector = typeof parsed.value.checkSelector === 'string' && parsed.value.checkSelector.trim()
+        ? parsed.value.checkSelector.trim()
+        : undefined;
+      const rawEngine = typeof parsed.value.engine === 'string' ? parsed.value.engine.trim() : '';
+      const engine = rawEngine === 'aside' || rawEngine === 'chromium' || rawEngine === 'auto' ? rawEngine : undefined;
+
+      const qaInput: BrowserQaInput = {
+        url: checkedUrl.url,
+        ...(screenshotPath ? { screenshotPath } : {}),
+        ...(waitMs !== undefined ? { waitMs } : {}),
+        ...(checkSelector ? { checkSelector } : {}),
+        ...(engine ? { engine } : {}),
+      };
+      const data = await (opts.browserQaOps?.runBrowserQa ?? ((input) => runBrowserQa(input, { userHome })))(qaInput);
+      if (!data.ok) {
+        return sendJson(res, 502, { ok: false, error: 'browser_qa_failed', message: data.error ?? '브라우저 QA 검증에 실패했어요.', data });
+      }
+      return sendJson(res, 200, { ok: true, data });
     }
 
     // 5. Push registration & test

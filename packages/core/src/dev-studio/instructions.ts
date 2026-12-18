@@ -124,7 +124,18 @@ async function harnessText(opts?: { pathEnv?: string; extraDirs?: readonly strin
   } catch {
     lines.push('ax MCP 도구 propose_subsession: 하위 세션을 제안해요(사용자가 승인해야 만들어져요).');
   }
-  lines.push('ax MCP 도구 browser_show: 로그인·2FA·캡차·최종 결제처럼 사람이 직접 보거나 입력해야 하는 페이지를 앱의 브라우저 화면(browser-live)에 띄워요(기다리지 않고 바로 반환해요).');
+  lines.push(
+    '기본 멀티모델 자동 오케스트레이션 하네스: 루트 세션은 별도 프로젝트를 연결하지 않아도 기본적으로 자동 오케스트레이션(autoOrchestrate)이 켜져 있어요. 단순 질문·파일 1개 수준의 수정은 직접 처리하고, 복합 기능·리팩터링은 `orchestrate_plan` MCP 도구로 설치된 여러 회사(model family) 모델의 하위 세션에 병렬 위임한 뒤 서로 다른 회사 모델(`role: "review"`)로 교차 검토를 거쳐 통합·보고해요(세션별로 끌 수 있어요).',
+  );
+  lines.push(
+    'ax MCP 도구 orchestrate_plan / worker_status / worker_read / worker_send / consult_agent: 복합 작업을 DAG로 분할해 멀티모델 하위 세션으로 병렬 실행하고, 교차 검토 지적 사항은 `worker_send`로 원래 워커 세션에 돌려 수정·재검증해요.',
+  );
+  lines.push(
+    'ax MCP 도구 browser_qa / browser_show: 웹·프론트엔드 변경 시 `aside` CLI(설치된 경우) 또는 내장 Chromium 헤드리스 `browser_qa`로 렌더링·DOM·스크린샷을 자율 검증하고, 로그인·2FA·캡차·최종 결제처럼 사람이 직접 보거나 입력해야 하는 페이지만 `browser_show`로 앱 브라우저 화면에 띄워요.',
+  );
+  lines.push(
+    'ax MCP 도구 sim_status / sim_boot / sim_screenshot / sim_open_url: iOS·SwiftUI 변경 시 iOS 시뮬레이터를 부팅하고 URL/딥링크를 열며 라이브 스크린샷을 저장해 시각적으로 검증해요.',
+  );
   lines.push('권한: 자동 모드에서는 작업 폴더 안의 일상 작업은 바로 허용하고, 되돌리기 어려운 작업·외부로 나가는 작업·비밀 정보·작업 폴더 밖 작업만 사용자에게 물어요.');
   return lines.join('\n\n');
 }
@@ -139,6 +150,7 @@ export async function collectInstructions(opts: {
   extraDirs?: readonly string[];
   asideBinEnv?: string;
   projectInstructions?: string;
+  projectInstructionsLabel?: string;
 }): Promise<DevInstructions> {
   const home = opts.home ?? os.homedir();
   const cwd = path.resolve(opts.cwd || home);
@@ -240,7 +252,7 @@ export async function collectInstructions(opts: {
     }),
   });
   if (opts.projectInstructions?.trim()) {
-    files.push({ vendor: 'all', scope: 'project', label: '프로젝트 오케스트레이션 지침', path: '', content: maskSecrets(opts.projectInstructions.trim().slice(0, MAX_FILE_CHARS)) });
+    files.push({ vendor: 'all', scope: 'project', label: opts.projectInstructionsLabel ?? '프로젝트 오케스트레이션 지침', path: '', content: maskSecrets(opts.projectInstructions.trim().slice(0, MAX_FILE_CHARS)) });
   }
   if (opts.brief?.trim()) files.push({ vendor: 'all', scope: 'brief', label: '하위 세션 브리프', path: '', content: maskSecrets(opts.brief.trim().slice(0, MAX_FILE_CHARS)) });
   notes.push('설정·환경 변수·인증 파일은 보여 주지 않고, 토큰과 키처럼 보이는 값은 가려요.');

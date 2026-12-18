@@ -366,7 +366,7 @@ public struct DesktopNavEntry: Identifiable, Hashable, Sendable {
 
 public enum DesktopNavigationMap {
     public static let allEntries: [DesktopNavEntry] = [
-        DesktopNavEntry(key: "latte", title: "라떼", symbol: "cup.and.saucer.fill", shortcutDigit: "1", aliases: ["latte", "home", "chat", "control", "컨트롤 타워", "대화"]),
+        DesktopNavEntry(key: "latte", title: "라떼", symbol: "pawprint.fill", shortcutDigit: "1", aliases: ["latte", "home", "chat", "control", "컨트롤 타워", "대화"]),
         DesktopNavEntry(key: "dev", title: "개발", symbol: "chevron.left.forwardslash.chevron.right", shortcutDigit: "2", aliases: ["dev", "studio", "code", "세션", "에이전트"]),
         DesktopNavEntry(key: "inbox", title: "확인 필요", symbol: "tray.full.fill", shortcutDigit: "3", aliases: ["inbox", "approvals", "attention", "cards", "승인", "알림"]),
         DesktopNavEntry(key: "fleet", title: "플릿 & 사용량", symbol: "cpu", shortcutDigit: "4", aliases: ["fleet", "usage", "nodes", "settings", "사용량", "노드", "설정"]),
@@ -569,7 +569,7 @@ public enum QuickOpenEngine {
         // 4. Quick Actions
         var actions: [(QuickOpenItem.ActionKind, String, String, String, [String])] = [
             (.newDevSession, "새 개발 세션 만들기", "plus.circle.fill", "⌘N", ["new", "session", "dev", "개발", "세션"]),
-            (.openLatte, "\(assistantName)에게 바로 말하기", "cup.and.saucer.fill", "⇧⌘L", ["latte", "chat", "대화", "비서"]),
+            (.openLatte, "\(assistantName)에게 바로 말하기", "pawprint.fill", "⇧⌘L", ["latte", "chat", "대화", "비서"]),
             (.openApprovals, "확인 필요 항목 보기", "tray.full.fill", "⌘3", ["inbox", "approval", "permission", "승인", "권한", "질문"]),
         ]
         if canRefresh {

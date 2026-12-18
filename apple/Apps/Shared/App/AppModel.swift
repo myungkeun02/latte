@@ -28,7 +28,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
 
     var symbol: String {
         switch self {
-        case .latte: "cup.and.saucer.fill"
+        case .latte: "pawprint.fill"
         case .dev: "chevron.left.forwardslash.chevron.right"
         case .inbox: "tray.full.fill"
         case .fleet: "cpu"

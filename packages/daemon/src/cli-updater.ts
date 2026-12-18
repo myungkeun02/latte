@@ -1,6 +1,6 @@
 /**
- * Safe, allowlisted CLI version checker and updater for coding agents
- * (`claude`, `codex`, `opencode`, `gemini`, `agy`).
+ * Safe, allowlisted CLI version checker and updater for coding & QA agents
+ * (`claude`, `codex`, `opencode`, `gemini`, `agy`, `aside`).
  *
  * Security invariants:
  * - Never executes shell strings (`execFile` only with static, allowlisted arguments).
@@ -17,7 +17,7 @@ import { refreshLiveModelCatalog } from '@ax-devstudio/core';
 
 const execFileAsync = promisify(execFile);
 
-export type ManagedCliId = 'claude' | 'codex' | 'opencode' | 'gemini' | 'agy';
+export type ManagedCliId = 'claude' | 'codex' | 'opencode' | 'gemini' | 'agy' | 'aside';
 
 export type CliInstallMethod = 'native' | 'npm' | 'brew' | 'brew-cask' | 'app-managed' | 'unknown' | 'not-installed';
 
@@ -65,7 +65,7 @@ export interface CliUpdaterDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-export const MANAGED_CLI_IDS: readonly ManagedCliId[] = ['claude', 'codex', 'opencode', 'gemini', 'agy'];
+export const MANAGED_CLI_IDS: readonly ManagedCliId[] = ['claude', 'codex', 'opencode', 'gemini', 'agy', 'aside'];
 
 const CLI_LABELS: Record<ManagedCliId, string> = {
   claude: 'Claude Code',
@@ -73,6 +73,7 @@ const CLI_LABELS: Record<ManagedCliId, string> = {
   opencode: 'OpenCode',
   gemini: 'Gemini CLI',
   agy: 'Antigravity (agy)',
+  aside: 'Aside Browser CLI',
 };
 
 const NPM_PACKAGES: Partial<Record<ManagedCliId, string>> = {
@@ -97,24 +98,27 @@ export function resetCliUpdateCache(): void {
   cachedSnapshot = null;
 }
 
-/** Extracts a normalized `X.Y.Z` (with optional prerelease) version token from CLI `--version` output. */
+/** Extracts a normalized `X.Y.Z` (or `X.Y.Z.W`, with optional prerelease) version token from CLI `--version` output. */
 export function extractSemver(raw: string): string | undefined {
-  const m = /\bv?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(raw);
+  const m = /\bv?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b/.exec(raw);
   return m?.[1];
 }
 
-/** Compares two semver strings (`-1` if a < b, `0` if equal, `1` if a > b). */
+/** Compares two semver/numeric version strings (`-1` if a < b, `0` if equal, `1` if a > b). */
 export function compareSemver(a: string, b: string): number {
   const parse = (v: string) => {
     const [core = '0.0.0', pre] = v.replace(/^v/, '').split('-', 2);
     const nums = core.split('.').map((n) => Number.parseInt(n, 10) || 0);
-    return { nums: [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0] as const, pre };
+    return { nums, pre };
   };
   const pa = parse(a);
   const pb = parse(b);
-  for (let i = 0; i < 3; i++) {
-    if (pa.nums[i]! < pb.nums[i]!) return -1;
-    if (pa.nums[i]! > pb.nums[i]!) return 1;
+  const len = Math.max(pa.nums.length, pb.nums.length, 3);
+  for (let i = 0; i < len; i++) {
+    const av = pa.nums[i] ?? 0;
+    const bv = pb.nums[i] ?? 0;
+    if (av < bv) return -1;
+    if (av > bv) return 1;
   }
   if (pa.pre && !pb.pre) return -1;
   if (!pa.pre && pb.pre) return 1;
@@ -126,6 +130,7 @@ function searchDirsFor(userHome: string, env: NodeJS.ProcessEnv): string[] {
   const envDirs = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
   const extra = [
     path.join(userHome, '.local', 'bin'),
+    path.join(userHome, '.aside', 'bin'),
     '/opt/homebrew/bin',
     '/usr/local/bin',
     '/usr/bin',
@@ -165,7 +170,7 @@ export function detectInstallMethod(id: ManagedCliId, binPath: string, resolvedP
   if (id === 'claude' && (combined.includes('/.local/share/claude/') || combined.includes('/.local/bin/claude'))) {
     return 'native';
   }
-  if (id === 'opencode') {
+  if (id === 'opencode' || id === 'aside') {
     return 'native';
   }
   return 'unknown';
@@ -192,6 +197,10 @@ export function buildUpdateCommand(
   if (id === 'opencode' && (method === 'native' || method === 'unknown')) {
     const cmd = binPath || 'opencode';
     return { cmd, args: ['upgrade'], preview: 'opencode upgrade' };
+  }
+  if (id === 'aside' && (method === 'native' || method === 'unknown')) {
+    const cmd = binPath || 'aside';
+    return { cmd, args: ['update'], preview: 'aside update' };
   }
   if (method === 'brew' || method === 'brew-cask') {
     const formula = BREW_FORMULAS[id];
@@ -275,6 +284,9 @@ async function probeSingleCli(id: ManagedCliId, deps: CliUpdaterDeps): Promise<C
       method: 'not-installed',
       updateAvailable: false,
       canAutoUpdate: false,
+      ...(id === 'aside'
+        ? { note: '웹 브라우저 자율 테스트용 CLI예요. 미설치 시 내장 Chromium 헤드리스 테스트로 자동 동작해요.' }
+        : {}),
     };
   }
 
@@ -294,6 +306,8 @@ async function probeSingleCli(id: ManagedCliId, deps: CliUpdaterDeps): Promise<C
 
   if (id === 'agy') {
     note = 'Antigravity 앱 업데이트를 통해 자동 갱신돼요.';
+  } else if (id === 'aside') {
+    note = '웹 브라우저 자율 QA 및 스크린샷 검증에 사용해요.';
   } else if (method === 'brew' || method === 'brew-cask') {
     const formula = BREW_FORMULAS[id];
     if (formula) {

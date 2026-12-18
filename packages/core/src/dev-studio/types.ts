@@ -841,6 +841,14 @@ export interface DevWaitForCiResult {
 
 export type DevWaitForCiHandler = (sessionId: string, req: DevWaitForCiRequest) => Promise<DevWaitForCiResult>;
 
+/** Dynamically recommended multi-model team for a host/session's auto-orchestration harness. */
+export interface RecommendedOrchestrationTeam {
+  coordinator: string;
+  ui: string[];
+  backend: string[];
+  review: string[];
+}
+
 export interface DevSessionSummary {
   id: string;
   host?: HostId;
@@ -937,6 +945,10 @@ export interface DevSessionSummary {
   live?: DevSessionLive;
   /** Active PR CI completion waits registered for this session (`wait_for_ci` / auto-detected). Absent when none. */
   ciWaits?: DevCiWaitSummary[];
+  /** Built-in multi-model auto-orchestration toggle (defaults to `true` on root sessions). */
+  autoOrchestrate?: boolean;
+  /** Dynamically recommended multi-model team for auto-orchestration on this session's host. */
+  recommendedTeam?: RecommendedOrchestrationTeam;
 }
 
 /** Interactive CLI handoff metadata for chat ↔ terminal continuity (`ax dev attach` and Mac/iPad terminal pane). */
@@ -1024,8 +1036,12 @@ export interface StoredStudioSession {
   feature?: string;
   /** Optional worker role for child session deduplication ('implement' | 'review'). */
   workerRole?: DevWorkerRole;
-  /** Short hash of the last `projectCoordinatorBlock` injected per vendor, so project edits re-inject on resumed turns. */
+  /** Short hash of the last coordinator orchestration block injected per vendor, so config/model edits re-inject on resumed turns. */
   projectBlockHash?: Partial<Record<Vendor, string>>;
+  /** Built-in multi-model auto-orchestration toggle (defaults to `true` on root sessions when omitted). */
+  autoOrchestrate?: boolean;
+  /** Optional persisted recommended multi-model team snapshot. */
+  recommendedTeam?: RecommendedOrchestrationTeam;
 }
 
 /** A message waiting for the current turn to end (kept on the server: survives app and daemon restarts). */

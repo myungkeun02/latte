@@ -175,6 +175,9 @@ struct DevSplitWorkspaceView<ChatContent: View>: View {
                 }
             )
             .id(sessionId)
+        case .simulator:
+            DevSimulatorPaneView(sessionId: sessionId)
+                .id(sessionId)
         case .terminal:
             DevTerminalPaneView(
                 sessionId: sessionId,

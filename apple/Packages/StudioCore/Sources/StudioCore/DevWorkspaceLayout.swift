@@ -6,6 +6,7 @@ public enum DevPaneKind: String, Codable, Hashable, Sendable, CaseIterable, Iden
     case chat
     case diff
     case preview
+    case simulator
     case terminal
     case pr
     case issues
@@ -18,6 +19,7 @@ public enum DevPaneKind: String, Codable, Hashable, Sendable, CaseIterable, Iden
         case .chat: "채팅"
         case .diff: "변경"
         case .preview: "미리보기"
+        case .simulator: "시뮬레이터"
         case .terminal: "터미널"
         case .pr: "PR"
         case .issues: "이슈"
@@ -30,6 +32,7 @@ public enum DevPaneKind: String, Codable, Hashable, Sendable, CaseIterable, Iden
         case .chat: "bubble.left.and.bubble.right"
         case .diff: "plusminus"
         case .preview: "globe"
+        case .simulator: "iphone"
         case .terminal: "terminal"
         case .pr: "arrow.triangle.pull"
         case .issues: "smallcircle.filled.circle"
@@ -276,7 +279,7 @@ public indirect enum DevSplitNode: Codable, Hashable, Sendable, Identifiable {
 
     /// Picks a sensible unopened pane kind to add when splitting `current`, or `nil` if every pane kind is already open.
     public func suggestedNextKind(from current: DevPaneKind) -> DevPaneKind? {
-        let preferred: [DevPaneKind] = [.diff, .preview, .terminal, .chat, .pr, .issues, .sessions]
+        let preferred: [DevPaneKind] = [.diff, .preview, .simulator, .terminal, .chat, .pr, .issues, .sessions]
         for k in preferred where k != current && !contains(k) {
             return k
         }

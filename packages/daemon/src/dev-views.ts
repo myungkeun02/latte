@@ -19,6 +19,7 @@ import {
   getLiveModelCatalog,
   isAllowedRepoPath,
   MODEL_ACCOUNTS,
+  recommendOrchestrationTeam,
   refreshLiveModelCatalog,
   type DevHub,
   type DevSessionDetail,
@@ -158,9 +159,21 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
           ...(peek ? { peek: true } : {}),
         });
         if (!session) throw new DaemonHttpError(404, 'not_found', '세션을 찾지 못했어요.');
+        const models = getModels();
+        const recommendedTeam = recommendOrchestrationTeam(models);
+        const enriched = {
+          ...capDetailTools(session),
+          ...(!session.parentId && !session.confined
+            ? {
+                autoOrchestrate: session.autoOrchestrate !== false,
+                recommendedTeam: session.recommendedTeam ?? recommendedTeam,
+              }
+            : {}),
+        };
         return {
-          session: capDetailTools(session),
-          models: getModels(),
+          session: enriched,
+          models,
+          recommendedTeam,
           suggestedReviewer: defaultReviewerFor(session.model).id,
           ...updatedAtField,
         };
@@ -181,12 +194,21 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
         ...(q.get('headless') === '1' ? { headless: true } : {}),
         ...(q.get('all') === '1' ? { hidden: true } : {}),
       });
-      return { ...list, models: getModels(), ...updatedAtField };
+      const models = getModels();
+      const recommendedTeam = recommendOrchestrationTeam(models);
+      return { ...list, models, recommendedTeam, ...updatedAtField };
     },
     async act(action, body) {
       if (action === 'refreshModels') {
         const snapshot = await refreshLiveModelCatalog({ userHome, force: true });
-        return { ok: true, models: getModels(), updatedAt: snapshot.updatedAt, sources: snapshot.sources };
+        const models = getModels();
+        return {
+          ok: true,
+          models,
+          recommendedTeam: recommendOrchestrationTeam(models),
+          updatedAt: snapshot.updatedAt,
+          sources: snapshot.sources,
+        };
       }
       return { ok: true, ...(await hub.act(action, body)) };
     },
@@ -388,6 +410,7 @@ export function createModelsView(hub: DevHub, userHome = os.homedir()): DaemonVi
       const nowIso = new Date().toISOString();
       return {
         models,
+        recommendedTeam: recommendOrchestrationTeam(models),
         accounts: MODEL_ACCOUNTS,
         purposeLabels: {},
         updatedAt: snapshot?.updatedAt ?? nowIso,

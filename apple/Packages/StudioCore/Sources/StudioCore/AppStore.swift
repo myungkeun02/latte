@@ -47,6 +47,15 @@ public final class AppStore {
     /// A short line shown at the bottom for a few seconds.
     public var toast: String?
 
+    /// True while Latte's main control tower (`""`) is currently sending or awaiting a reply.
+    public var latteTyping: Bool {
+        if pending.contains(where: { $0.channel.isEmpty && !$0.failed }) { return true }
+        let tl = timelines[""] ?? []
+        guard let lastOwner = tl.last(where: { $0.isOwner }) else { return false }
+        let answered = tl.contains { $0.seq > lastOwner.seq && !$0.isOwner && ($0.kind == .message || $0.kind == .card || $0.kind == .delegation) }
+        return !answered && Date.now.timeIntervalSince(lastOwner.at) < 300
+    }
+
     /// Events per room ("" = 라떼), ordered by seq.
     public private(set) var timelines: [String: [AppEvent]] = [:]
     /// Open cards by id, newest last.

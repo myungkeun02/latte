@@ -573,6 +573,8 @@ extension EnvironmentValues {
     @Entry var isActiveTab = true
     /// macOS-only: opens the in-window iPhone pairing sheet. Nil on iOS/iPadOS (callers fall back to `router.showPairing`).
     @Entry var openMacPairingSheet: (() -> Void)? = nil
+    /// True inside `SplitRoot` (Mac & regular iPad), where `AppSidebar` already renders the full Dev session list.
+    @Entry var isDesktopSplitShell = false
 }
 
 private struct TabBarMargins: ViewModifier {
@@ -631,8 +633,8 @@ struct SplitRoot: View {
     var body: some View {
         VStack(spacing: 0) {
             NavigationSplitView(columnVisibility: $columns) {
-                AppSidebar(selection: selection)
-                    .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+                AppSidebar()
+                    .navigationSplitViewColumnWidth(min: 224, ideal: 268, max: 340)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.width.rounded()
                     } action: { _, w in
@@ -643,6 +645,7 @@ struct SplitRoot: View {
                     #if os(macOS)
                     .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
                     #endif
+                    .environment(\.isDesktopSplitShell, true)
                     .environment(\.desktopInspectorWidth, inspectorWidth)
                     .environment(\.desktopDetailWidth, detailWidth)
             }

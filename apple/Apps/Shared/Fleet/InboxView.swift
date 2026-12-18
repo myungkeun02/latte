@@ -39,7 +39,7 @@ struct InboxView: View {
                         ForEach(asks) { InboxAskRow(ask: $0) }
                     }
                     if !cards.isEmpty {
-                        sectionHeader("라떼 결정 카드", symbol: "cup.and.saucer.fill", count: cards.count, tint: .brown)
+                        sectionHeader("라떼 결정 카드", symbol: "pawprint.fill", count: cards.count, tint: .brown)
                         ForEach(cards) { card in
                             InboxCard(tint: .brown) {
                                 CardView(card: card, compact: true, showRoom: false)
@@ -96,7 +96,7 @@ struct InboxView: View {
                 HStack(spacing: 8) {
                     if permissions > 0 { chip("권한 \(permissions)", "hand.raised.fill", .orange) }
                     if asks > 0 { chip("질문 \(asks)", "questionmark.bubble.fill", .teal) }
-                    if cards > 0 { chip("결정 \(cards)", "cup.and.saucer.fill", .brown) }
+                    if cards > 0 { chip("결정 \(cards)", "pawprint.fill", .brown) }
                     if others > 0 { chip("기타 \(others)", "bell.badge.fill", .indigo) }
                 }
             }

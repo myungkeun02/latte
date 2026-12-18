@@ -1,26 +1,53 @@
 import SwiftUI
+import StudioCore
+#if os(macOS)
+import AppKit
+#endif
 
-/// Small block-level markdown renderer: headings, lists, quotes, fenced code, tables, rules. Inline styles via AttributedString.
+/// Small block-level markdown renderer: headings, lists, quotes, fenced code, tables, rules, and inline image previews.
+/// Clicking workspace file links opens them in the built-in `FileViewer`; tapping inline images opens `ImageGalleryViewer`.
 struct MarkdownView: View {
+    @Environment(\.openFile) private var openFile
+    @Environment(AppStore.self) private var store: AppStore?
     var text: String
     var compact = false
+    /// Optional workspace / repository root used to resolve relative image & file paths.
+    var baseDirectory: String? = nil
+
+    struct InlineImageRef: Hashable {
+        var alt: String
+        var rawPath: String
+    }
 
     enum Block: Hashable {
-        case heading(Int, String), paragraph(String), bullet([String]), numbered([String]), quote(String), code(String, String), rule, table([String])
+        case heading(Int, String)
+        case paragraph(String)
+        case bullet([String])
+        case numbered([String])
+        case quote(String)
+        case code(String, String)
+        case rule
+        case table([String])
+        case images([InlineImageRef])
     }
 
     var body: some View {
+        let blocks = Self.cachedParse(text)
+        let allImages = blocks.flatMap { block -> [InlineImageRef] in
+            if case .images(let refs) = block { return refs }
+            return []
+        }
         VStack(alignment: .leading, spacing: compact ? 6 : 10) {
-            ForEach(Array(Self.cachedParse(text).enumerated()), id: \.offset) { _, block in
-                view(for: block)
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                view(for: block, allImages: allImages)
             }
         }
         .textSelection(.enabled)
-        .environment(\.openURL, OpenURLAction { MarkdownLinkOpener.open($0) })
+        .environment(\.openURL, OpenURLAction { handleLink($0) })
     }
 
     @ViewBuilder
-    func view(for block: Block) -> some View {
+    func view(for block: Block, allImages: [InlineImageRef]) -> some View {
         switch block {
         case .heading(let level, let s):
             Text(Self.inline(s)).font(level == 1 ? .title2.bold() : level == 2 ? .title3.bold() : .headline)
@@ -64,7 +91,170 @@ struct MarkdownView: View {
                 .padding(10)
             }
             .background(RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5)))
+        case .images(let refs):
+            MarkdownImageGalleryStrip(
+                refs: refs,
+                allRefs: allImages.isEmpty ? refs : allImages,
+                baseDirectory: baseDirectory
+            )
         }
+    }
+
+    // MARK: - Link handling → Built-in FileViewer
+
+    @MainActor
+    private func handleLink(_ url: URL) -> OpenURLAction.Result {
+        guard url.scheme == nil || url.isFileURL else { return .systemAction }
+        guard (url.host ?? "").isEmpty || url.host == "localhost" else { return .discarded }
+
+        guard let resolvedPath = Self.resolveWorkspacePath(url.path(percentEncoded: false), baseDirectory: baseDirectory) else {
+            return MarkdownLinkOpener.open(url)
+        }
+
+        #if os(macOS)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: resolvedPath, isDirectory: &isDir) {
+            if isDir.boolValue {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: resolvedPath)])
+                return .handled
+            }
+            let fileURL = URL(fileURLWithPath: resolvedPath).standardizedFileURL
+            openFile(.single(.localFile(url: fileURL)))
+            return .handled
+        }
+        #endif
+
+        // Remote daemon fallback (iOS or remote Mac host): open via `/m/v1/app/files/read?path=...` inside FileViewer.
+        if store?.client != nil, let descriptor = Self.remoteReadDescriptor(forPath: resolvedPath) {
+            openFile(.single(descriptor))
+            return .handled
+        }
+
+        return MarkdownLinkOpener.open(url)
+    }
+
+    /// Resolves `~/`, absolute paths, or relative workspace paths (stripping trailing `:line(:col)`).
+    static func resolveWorkspacePath(_ raw: String, baseDirectory: String?) -> String? {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        if path.hasPrefix("file://"), let u = URL(string: path) {
+            path = u.path(percentEncoded: false)
+        }
+        if let r = path.range(of: #":\d+(:\d+)?$"#, options: .regularExpression) {
+            let candidate = String(path[..<r.lowerBound])
+            if !FileManager.default.fileExists(atPath: path) {
+                path = candidate
+            }
+        }
+        if path.hasPrefix("~/") {
+            #if os(macOS)
+            path = MarkdownLinkOpener.realHome + path.dropFirst(1)
+            #else
+            return path
+            #endif
+        } else if !path.hasPrefix("/") {
+            guard let base = baseDirectory, !base.isEmpty else { return nil }
+            let trimmedBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+            let cleanRel = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+            path = trimmedBase + "/" + cleanRel
+        }
+        return URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    /// Builds a `FileDescriptor` backed by the daemon's `GET /m/v1/app/files/read?path=...` endpoint.
+    static func remoteReadDescriptor(forPath path: String) -> FileDescriptor? {
+        guard !path.isEmpty else { return nil }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#")
+        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        let name = (path as NSString).lastPathComponent
+        return FileDescriptor(
+            id: "files-read:\(path)",
+            name: name.isEmpty ? "파일" : name,
+            source: .remote(ref: "files/read?path=\(encoded)")
+        )
+    }
+
+    /// Resolves any image reference (HTTP/HTTPS, server-relative, or local workspace file) into a `FileDescriptor`.
+    static func descriptorForImage(_ ref: InlineImageRef, baseDirectory: String?) -> FileDescriptor? {
+        let raw = ref.rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            || raw.hasPrefix("files/") || raw.hasPrefix("dev/attach/") || raw.hasPrefix("/m/v1/app/") {
+            let base = (raw as NSString).lastPathComponent
+            return FileDescriptor(
+                id: "md-img:\(raw)",
+                name: base.isEmpty ? (ref.alt.isEmpty ? "image.png" : ref.alt) : base,
+                source: .remote(ref: raw),
+                kindOverride: .image
+            )
+        }
+        guard let resolved = resolveWorkspacePath(raw, baseDirectory: baseDirectory) else { return nil }
+        #if os(macOS)
+        if FileManager.default.fileExists(atPath: resolved) {
+            return .localFile(url: URL(fileURLWithPath: resolved).standardizedFileURL)
+        }
+        #endif
+        if var desc = remoteReadDescriptor(forPath: resolved) {
+            desc.kindOverride = .image
+            return desc
+        }
+        return nil
+    }
+
+    /// Extracts distinct image paths/URLs from free-form text (used by both Markdown parsing and tool outputs).
+    static func extractImageRefs(from text: String) -> [InlineImageRef] {
+        var out: [InlineImageRef] = []
+        var seen = Set<String>()
+
+        func append(_ alt: String, _ rawPath: String) {
+            let cleaned = rawPath
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'`(),;"))
+            guard !cleaned.isEmpty, isLikelyImagePath(cleaned), seen.insert(cleaned).inserted else { return }
+            out.append(InlineImageRef(alt: alt.trimmingCharacters(in: .whitespacesAndNewlines), rawPath: cleaned))
+        }
+
+        // 1. Markdown image syntax: ![alt](target)
+        let mdPattern = #"!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)"#
+        if let regex = try? NSRegularExpression(pattern: mdPattern) {
+            let ns = text as NSString
+            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let alt = ns.substring(with: m.range(at: 1))
+                let rawTarget = ns.substring(with: m.range(at: 2))
+                // Strip optional markdown title: `path "title"`
+                let pathOnly = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
+                append(alt, pathOnly)
+            }
+        }
+
+        // 2. Backticked or bare generated image paths (e.g. `/Users/.../shot.png`, `~/out.webp`, `assets/hero.jpg`)
+        let pathPattern = #"(?:file://|~/|/|(?:\./)?[A-Za-z0-9._-]+/)[A-Za-z0-9._/@+\-%~]+\.(?:png|jpe?g|webp|gif)\b"#
+        if let regex = try? NSRegularExpression(pattern: pathPattern, options: [.caseInsensitive]) {
+            let ns = text as NSString
+            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let candidate = ns.substring(with: m.range)
+                // Skip URLs matched mid-path (e.g., `/foo/bar.png` inside `https://example.com/foo/bar.png`)
+                if m.range.location >= 2 {
+                    let prev = ns.substring(with: NSRange(location: max(0, m.range.location - 8), length: min(8, m.range.location)))
+                    if prev.contains("://") && !candidate.hasPrefix("file://") { continue }
+                }
+                append("", candidate)
+            }
+        }
+
+        return out
+    }
+
+    private static let supportedImageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+
+    private static func isLikelyImagePath(_ path: String) -> Bool {
+        let stripped = path.split(separator: "?").first.map(String.init) ?? path
+        let ext = (stripped as NSString).pathExtension.lowercased()
+        if supportedImageExts.contains(ext) { return true }
+        let lower = path.lowercased()
+        return lower.hasPrefix("files/") || lower.hasPrefix("dev/attach/")
     }
 
     @MainActor static var inlineCache: [String: AttributedString] = [:]
@@ -99,14 +289,38 @@ struct MarkdownView: View {
         var bullets: [String] = []
         var numbers: [String] = []
         var table: [String] = []
+        var pendingImages: [InlineImageRef] = []
         var inCode = false, codeLang = "", code: [String] = []
 
-        func flush() {
-            if !para.isEmpty { blocks.append(.paragraph(para.joined(separator: "\n"))); para = [] }
-            if !bullets.isEmpty { blocks.append(.bullet(bullets)); bullets = [] }
-            if !numbers.isEmpty { blocks.append(.numbered(numbers)); numbers = [] }
-            if !table.isEmpty { blocks.append(.table(table)); table = [] }
+        func flushImages() {
+            if !pendingImages.isEmpty {
+                blocks.append(.images(pendingImages))
+                pendingImages = []
+            }
         }
+
+        func flush() {
+            if !para.isEmpty {
+                let joined = para.joined(separator: "\n")
+                blocks.append(.paragraph(joined))
+                pendingImages.append(contentsOf: extractImageRefs(from: joined))
+                para = []
+            }
+            if !bullets.isEmpty {
+                blocks.append(.bullet(bullets))
+                for item in bullets { pendingImages.append(contentsOf: extractImageRefs(from: item)) }
+                bullets = []
+            }
+            if !numbers.isEmpty {
+                blocks.append(.numbered(numbers))
+                for item in numbers { pendingImages.append(contentsOf: extractImageRefs(from: item)) }
+                numbers = []
+            }
+            if !table.isEmpty { blocks.append(.table(table)); table = [] }
+            flushImages()
+        }
+
+        let standaloneImgRegex = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$"#)
 
         for raw in text.components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -117,6 +331,20 @@ struct MarkdownView: View {
             }
             if inCode { code.append(raw); continue }
             if line.isEmpty { flush(); continue }
+
+            // Standalone markdown image line: render directly as an image block without raw `![alt](...)` text noise.
+            if let regex = standaloneImgRegex,
+               let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) {
+                let ns = line as NSString
+                let alt = ns.substring(with: match.range(at: 1))
+                let rawTarget = ns.substring(with: match.range(at: 2))
+                let pathOnly = rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget
+                flush()
+                pendingImages.append(InlineImageRef(alt: alt, rawPath: pathOnly))
+                flushImages()
+                continue
+            }
+
             if line.hasPrefix("#") {
                 flush()
                 let level = line.prefix { $0 == "#" }.count
@@ -143,6 +371,149 @@ struct MarkdownView: View {
         if inCode { blocks.append(.code(codeLang, code.joined(separator: "\n"))) }
         flush()
         return blocks
+    }
+}
+
+// MARK: - Inline Generated Image Thumbnails
+
+/// Horizontal strip of crisp inline image previews embedded inside markdown or tool outputs.
+/// Tapping any thumbnail opens the full built-in `ImageGalleryViewer` / `FileViewer`.
+struct MarkdownImageGalleryStrip: View {
+    @Environment(\.openFile) private var openFile
+    var refs: [MarkdownView.InlineImageRef]
+    var allRefs: [MarkdownView.InlineImageRef]
+    var baseDirectory: String? = nil
+
+    var body: some View {
+        let resolvedGallery: [(ref: MarkdownView.InlineImageRef, descriptor: FileDescriptor)] = allRefs.compactMap { r in
+            guard let d = MarkdownView.descriptorForImage(r, baseDirectory: baseDirectory) else { return nil }
+            return (r, d)
+        }
+        let galleryDescriptors = resolvedGallery.map(\.descriptor)
+        let localItems: [(ref: MarkdownView.InlineImageRef, descriptor: FileDescriptor)] = refs.compactMap { r in
+            guard let d = MarkdownView.descriptorForImage(r, baseDirectory: baseDirectory) else { return nil }
+            return (r, d)
+        }
+
+        if !localItems.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(Array(localItems.enumerated()), id: \.offset) { _, item in
+                        MarkdownInlineImageCard(ref: item.ref, descriptor: item.descriptor) {
+                            Haptics.tap()
+                            if let idx = galleryDescriptors.firstIndex(where: { $0.id == item.descriptor.id }) {
+                                openFile(.gallery(galleryDescriptors, startAt: idx))
+                            } else {
+                                openFile(.single(item.descriptor))
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+private struct MarkdownInlineImageCard: View {
+    @Environment(AppStore.self) private var store: AppStore?
+    var ref: MarkdownView.InlineImageRef
+    var descriptor: FileDescriptor
+    var onTap: () -> Void
+    @State private var image: PlatformImage?
+    @State private var failed = false
+
+    var body: some View {
+        if !failed {
+            Button(action: onTap) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Group {
+                            if let image {
+                                Image(platformImage: image)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                            } else {
+                                Rectangle()
+                                    .fill(Color.primary.opacity(0.05))
+                                    .overlay(ProgressView().controlSize(.small))
+                            }
+                        }
+                        .frame(width: 220, height: 148)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                        )
+
+                        if image != nil {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(5)
+                                .background(Circle().fill(.black.opacity(0.48)))
+                                .padding(7)
+                        }
+                    }
+                    let caption = ref.alt.isEmpty ? descriptor.name : ref.alt
+                    if !caption.isEmpty {
+                        Text(caption)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 220, alignment: .leading)
+                    }
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .desktopHoverLift(cornerRadius: 12)
+            .help("클릭해서 이미지 뷰어로 크게 보기")
+            .task(id: descriptor.id) {
+                await loadThumbnail()
+            }
+        }
+    }
+
+    @MainActor
+    private func loadThumbnail() async {
+        switch descriptor.source {
+        case .local(let url):
+            if let hit = ImageLoader.shared.cached(url.path) {
+                image = hit
+                return
+            }
+            let loaded = await Task.detached(priority: .userInitiated) { () -> PlatformImage? in
+                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                return PlatformImage(contentsOfFile: url.path)
+            }.value
+            if let loaded {
+                image = loaded
+            } else {
+                failed = true
+            }
+        case .remote(let remoteRef):
+            if let hit = ImageLoader.shared.cached(remoteRef) {
+                image = hit
+                return
+            }
+            if let loaded = await ImageLoader.shared.load(remoteRef, client: store?.client) {
+                image = loaded
+            } else {
+                failed = true
+            }
+        case .data(let data):
+            if let loaded = PlatformImage(data: data) { image = loaded } else { failed = true }
+        case .macFile(let path):
+            if let remote = MarkdownView.remoteReadDescriptor(forPath: path),
+               case .remote(let remoteRef) = remote.source,
+               let loaded = await ImageLoader.shared.load(remoteRef, client: store?.client) {
+                image = loaded
+            } else {
+                failed = true
+            }
+        }
     }
 }
 
