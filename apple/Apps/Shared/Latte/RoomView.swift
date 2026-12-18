@@ -572,37 +572,54 @@ struct LatteWelcomeHeader: View {
     ]
 
     var body: some View {
-        VStack(spacing: 14) {
-            LatteAvatar(size: 58, thinking: isThinking)
+        VStack(spacing: 18) {
+            LatteAvatar(size: 56, thinking: isThinking)
                 .padding(8)
                 .glassEffect(.regular, in: .circle)
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Text("\(name) 컨트롤 타워").font(.title3.weight(.semibold))
                 Text("에이전트 세션, PR, 테스트, 사용량까지 한곳에서 물어보고 맡겨 보세요.")
-                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if canWrite {
                 GlassEffectContainer(spacing: 8) {
                     VStack(spacing: 8) {
                         ForEach(Self.starters) { s in
                             Button { onPrompt(s.text) } label: {
-                                Label(s.text, systemImage: s.symbol)
-                                    .font(.subheadline)
-                                    .multilineTextAlignment(.leading)
-                                    .padding(.horizontal, 14).padding(.vertical, 9)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(.capsule)
+                                HStack(spacing: 10) {
+                                    Image(systemName: s.symbol)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.tint)
+                                        .frame(width: 18)
+                                    Text(s.text)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 6)
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(.rect(cornerRadius: 14))
                             }
                             .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(), in: .capsule)
+                            .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 14))
+                            .desktopHoverLift(cornerRadius: 14)
                         }
                     }
                 }
             }
         }
-        .frame(maxWidth: 420)
+        .frame(maxWidth: 440)
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 28)
+        .padding(.vertical, 32)
     }
 }
 
@@ -629,6 +646,7 @@ struct LatteSessionStrip: View {
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.tint(.orange.opacity(0.18)).interactive(), in: .capsule)
+                    .desktopHoverHighlight(cornerRadius: 999)
                     .accessibilityLabel("확인이 필요한 요청 \(attention)건, 확인 필요 열기")
                 }
                 if !running.isEmpty {
@@ -787,7 +805,7 @@ struct MessageBubble: View {
                     Avatar(name: speaker, emoji: speakerEmoji, size: 30, tint: nil)
                 }
             }
-            VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+            VStack(alignment: mine ? .trailing : .leading, spacing: 6) {
                 if !mine {
                     HStack(spacing: 4) {
                         Text(speaker).font(.caption.weight(.semibold))
@@ -810,9 +828,14 @@ struct MessageBubble: View {
                 let resolved = resolvedContent
                 if let text = resolved.text, !text.isEmpty {
                     MarkdownView(text: text, compact: true)
-                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .padding(.horizontal, 15).padding(.vertical, 11)
                         .foregroundStyle(mine ? Color.white : Color.primary)
                         .background(bubbleShape.fill(mine ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(.background.secondary)))
+                        .overlay {
+                            if !mine {
+                                bubbleShape.stroke(Color.primary.opacity(0.07), lineWidth: 0.75)
+                            }
+                        }
                         .contextMenu { menu }
                 }
                 if !mine {
@@ -836,12 +859,14 @@ struct MessageBubble: View {
                 }
                 if let choices = event.choices, !choices.isEmpty, showChoices {
                     ChoiceChips(choices: choices, roomId: roomId)
+                        .padding(.top, 2)
                 }
                 if !mine, showNextActions, let actions = resolved.nextActions {
                     let clean = actions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                     if !clean.isEmpty {
                         LatteNextActionChips(actions: clean, roomId: roomId,
                                              enabled: store.channels.first { $0.id == roomId }?.canWrite ?? true)
+                            .padding(.top, 2)
                             .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)))
                     }
                 }
@@ -849,9 +874,9 @@ struct MessageBubble: View {
                     Text(r.joined()).font(.caption).padding(.horizontal, 6).padding(.vertical, 2).background(.background.secondary, in: .capsule)
                 }
             }
-            .frame(maxWidth: 560, alignment: mine ? .trailing : .leading)
+            .frame(maxWidth: mine ? 520 : 680, alignment: mine ? .trailing : .leading)
             .layoutPriority(1)
-            if !mine { Spacer(minLength: 32) }
+            if !mine { Spacer(minLength: 24) }
         }
     }
 
@@ -907,7 +932,7 @@ struct MessageBubble: View {
         if !event.isOwner && store.capabilities.has("reply") && (store.channels.first { $0.id == roomId }?.canWrite ?? true) {
             Button("댓글 달기", systemImage: "arrowshape.turn.up.left") { Haptics.tap(); store.startReply(to: event, name: speaker, in: roomId) }
         }
-        Button("복사", systemImage: "doc.on.doc") { Clipboard.copy(event.text ?? "") }
+        Button("복사", systemImage: "doc.on.doc") { Clipboard.copy(resolvedContent.text ?? event.text ?? "") }
         if store.capabilities.has("reactions") {
             Menu("반응", systemImage: "face.smiling") {
                 ForEach(["👍", "❤️", "😂", "🎉", "🙏", "👀"], id: \.self) { e in Button(e) { store.react(event.seq, emoji: e) } }
@@ -942,8 +967,17 @@ struct ChoiceChips: View {
         GlassEffectContainer(spacing: 6) {
             TodoFlow(spacing: 6, lineSpacing: 6) {
                 ForEach(choices) { c in
-                    Button(c.label) { Haptics.tap(); store.choose(c, in: roomId) }
-                        .buttonStyle(.glass).controlSize(.small)
+                    Button {
+                        Haptics.tap()
+                        store.choose(c, in: roomId)
+                    } label: {
+                        Text(c.label)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
                 }
             }
         }
@@ -959,14 +993,14 @@ struct LatteSectionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(sections.enumerated()), id: \.offset) { i, s in
-                if i > 0 { Divider().opacity(0.6).padding(.vertical, 10) }
-                VStack(alignment: .leading, spacing: 5) {
+                if i > 0 { Divider().opacity(0.6).padding(.vertical, 12) }
+                VStack(alignment: .leading, spacing: 6) {
                     if !s.heading.isEmpty {
-                        HStack(spacing: 6) {
-                            Capsule().fill(.tint).frame(width: 3, height: 12)
+                        HStack(spacing: 7) {
+                            Capsule().fill(.tint).frame(width: 3, height: 13)
                             Text(s.heading)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
                                 .textCase(nil)
                         }
                         .accessibilityAddTraits(.isHeader)
@@ -977,7 +1011,7 @@ struct LatteSectionsView: View {
                 }
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
+        .padding(.horizontal, 16).padding(.vertical, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(cornerRadius: 18)
     }
@@ -1006,7 +1040,7 @@ struct LatteStructuredCardView: View {
             case .checklist: checklist
             }
         }
-        .padding(14)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(cornerRadius: 18, tint: .accentColor)
     }
@@ -1206,6 +1240,7 @@ struct LatteNextActionChips: View {
                             .font(.footnote.weight(.medium))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .contentShape(.capsule)
                     }

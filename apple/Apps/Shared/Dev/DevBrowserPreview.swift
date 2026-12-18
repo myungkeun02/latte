@@ -910,7 +910,8 @@ struct DevBrowserPreviewView: View {
     private var browser: DevBrowserController { externalController ?? localBrowser }
     private var session: DevSession? { sessionId.flatMap { dev.session($0) } }
     private var defaultHost: String { session?.host ?? dev.hosts.first?.id ?? "server" }
-    private var isNarrow: Bool { paneWidth < 480 }
+    private var isNarrow: Bool { paneWidth < 540 }
+    private var isCompactToolbar: Bool { paneWidth < 360 }
     private var isHostOffline: Bool {
         guard let s = session else { return false }
         return dev.host(s.host)?.online == false
@@ -1087,20 +1088,24 @@ struct DevBrowserPreviewView: View {
         }
         .menuIndicator(.hidden)
         .buttonStyle(.glass).controlSize(.small)
+        .fixedSize()
         .help("개발 서버 · 시뮬레이터 선택")
     }
 
     @ViewBuilder
     private var navButtons: some View {
         Button { browser.goBack() } label: { Image(systemName: "chevron.left") }
-            .buttonStyle(.glass).controlSize(.small).disabled(!browser.canGoBack)
+            .buttonStyle(.glass).controlSize(.small).fixedSize().disabled(!browser.canGoBack)
+            .help("뒤로").accessibilityLabel("뒤로")
         Button { browser.goForward() } label: { Image(systemName: "chevron.right") }
-            .buttonStyle(.glass).controlSize(.small).disabled(!browser.canGoForward)
+            .buttonStyle(.glass).controlSize(.small).fixedSize().disabled(!browser.canGoForward)
+            .help("앞으로").accessibilityLabel("앞으로")
         Button { browser.reload() } label: {
             if browser.isLoading { ProgressView().controlSize(.mini) }
             else { Image(systemName: "arrow.clockwise") }
         }
-        .buttonStyle(.glass).controlSize(.small)
+        .buttonStyle(.glass).controlSize(.small).fixedSize()
+        .help("새로고침").accessibilityLabel("새로고침")
     }
 
     private var urlField: some View {
@@ -1138,11 +1143,13 @@ struct DevBrowserPreviewView: View {
         }
         .menuIndicator(.hidden)
         .buttonStyle(.glass).controlSize(.small)
+        .fixedSize()
         .help("화면 크기")
     }
 
     @ViewBuilder
     private var designModeToggle: some View {
+        let title = isCompactToolbar ? "디자인" : "디자인 모드"
         let action = {
             withAnimation(.snappy) {
                 browser.designMode.toggle()
@@ -1151,21 +1158,23 @@ struct DevBrowserPreviewView: View {
         }
         if browser.designMode {
             Button(action: action) {
-                Label("디자인 모드", systemImage: "scope")
+                Label(title, systemImage: "scope")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.glassProminent)
             .tint(.blue)
             .controlSize(.small)
+            .fixedSize()
             .help("디자인 모드 켜짐 · 클릭해 종료")
             .disabled(activeTarget == nil)
         } else {
             Button(action: action) {
-                Label("디자인 모드", systemImage: "scope")
+                Label(title, systemImage: "scope")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.glass)
             .controlSize(.small)
+            .fixedSize()
             .help("디자인 모드: 요소를 선택해 셀렉터·HTML·CSS·크롭 스크린샷을 에이전트에게 전달해요")
             .disabled(activeTarget == nil)
         }
@@ -1385,6 +1394,7 @@ struct DevBrowserPreviewView: View {
                 .frame(maxWidth: isNarrow ? .infinity : nil)
         }
         .buttonStyle(.glassProminent).tint(.blue).controlSize(.small)
+        .fixedSize(horizontal: !isNarrow, vertical: false)
         .disabled(sessionId == nil || sendingContext || browser.capturingSnapshot || isHostOffline)
         .help(isHostOffline ? "호스트가 오프라인이라 채팅 입력창을 열 수 없어요" : "선택한 요소와 크롭 스크린샷을 채팅 입력창에 담아요")
     }
@@ -1404,6 +1414,7 @@ struct DevBrowserPreviewView: View {
             .frame(maxWidth: isNarrow ? .infinity : nil)
         }
         .buttonStyle(.glass).controlSize(.small)
+        .fixedSize(horizontal: !isNarrow, vertical: false)
         .disabled(sessionId == nil || sendingContext || browser.capturingSnapshot || !canSendDirectly)
     }
 

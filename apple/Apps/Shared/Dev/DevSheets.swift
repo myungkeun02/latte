@@ -73,8 +73,18 @@ struct NewSessionSheet: View {
                                 Spacer()
                                 if let d = r.dirtyCount, d > 0 { Pill(text: "변경 \(d)", tint: .orange) }
                             }
+                            .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
+                    }
+                    if repos.isEmpty {
+                        Text(repoSearch.isEmpty ? "이 맥에 등록된 레포가 없어요." : "‘\(repoSearch)’와 일치하는 레포가 없어요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if repos.count > 8 {
+                        Label("외 \(repos.count - 8)개 더 있어요 — 검색으로 찾기", systemImage: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Section(project == nil ? "함께 일할 AI" : "지휘할 AI (첫 번째)") {
@@ -122,7 +132,7 @@ struct NewSessionSheet: View {
                     Section {
                         Label(submitError, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.red)
                     }
                 }
             }
@@ -155,7 +165,7 @@ struct NewSessionSheet: View {
         }
         .fileViewerPresenter()
         #if os(macOS)
-        .frame(minWidth: 520, minHeight: 640)
+        .frame(minWidth: 540, idealWidth: 580, minHeight: 640, idealHeight: 720)
         #endif
     }
 
@@ -248,6 +258,7 @@ struct ForkSheet: View {
     @State private var model = ""
     @State private var worktree = true
     @State private var busy = false
+    @State private var errorText: String?
 
     var body: some View {
         NavigationStack {
@@ -259,27 +270,47 @@ struct ForkSheet: View {
                 }
                 TextField("맡길 일", text: $prompt, axis: .vertical).lineLimit(3...10)
                 Toggle("새 worktree·브랜치에서 작업", isOn: $worktree)
+                if let errorText {
+                    Section {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
             .formStyle(.grouped)
             .navigationTitle("하위 세션")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("나누기") {
+                    Button {
+                        guard !busy else { return }
+                        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmedPrompt.isEmpty else { return }
+                        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task {
                             busy = true
-                            if let id = await dev.fork(parent.id, prompt: prompt, model: model, worktree: worktree, title: title) { opened(id); dismiss() }
+                            errorText = nil
+                            if let id = await dev.fork(parent.id, prompt: trimmedPrompt, model: model, worktree: worktree, title: trimmedTitle.isEmpty ? nil : trimmedTitle) {
+                                Haptics.tap()
+                                opened(id)
+                                dismiss()
+                            } else {
+                                errorText = dev.error ?? "하위 세션을 만들지 못했어요. 다시 시도해 주세요."
+                            }
                             busy = false
                         }
+                    } label: {
+                        if busy { ProgressView().controlSize(.small) } else { Text("나누기") }
                     }
-                    .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isEmpty || busy)
                 }
             }
             .onAppear { if model.isEmpty { model = parent.participants.first ?? dev.models.first?.id ?? "" } }
         }
         .presentationDetents([.medium, .large])
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 380)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 400, idealHeight: 440)
         #endif
     }
 }
@@ -295,6 +326,7 @@ struct MessageSheet: View {
     @State private var search = ""
     @State private var sending = false
     @State private var sent = false
+    @State private var errorText: String?
 
     var body: some View {
         NavigationStack {
@@ -307,30 +339,56 @@ struct MessageSheet: View {
                                 Image(systemName: target == s.id ? "checkmark.circle.fill" : "circle").foregroundStyle(target == s.id ? Color.accentColor : .secondary)
                                 DevSessionRow(session: s, showRepo: true)
                             }
+                            .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
+                    }
+                    if candidates.isEmpty {
+                        Text(search.isEmpty ? "보낼 수 있는 다른 세션이 없어요." : "‘\(search)’와 일치하는 세션이 없어요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if candidates.count > 10 {
+                        Label("외 \(candidates.count - 10)개 더 있어요 — 검색으로 찾기", systemImage: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Section("메시지") {
                     TextField("예: API 응답 모양이 바뀌었어요. 앱 쪽도 맞춰 주세요.", text: $text, axis: .vertical).lineLimit(3...10)
                     Toggle("받은 세션의 AI가 바로 이어서 일하기", isOn: $run)
                 }
-                if sent { Label("보냈어요", systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+                if sent {
+                    Section {
+                        Label("보냈어요", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                }
+                if let errorText {
+                    Section {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
             .formStyle(.grouped)
             .navigationTitle("세션에 보내기")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("보내기") {
+                    Button {
                         Task {
                             guard let target, !sending else { return }
                             sending = true
+                            errorText = nil
                             if await dev.message(to: target, from: from.id, text: text.trimmingCharacters(in: .whitespacesAndNewlines), run: run) {
                                 sent = true; Haptics.success(); try? await Task.sleep(for: .seconds(0.8)); dismiss()
+                            } else {
+                                errorText = dev.error ?? "메시지를 보내지 못했어요. 다시 시도해 주세요."
                             }
                             sending = false
                         }
+                    } label: {
+                        if sending { ProgressView().controlSize(.small) } else { Text("보내기") }
                     }
                     .disabled(target == nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || sending)
                 }
@@ -338,7 +396,7 @@ struct MessageSheet: View {
         }
         .presentationDetents([.large])
         #if os(macOS)
-        .frame(minWidth: 500, minHeight: 520)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 540, idealHeight: 600)
         #endif
     }
 
@@ -366,7 +424,11 @@ struct ReviewSheet: View {
                 }
                 TextField("특히 볼 점 (선택)", text: $focus, axis: .vertical).lineLimit(2...6)
                 if let errorText {
-                    Text(errorText).font(.caption).foregroundStyle(.red)
+                    Section {
+                        Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -374,7 +436,7 @@ struct ReviewSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("맡기기") {
+                    Button {
                         guard !busy else { return }
                         busy = true
                         errorText = nil
@@ -383,6 +445,8 @@ struct ReviewSheet: View {
                             busy = false
                             if ok { dismiss() } else { errorText = dev.error ?? "교차 리뷰를 시작하지 못했어요. 다시 시도해 주세요." }
                         }
+                    } label: {
+                        if busy { ProgressView().controlSize(.small) } else { Text("맡기기") }
                     }
                     .disabled(reviewer.isEmpty || busy)
                 }
@@ -394,7 +458,7 @@ struct ReviewSheet: View {
         }
         .presentationDetents([.medium])
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 280)
+        .frame(minWidth: 440, idealWidth: 480, minHeight: 300, idealHeight: 340)
         #endif
     }
 }

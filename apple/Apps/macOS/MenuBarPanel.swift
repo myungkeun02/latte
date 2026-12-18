@@ -10,7 +10,6 @@ struct MenuBarPanel: View {
     @Environment(DaemonManager.self) private var daemon
     @Environment(OnboardingCoordinator.self) private var onboarding
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
 
     /// Agents waiting on the owner first, then the ones working (top 4).
     private var activeSessions: [DevSession] {
@@ -131,6 +130,7 @@ struct MenuBarPanel: View {
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(Color.orange.opacity(0.18)).interactive(), in: .rect(cornerRadius: 14))
+        .desktopHoverLift(cornerRadius: 14)
     }
 
     // MARK: Sessions
@@ -159,6 +159,7 @@ struct MenuBarPanel: View {
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12))
+                .desktopHoverLift(cornerRadius: 12)
             } else {
                 GlassEffectContainer(spacing: 6) {
                     VStack(spacing: 6) {
@@ -166,6 +167,7 @@ struct MenuBarPanel: View {
                             Button { openMain { router.openDev(s.id) } } label: { SessionRow(session: s) }
                                 .buttonStyle(.plain)
                                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12))
+                                .desktopHoverLift(cornerRadius: 12)
                         }
                     }
                 }
@@ -182,7 +184,9 @@ struct MenuBarPanel: View {
                 Button {
                     openMain { onboarding.request(.pair) }
                 } label: {
-                    Label("QR로 iPhone 연결", systemImage: "qrcode")
+                    Label("iPhone QR 연결", systemImage: "qrcode")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glass)
@@ -190,6 +194,8 @@ struct MenuBarPanel: View {
                     openMain { onboarding.request(.cli) }
                 } label: {
                     Label("시작 화면", systemImage: "sparkles")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glass)
@@ -197,10 +203,19 @@ struct MenuBarPanel: View {
             HStack(spacing: 8) {
                 Button { openMain {} } label: {
                     Label("Latte 열기", systemImage: "macwindow")
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glassProminent)
                 .keyboardShortcut("o", modifiers: .command)
+                Button {
+                    openMain { router.openFleet(.connection) }
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .buttonStyle(.glass)
+                .help("설정 열기")
+                .accessibilityLabel("설정 열기")
                 Button { NSApp.terminate(nil) } label: {
                     Label("종료", systemImage: "power")
                 }
@@ -230,9 +245,12 @@ struct MenuBarPanel: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .desktopHoverHighlight(cornerRadius: 8)
         .help("밖에서 iPhone으로 연결하려면 설정 › 연결 & 원격에서 Cloud Relay 또는 Tailscale을 설정해 주세요.")
     }
 
@@ -343,6 +361,7 @@ private struct MenuBarLimitMeters: View {
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 12))
+                    .desktopHoverLift(cornerRadius: 12)
                 }
             }
         }

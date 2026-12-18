@@ -47,6 +47,8 @@ struct DevSplitWorkspaceView<ChatContent: View>: View {
         #endif
     }
 
+    private static var rightPaneTabs: [DevPaneKind] { [.diff, .pr, .issues, .preview, .simulator, .terminal, .sessions] }
+
     private func paneHeader(leafId: UUID, kind: DevPaneKind, leafSize: CGSize) -> some View {
         let nextSplitKind = workspace.root.suggestedNextKind(from: kind)
         let requiredH: CGFloat = nextSplitKind.map {
@@ -58,88 +60,155 @@ struct DevSplitWorkspaceView<ChatContent: View>: View {
         let canSplitH = leafSize.width == 0 || leafSize.width >= requiredH
         let canSplitV = leafSize.height == 0 || leafSize.height >= requiredV
         return HStack(spacing: 6) {
-            Menu {
-                ForEach(DevPaneKind.allCases) { option in
-                    let alreadyOpen = option != kind && workspace.root.contains(option)
-                    Toggle(
-                        alreadyOpen ? "\(option.title) (자리 바꾸기)" : option.title,
-                        isOn: Binding(
-                            get: { option == kind },
-                            set: { _ in
-                                withAnimation(.snappy) {
-                                    workspace.root = workspace.root.replacing(leafId: leafId, with: option)
+            if kind == .chat {
+                paneKindMenu(leafId: leafId, kind: kind)
+                Spacer(minLength: 4)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(Self.rightPaneTabs) { option in
+                                let selected = option == kind
+                                let openElsewhere = !selected && workspace.root.contains(option)
+                                Button {
+                                    guard !selected else { return }
+                                    withAnimation(.snappy) {
+                                        workspace.root = workspace.root.replacing(leafId: leafId, with: option)
+                                    }
+                                    onPersist(workspace)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: option.symbol)
+                                            .font(.caption2.weight(.semibold))
+                                        Text(option.title)
+                                            .font(.caption.weight(selected ? .semibold : .medium))
+                                            .lineLimit(1)
+                                        if openElsewhere {
+                                            Circle()
+                                                .fill(Color.accentColor.opacity(0.65))
+                                                .frame(width: 4, height: 4)
+                                        }
+                                    }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+                                    )
+                                    .contentShape(.rect(cornerRadius: 7, style: .continuous))
                                 }
-                                onPersist(workspace)
+                                .buttonStyle(.plain)
+                                .help(openElsewhere ? "\(option.title) (다른 분할과 자리 바꾸기)" : option.title)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                                .id(option)
                             }
-                        )
+                        }
+                        .padding(.trailing, 14)
+                    }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .mask(
+                        HStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 14)
+                        }
                     )
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: kind.symbol).font(.caption)
-                    Text(kind.title).font(.caption.weight(.semibold))
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
-            }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-
-            Spacer(minLength: 4)
-
-            if let next = nextSplitKind, workspace.root.leafCount < DevSplitNode.maxLeaves {
-                Button {
-                    withAnimation(.snappy) {
-                        workspace.root = workspace.root.splitting(leafId: leafId, axis: .horizontal, adding: next)
+                    .onAppear { proxy.scrollTo(kind, anchor: .center) }
+                    .onChange(of: kind) { _, next in
+                        withAnimation(.snappy) { proxy.scrollTo(next, anchor: .center) }
                     }
-                    onPersist(workspace)
-                } label: {
-                    Image(systemName: "rectangle.split.2x1")
-                        .font(.caption)
-                        .frame(minWidth: 24, minHeight: 24)
-                        .contentShape(.rect)
                 }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .disabled(!canSplitH)
-                .opacity(canSplitH ? 1 : 0.35)
-                .help(canSplitH ? "오른쪽으로 분할 (\(next.title))" : "패널 너비가 좁아 오른쪽으로 더 나눌 수 없어요")
-
-                Button {
-                    withAnimation(.snappy) {
-                        workspace.root = workspace.root.splitting(leafId: leafId, axis: .vertical, adding: next)
-                    }
-                    onPersist(workspace)
-                } label: {
-                    Image(systemName: "rectangle.split.1x2")
-                        .font(.caption)
-                        .frame(minWidth: 24, minHeight: 24)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .disabled(!canSplitV)
-                .opacity(canSplitV ? 1 : 0.35)
-                .help(canSplitV ? "아래로 분할 (\(next.title))" : "패널 높이가 좁아 아래로 더 나눌 수 없어요")
             }
 
-            if workspace.root.leafCount > 1 {
-                Button {
-                    if let updated = workspace.root.closing(leafId: leafId) {
-                        withAnimation(.snappy) { workspace.root = updated }
+            HStack(spacing: 2) {
+                if let next = nextSplitKind, workspace.root.leafCount < DevSplitNode.maxLeaves {
+                    Button {
+                        withAnimation(.snappy) {
+                            workspace.root = workspace.root.splitting(leafId: leafId, axis: .horizontal, adding: next)
+                        }
                         onPersist(workspace)
+                    } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.caption)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(.rect)
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .frame(minWidth: 24, minHeight: 24)
-                        .contentShape(.rect)
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(!canSplitH)
+                    .opacity(canSplitH ? 1 : 0.35)
+                    .help(canSplitH ? "오른쪽으로 분할 (\(next.title))" : "패널 너비가 좁아 오른쪽으로 더 나눌 수 없어요")
+
+                    Button {
+                        withAnimation(.snappy) {
+                            workspace.root = workspace.root.splitting(leafId: leafId, axis: .vertical, adding: next)
+                        }
+                        onPersist(workspace)
+                    } label: {
+                        Image(systemName: "rectangle.split.1x2")
+                            .font(.caption)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .disabled(!canSplitV)
+                    .opacity(canSplitV ? 1 : 0.35)
+                    .help(canSplitV ? "아래로 분할 (\(next.title))" : "패널 높이가 좁아 아래로 더 나눌 수 없어요")
                 }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .help("패널 닫기")
+
+                if workspace.root.leafCount > 1 {
+                    Button {
+                        if let updated = workspace.root.closing(leafId: leafId) {
+                            withAnimation(.snappy) { workspace.root = updated }
+                            onPersist(workspace)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("패널 닫기")
+                }
             }
+            .fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(Color.primary.opacity(0.025))
+    }
+
+    private func paneKindMenu(leafId: UUID, kind: DevPaneKind) -> some View {
+        Menu {
+            ForEach(DevPaneKind.allCases) { option in
+                let alreadyOpen = option != kind && workspace.root.contains(option)
+                Toggle(
+                    alreadyOpen ? "\(option.title) (자리 바꾸기)" : option.title,
+                    isOn: Binding(
+                        get: { option == kind },
+                        set: { _ in
+                            withAnimation(.snappy) {
+                                workspace.root = workspace.root.replacing(leafId: leafId, with: option)
+                            }
+                            onPersist(workspace)
+                        }
+                    )
+                )
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: kind.symbol).font(.caption)
+                Text(kind.title).font(.caption.weight(.semibold))
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary)
+            }
+            .fixedSize()
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .help("\(kind.title) 패널 바꾸기")
     }
 
     @ViewBuilder

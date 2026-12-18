@@ -67,13 +67,14 @@ struct ImageGalleryViewer: View {
                     if zoomPercent != 100 {
                         Text("\(zoomPercent)%")
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.75))
                     }
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(.ultraThinMaterial, in: .capsule)
+                .environment(\.colorScheme, .dark)
                 .padding(.bottom, 16)
             }
         }
@@ -106,8 +107,12 @@ struct ImageGalleryViewer: View {
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
                 .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+        .help(label)
         .accessibilityLabel(label)
     }
 }
@@ -157,10 +162,11 @@ private struct ZoomableImagePage: View {
                         .offset(offset)
                 } else if let failed {
                     VStack(spacing: 12) {
-                        Image(systemName: "photo.badge.exclamationmark").font(.largeTitle).foregroundStyle(.secondary)
-                        Text(failed).font(.callout).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+                        Image(systemName: "photo.badge.exclamationmark").font(.largeTitle).foregroundStyle(.white.opacity(0.65))
+                        Text(failed).font(.callout).foregroundStyle(.white.opacity(0.85)).multilineTextAlignment(.center)
                         Button("다시 시도") { startLoad(forceRefresh: true) }.buttonStyle(.glassProminent)
                     }
+                    .environment(\.colorScheme, .dark)
                     .padding(24)
                 } else {
                     VStack(spacing: 10) {

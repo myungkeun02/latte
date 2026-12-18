@@ -143,18 +143,23 @@ struct AXMacApp: App {
             let devBadge = dev.attentionCount > 0 ? dev.attentionCount : dev.running.count
             let n = store.approvalCount + devBadge
             let bar = dev.usageStatusBar(now: menuBarClock.now)
-            let text: String = {
+            let badgeText: String? = {
                 if let tight = bar.tightest, tight.level != .ok {
                     let pct = tight.isBlocked ? "한도" : "\(tight.usedPercent)%"
                     return n > 0 ? "\(n)·\(pct)" : pct
                 }
-                return n > 0 ? "\(n)" : "AX"
+                return n > 0 ? "\(n)" : nil
             }()
             let icon = bar.hasCritical ? "gauge.with.dots.needle.100percent"
                 : bar.hasLimitWarning ? "gauge.with.dots.needle.67percent"
                 : dev.attentionCount > 0 ? "hand.raised.fill"
                 : (dev.running.isEmpty ? "chevron.left.forwardslash.chevron.right" : "gearshape.2")
-            Label(text, systemImage: icon)
+            if let badgeText {
+                Label(badgeText, systemImage: icon)
+            } else {
+                Label("Latte", systemImage: icon)
+                    .labelStyle(.iconOnly)
+            }
         }
         .menuBarExtraStyle(.window)
 

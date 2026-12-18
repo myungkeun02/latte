@@ -285,6 +285,8 @@ struct DevSessionView: View {
                         RelayPTYStore.shared.close(sessionId: sessionId)
                         layoutStore.reset(for: sessionId)
                         router.devSession = nil
+                    } else if dev.error == nil {
+                        store.toast = "세션을 지우지 못했어요."
                     }
                 }
             }
@@ -483,8 +485,36 @@ struct DevSessionView: View {
 
     @ViewBuilder
     private var chatTopBar: some View {
-        // stacked, never overlaid: the pipeline steps first, the live status under them
+        // stacked, never overlaid: errors & pipeline steps first, the live status under them
         VStack(spacing: 4) {
+            if let err = dev.error, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        withAnimation(.snappy) { dev.error = nil }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("오류 닫기")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(0.10)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.red.opacity(0.28), lineWidth: 1))
+                .padding(.horizontal, 12)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
             if let c = session?.collab, c.isRunning || c.status == "needs_owner" || c.prUrl != nil && c.status != "done" {
                 CollabStepper(collab: c, dev: dev).padding(.horizontal, 12)
             }
@@ -658,10 +688,108 @@ struct DevSessionView: View {
         return [label, dev.host(s.host)?.label ?? s.host, DevListView.sourceName(s.source)].joined(separator: " · ")
     }
 
+    /// True when the detail column is wide enough to expose all 4 quick-pane icon toggles beside Latte & overflow menus
+    /// without crowding 980–1200pt macOS windows (where sidebar + titlebar share horizontal space).
+    private var showExpandedSplitToggles: Bool {
+        detailWidth == 0 || detailWidth >= 880
+    }
+
     @ToolbarContentBuilder var toolbar: some ToolbarContent {
         if session?.canStop == true {
             ToolbarItem(placement: .primaryAction) {
-                Button { Task { await dev.stop(sessionId) } } label: { Label("멈추기", systemImage: "stop.fill") }.tint(.red)
+                Button { Task { await dev.stop(sessionId) } } label: { Label("멈추기", systemImage: "stop.fill") }
+                    .tint(.red)
+                    .help("실행 중인 작업 멈추기")
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button { askLatteAboutSession() } label: {
+                Label("라떼에게 묻기", systemImage: "sparkles")
+                    #if os(macOS)
+                    .labelStyle(.iconOnly)
+                    #endif
+            }
+            .help("이 세션의 상태·최근 오류를 라떼에게 물어봐요")
+            .accessibilityLabel("라떼에게 묻기")
+            .disabled(session == nil)
+        }
+        if supportsSplitWorkspace {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Toggle(isOn: Binding(get: { workspace.root.contains(.diff) }, set: { _ in togglePane(.diff) })) {
+                    Label("변경", systemImage: workspace.root.contains(.diff) ? "plusminus.circle.fill" : DevPaneKind.diff.symbol)
+                        #if os(macOS)
+                        .labelStyle(.iconOnly)
+                        #endif
+                }
+                .toggleStyle(.button)
+                .accessibilityLabel("변경 분할 패널")
+                .help("변경(Diff) 분할 패널 토글 (⌥⌘I)")
+
+                if showExpandedSplitToggles {
+                    Toggle(isOn: Binding(get: { workspace.root.contains(.preview) }, set: { _ in togglePane(.preview) })) {
+                        Label("미리보기", systemImage: DevPaneKind.preview.symbol)
+                            #if os(macOS)
+                            .labelStyle(.iconOnly)
+                            #endif
+                    }
+                    .toggleStyle(.button)
+                    .accessibilityLabel("브라우저 미리보기 패널")
+                    .help("브라우저 미리보기·디자인 모드 패널 토글")
+
+                    Toggle(isOn: Binding(get: { workspace.root.contains(.simulator) }, set: { _ in togglePane(.simulator) })) {
+                        Label("시뮬레이터", systemImage: DevPaneKind.simulator.symbol)
+                            #if os(macOS)
+                            .labelStyle(.iconOnly)
+                            #endif
+                    }
+                    .toggleStyle(.button)
+                    .accessibilityLabel("iOS 시뮬레이터 패널")
+                    .help("iOS 시뮬레이터 라이브 패널 토글")
+
+                    Toggle(isOn: Binding(get: { workspace.root.contains(.terminal) }, set: { _ in togglePane(.terminal) })) {
+                        Label("터미널", systemImage: workspace.root.contains(.terminal) ? "terminal.fill" : DevPaneKind.terminal.symbol)
+                            #if os(macOS)
+                            .labelStyle(.iconOnly)
+                            #endif
+                    }
+                    .toggleStyle(.button)
+                    .accessibilityLabel("터미널 패널")
+                    .help("터미널·로그 패널 토글")
+                }
+
+                Menu {
+                    Section("분할 레이아웃 프리셋") {
+                        ForEach(DevWorkspacePreset.allCases) { preset in
+                            Button { applyPreset(preset) } label: {
+                                if let idx = Router.devLayoutShortcuts.firstIndex(of: preset) {
+                                    Label("\(preset.title)  ⌃⌘\(idx + 1)", systemImage: preset.symbol)
+                                } else {
+                                    Label(preset.title, systemImage: preset.symbol)
+                                }
+                            }
+                        }
+                    }
+                    Section("패널 켜기 / 끄기") {
+                        ForEach(DevPaneKind.allCases) { kind in
+                            Toggle(kind.title, isOn: Binding(
+                                get: { workspace.root.contains(kind) },
+                                set: { _ in togglePane(kind) }
+                            ))
+                        }
+                    }
+                } label: {
+                    Label("화면 분할", systemImage: workspace.root.leafCount > 1 ? "square.grid.2x2.fill" : "square.grid.2x2")
+                        #if os(macOS)
+                        .labelStyle(.iconOnly)
+                        #endif
+                }
+                .accessibilityLabel("화면 분할 및 패널")
+                .help("자유 화면 분할 프리셋 · 패널 켜기/끄기 (⌃⌘1…3)")
+            }
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                Button { withAnimation { panel.toggle() } } label: { Label("패널", systemImage: "sidebar.trailing") }
+                    .help("변경·PR·미리보기 패널 (⌥⌘I)")
             }
         }
         ToolbarItem(placement: .primaryAction) {
@@ -680,7 +808,13 @@ struct DevSessionView: View {
                 Button("지침·메모리 보기", systemImage: "doc.text.magnifyingglass") { showingInstructions = true }
                 Button("토큰 사용량과 한도", systemImage: "chart.bar.xaxis") { router.openUsage(inScene: usageSceneId) }
                 if session?.resumable == true && session?.isActivelyBusy() == false {
-                    Button("중단된 작업 이어서 재개", systemImage: "play.fill") { Task { await dev.resume(sessionId) } }
+                    Button("중단된 작업 이어서 재개", systemImage: "play.fill") {
+                        Task {
+                            if !(await dev.resume(sessionId)), dev.error == nil {
+                                store.toast = "작업을 재개하지 못했어요."
+                            }
+                        }
+                    }
                 }
                 Divider()
                 if supportsMultiWindow && !isDetachedWindow {
@@ -720,69 +854,14 @@ struct DevSessionView: View {
                         confirmDelete = true
                     }
                 }
-            } label: { Label("더보기", systemImage: "ellipsis") }
-        }
-        if supportsSplitWorkspace {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Toggle(isOn: Binding(get: { workspace.root.contains(.diff) }, set: { _ in togglePane(.diff) })) {
-                    Label("변경", systemImage: workspace.root.contains(.diff) ? "plusminus.circle.fill" : DevPaneKind.diff.symbol)
-                }
-                .toggleStyle(.button)
-                .help("변경(Diff) 분할 패널 토글 (⌥⌘I)")
-
-                Toggle(isOn: Binding(get: { workspace.root.contains(.preview) }, set: { _ in togglePane(.preview) })) {
-                    Label("미리보기", systemImage: DevPaneKind.preview.symbol)
-                }
-                .toggleStyle(.button)
-                .help("브라우저 미리보기·디자인 모드 패널 토글")
-
-                Toggle(isOn: Binding(get: { workspace.root.contains(.simulator) }, set: { _ in togglePane(.simulator) })) {
-                    Label("시뮬레이터", systemImage: DevPaneKind.simulator.symbol)
-                }
-                .toggleStyle(.button)
-                .help("iOS 시뮬레이터 라이브 패널 토글")
-
-                Toggle(isOn: Binding(get: { workspace.root.contains(.terminal) }, set: { _ in togglePane(.terminal) })) {
-                    Label("터미널", systemImage: workspace.root.contains(.terminal) ? "terminal.fill" : DevPaneKind.terminal.symbol)
-                }
-                .toggleStyle(.button)
-                .help("터미널·로그 패널 토글")
-
-                Menu {
-                    Section("분할 레이아웃 프리셋") {
-                        ForEach(DevWorkspacePreset.allCases) { preset in
-                            Button { applyPreset(preset) } label: {
-                                if let idx = Router.devLayoutShortcuts.firstIndex(of: preset) {
-                                    Label("\(preset.title)  ⌃⌘\(idx + 1)", systemImage: preset.symbol)
-                                } else {
-                                    Label(preset.title, systemImage: preset.symbol)
-                                }
-                            }
-                        }
-                    }
-                    Section("패널 켜기 / 끄기") {
-                        ForEach(DevPaneKind.allCases) { kind in
-                            Toggle(kind.title, isOn: Binding(
-                                get: { workspace.root.contains(kind) },
-                                set: { _ in togglePane(kind) }
-                            ))
-                        }
-                    }
-                } label: {
-                    Label("화면 분할", systemImage: "square.grid.2x2")
-                }
-                .help("자유 화면 분할 프리셋 (⌃⌘1…3 · 세션별로 자동 저장)")
+            } label: {
+                Label("더보기", systemImage: "ellipsis")
+                    #if os(macOS)
+                    .labelStyle(.iconOnly)
+                    #endif
             }
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                Button { withAnimation { panel.toggle() } } label: { Label("패널", systemImage: "sidebar.trailing") }
-                    .help("변경·PR·미리보기 패널 (⌥⌘I)")
-            }
-        }
-        ToolbarItem(placement: .primaryAction) {
-            Button { askLatteAboutSession() } label: { Label("라떼에게 묻기", systemImage: "sparkles") }
-                .help("이 세션의 상태·최근 오류를 라떼에게 물어봐요")
-                .disabled(session == nil)
+            .accessibilityLabel("더보기")
+            .help("세션 작업 메뉴")
         }
     }
 
@@ -1015,6 +1094,8 @@ struct DevTurnView: View {
     var showPlanGo = false
     @State private var showTools = false
     @State private var expanded = false
+    @State private var startingPlan = false
+    @State private var applyingReview = false
 
     var body: some View {
         switch turn.role {
@@ -1099,8 +1180,8 @@ struct DevTurnView: View {
         let text = cleanUserText
         let long = text.count > 600
         return HStack {
-            Spacer(minLength: 60)
-            VStack(alignment: .trailing, spacing: 6) {
+            Spacer(minLength: 40)
+            VStack(alignment: .trailing, spacing: 8) {
                 MessageAttachmentGallery(images: imageDescriptors, files: fileDescriptors, alignment: .trailing)
                 if !text.isEmpty {
                     Text(long && !expanded ? String(text.prefix(420)) + "…" : text)
@@ -1170,11 +1251,13 @@ struct DevTurnView: View {
             let toolImages = toolOutputImageRefs
             if !toolImages.isEmpty {
                 MarkdownImageGalleryStrip(refs: toolImages, allRefs: toolImages, baseDirectory: sessionRepoPath)
+                    .padding(.top, 2)
             }
             if let atts = turn.attachments, !atts.isEmpty {
                 let imgs = Self.uniqueDescriptors(atts.filter(\.isImage).map(FileDescriptor.from(attachment:)))
                 let files = Self.uniqueDescriptors(atts.filter { !$0.isImage }.map(FileDescriptor.from(attachment:)))
                 MessageAttachmentGallery(images: imgs, files: files, alignment: .leading)
+                    .padding(.top, 2)
             }
             let perms = turn.permissions ?? []
             let autos = perms.filter(\.isAuto)
@@ -1187,17 +1270,35 @@ struct DevTurnView: View {
             }
             if showPlanGo {
                 HStack(spacing: 8) {
-                    Button("이 계획대로 진행", systemImage: "play.fill") {
+                    Button {
+                        guard !startingPlan else { return }
                         Haptics.tap()
+                        startingPlan = true
                         Task {
+                            defer { startingPlan = false }
                             // still in plan mode if the switch failed: then nothing is sent
                             guard await dev.setMode(sessionId, "auto") else { return }
                             await dev.send(sessionId, prompt: "좋아요, 이 계획대로 진행해 주세요.", targets: [], mode: "each", images: [])
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if startingPlan {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "play.fill")
+                            }
+                            Text(startingPlan ? "진행 시작 중…" : "이 계획대로 진행")
+                        }
                     }
                     .buttonStyle(.glassProminent)
-                    Text("자동 모드로 바꾸고 시작해요").font(.caption).foregroundStyle(.secondary)
+                    .disabled(startingPlan)
+                    .fixedSize()
+                    Text("자동 모드로 바꾸고 시작해요")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
+                .padding(.top, 2)
             }
             if let d = turn.diffStat, !d.isEmpty {
                 Label(Self.shortStat(d), systemImage: "plusminus").font(.caption2).foregroundStyle(.green)
@@ -1224,10 +1325,15 @@ struct DevTurnView: View {
                 ].compactMap { $0 }.joined(separator: " · "))
             }
         }
-        .padding(14)
+        .padding(.leading, 16).padding(.trailing, 14).padding(.vertical, 14)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.background.secondary))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
         .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 2).fill(turn.resolvedVendor.tint.opacity(0.8)).frame(width: 3).padding(.vertical, 14)
+            RoundedRectangle(cornerRadius: 2)
+                .fill(turn.resolvedVendor.tint.opacity(0.8))
+                .frame(width: 3)
+                .padding(.vertical, 14)
+                .padding(.leading, 3)
         }
     }
 
@@ -1265,8 +1371,26 @@ struct DevTurnView: View {
                 }
             }
             if turn.review?.verdict == "changes_requested" {
-                Button("이 리뷰 반영하기", systemImage: "arrow.uturn.left.circle") { Task { await dev.applyReview(sessionId, turnId: turn.id) } }
-                    .buttonStyle(.glassProminent)
+                Button {
+                    guard !applyingReview else { return }
+                    Haptics.tap()
+                    applyingReview = true
+                    Task {
+                        defer { applyingReview = false }
+                        await dev.applyReview(sessionId, turnId: turn.id)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if applyingReview {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.uturn.left.circle")
+                        }
+                        Text(applyingReview ? "반영 요청 중…" : "이 리뷰 반영하기")
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(applyingReview)
             }
         }
         .padding(14)
@@ -1274,15 +1398,34 @@ struct DevTurnView: View {
     }
 
     var messageTurn: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if let id = turn.from?.sessionId { router.devSession = id }
-            } label: {
-                Label(fromChild ? "하위 세션 보고 · \(turn.from?.title ?? "")" : "\(turn.from?.title ?? "다른 세션")에서 온 메시지",
-                      systemImage: fromChild ? "arrow.turn.left.up" : "arrow.down.left.circle.fill")
+        let senderId = turn.from?.sessionId
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    if let senderId { router.devSession = senderId }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: fromChild ? "arrow.turn.left.up" : "arrow.down.left.circle.fill")
+                        Text(fromChild ? "하위 세션 보고 · \(turn.from?.title ?? "")" : "\(turn.from?.title ?? "다른 세션")에서 온 메시지")
+                            .lineLimit(1)
+                        if senderId != nil {
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(fromChild ? Color.indigo : Color.teal)
+                }
+                .buttonStyle(.borderless)
+                .disabled(senderId == nil)
+                Spacer(minLength: 4)
+                Text(turn.at.formatted(date: .omitted, time: .shortened))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                    .fixedSize()
             }
-            .buttonStyle(.borderless)
             MarkdownView(text: turn.text, compact: true, baseDirectory: sessionRepoPath)
         }
         .padding(14)
@@ -1337,6 +1480,7 @@ struct ToolsSummary: View {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
                 }
                 .foregroundStyle(.secondary)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             if expanded {
@@ -1367,18 +1511,18 @@ struct ToolGroup: View {
 
     var body: some View {
         let quiet = tools.count > 3 && !tools.contains(where: \.isEdit)
-        VStack(alignment: .leading, spacing: 6) {
-            if quiet && !expanded {
-                ToolsSummary(tools: tools, expanded: $expanded, running: running && tools.contains { $0.status == "running" }, sessionId: sessionId)
-            } else {
+        if quiet && !expanded {
+            ToolsSummary(tools: tools, expanded: $expanded, running: running && tools.contains { $0.status == "running" }, sessionId: sessionId)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(tools) { t in ToolRow(tool: t, sessionId: sessionId) }
                 if quiet {
                     Button("접기") { withAnimation(.snappy) { expanded = false } }.font(.caption).buttonStyle(.borderless)
                 }
             }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.04)))
     }
 }
 
@@ -1437,13 +1581,23 @@ struct ToolRow: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: tool.symbol).frame(width: 16)
-                    Text(tool.name).font(.caption.weight(.semibold))
-                    Text(tool.summary).font(.caption.monospaced()).lineLimit(1).foregroundStyle(.secondary)
-                    Spacer()
+                    Image(systemName: tool.symbol).frame(width: 16).foregroundStyle(.secondary)
+                    Text(tool.name).font(.caption.weight(.semibold)).fixedSize()
+                    Text(tool.summary)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
                     if tool.status == "running" { ProgressView().controlSize(.mini) }
                     else if tool.status == "error" { Image(systemName: "xmark.circle.fill").foregroundStyle(.red).font(.caption) }
+                    if hasDetails {
+                        Image(systemName: open ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             if let d = tool.diff, !d.isEmpty, !open { DiffView(diff: d) }
@@ -1455,6 +1609,10 @@ struct ToolRow: View {
                 if tool.truncated == true && full == nil { ProgressView().controlSize(.small) }
             }
         }
+    }
+
+    private var hasDetails: Bool {
+        !(tool.diff ?? "").isEmpty || !(tool.input ?? "").isEmpty || !(tool.output ?? "").isEmpty || tool.truncated == true
     }
 }
 
@@ -1637,6 +1795,7 @@ struct DevComposer: View {
     @State private var showOptions = false
     /// Popover for automatic multi-model orchestration & cross-review team.
     @State private var showAutoOrch = false
+    @State private var togglingAutoOrch = false
     @FocusState private var focused: Bool
     @State private var voice = VoiceInputController()
     @AppStorage(VoiceInputSettings.autoSendKey) private var autoSendVoice = VoiceInputSettings.defaultAutoSend
@@ -1848,9 +2007,17 @@ struct DevComposer: View {
                     if !EffortDisplay.isAuto(session.effort) { effortMenu }
                     if let fill = session.contextFill, Self.contextPercent(fill) >= 80 { contextMeter(fill) }
                 }
-                .padding(.horizontal, 4)
+                .padding(.leading, 4)
+                .padding(.trailing, 14)
             }
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .mask(
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 14)
+                }
+            )
             optionsButton
         }
         .padding(.trailing, 4)
@@ -1882,11 +2049,16 @@ struct DevComposer: View {
         } label: {
             HStack(spacing: 4) {
                 AgentLogo(vendor: currentVendor, size: 13)
-                Text(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel)).lineLimit(1)
+                Text(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 150, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .controlChip()
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .help(dev.model(currentModel)?.label ?? plainModelName(currentModel))
         .accessibilityLabel("모델: \(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel))")
     }
 
@@ -1949,7 +2121,12 @@ struct DevComposer: View {
                 Toggle(isOn: Binding(
                     get: { session.isAutoOrchestrateEnabled },
                     set: { next in
-                        Task { await dev.setAutoOrchestrate(sessionId: session.id, enabled: next) }
+                        guard !togglingAutoOrch else { return }
+                        togglingAutoOrch = true
+                        Task {
+                            defer { togglingAutoOrch = false }
+                            await dev.setAutoOrchestrate(sessionId: session.id, enabled: next)
+                        }
                     }
                 )) {
                     HStack(spacing: 6) {
@@ -1957,10 +2134,14 @@ struct DevComposer: View {
                             .foregroundStyle(.indigo)
                         Text("자동 멀티모델 협업")
                             .font(.subheadline.weight(.semibold))
+                        if togglingAutoOrch {
+                            ProgressView().controlSize(.mini)
+                        }
                     }
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .disabled(togglingAutoOrch)
             }
 
             Text("작업을 자동으로 하위 세션으로 나누고 다른 회사 모델끼리 교차 검수해요")
@@ -2471,6 +2652,8 @@ struct DevComposer: View {
         // Keep attachments added during the request as well as the failed batch.
         files = pending + files.filter { current in !pending.contains { $0.id == current.id } }
         sendError = dev.error ?? "보내지 못했어요. 다시 시도해 주세요."
+        // Avoid duplicating the same error in the top DevSessionView error banner.
+        dev.error = nil
     }
 
     func send(_ prompt: String) {
@@ -2595,8 +2778,10 @@ extension View {
     func controlChip(tint: Color? = nil) -> some View {
         self.font(.caption2.weight(.semibold))
             .foregroundStyle(tint ?? .primary)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 9).padding(.vertical, 5)
             .background((tint ?? Color.primary).opacity(tint == nil ? 0.06 : 0.14), in: .capsule)
+            .contentShape(.capsule)
     }
 }
 

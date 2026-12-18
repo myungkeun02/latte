@@ -71,6 +71,10 @@ struct DevTerminalPaneView: View {
     @State private var didInitMode = false
     @State private var nearBottom = true
     @State private var cachedLogs: [DevTerminalBridge.LogEntry] = []
+    @State private var paneWidth: CGFloat = 420
+
+    private var isNarrow: Bool { paneWidth < 390 }
+    private var isVeryNarrow: Bool { paneWidth < 360 }
 
     private var logSourceKey: String {
         let turns = session?.turns ?? []
@@ -107,6 +111,9 @@ struct DevTerminalPaneView: View {
             }
             Divider()
             cliShortcutFooter
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, w in
+            if w > 0 { paneWidth = w }
         }
         .onAppear {
             if !didInitMode {
@@ -172,11 +179,12 @@ struct DevTerminalPaneView: View {
         HStack(spacing: 8) {
             Picker("", selection: $mode) {
                 ForEach(Mode.allCases) { m in
-                    Label(m.title, systemImage: m.symbol).tag(m)
+                    Text(m.title).tag(m)
                 }
             }
+            .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(maxWidth: 210)
+            .frame(maxWidth: 168)
 
             Spacer(minLength: 4)
 
@@ -191,11 +199,13 @@ struct DevTerminalPaneView: View {
                         launch(.resume, forceNew: true)
                     }
                 } label: {
-                    Label(s.attach?.resumable == true ? "CLI 이어하기" : "CLI 열기", systemImage: RelayPTYMode.resume.symbol)
+                    let cliTitle = isVeryNarrow ? "CLI" : (s.attach?.resumable == true ? "CLI 이어하기" : "CLI 열기")
+                    Label(cliTitle, systemImage: RelayPTYMode.resume.symbol)
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.glass)
                 .controlSize(.small)
+                .fixedSize()
                 .help("새 터미널을 열어 이 세션의 작업 폴더와 CLI 대화를 바로 이어가요")
             }
         }
@@ -231,16 +241,31 @@ struct DevTerminalPaneView: View {
                     } label: {
                         Text(f.title)
                             .font(.caption2.weight(.semibold))
+                            .fixedSize()
                             .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(logFilter == f ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06), in: .capsule)
+                            .contentShape(.capsule)
                     }
                     .buttonStyle(.plain)
                 }
                 Spacer(minLength: 4)
-                TextField("로그 검색", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                    .frame(maxWidth: 160)
+                HStack(spacing: 4) {
+                    TextField("로그 검색", text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("검색어 지우기")
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .frame(minWidth: 88, maxWidth: 160)
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
 
@@ -411,19 +436,23 @@ struct DevTerminalPaneView: View {
 
     private var terminalToolbar: some View {
         HStack(spacing: 6) {
-            if let pty {
-                RelayPTYStatusPill(state: pty.state, mode: pty.mode)
-            } else {
-                RelayPTYStatusPill(state: .idle)
+            Group {
+                if let pty {
+                    RelayPTYStatusPill(state: pty.state, mode: pty.mode)
+                } else {
+                    RelayPTYStatusPill(state: .idle)
+                }
             }
+            .fixedSize()
             Label(connectionSource.label, systemImage: connectionSource.symbol)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help("터미널이 실행되는 곳")
+                .layoutPriority(-1)
+                .help("터미널이 실행되는 곳: \(connectionSource.label)")
             Spacer(minLength: 4)
-            Button(RelayPTYMode.shell.title, systemImage: "folder.badge.plus") {
+            Button(isNarrow ? "새 셸" : RelayPTYMode.shell.title, systemImage: "folder.badge.plus") {
                 if hasLiveShell {
                     pendingReplaceAction = { launch(.shell, forceNew: true) }
                 } else {
@@ -431,18 +460,19 @@ struct DevTerminalPaneView: View {
                 }
             }
             .buttonStyle(.glass).controlSize(.mini)
+            .fixedSize()
             .disabled(store.client == nil || session == nil)
             .help("새 셸을 열어 이 세션의 작업 폴더에서 시작해요")
 
             if let pty {
                 if pty.state.isLive {
                     Button { pty.clearScrollback() } label: { Image(systemName: "eraser") }
-                        .buttonStyle(.glass).controlSize(.mini).help("화면 지우기")
+                        .buttonStyle(.glass).controlSize(.mini).fixedSize().help("화면 지우기").accessibilityLabel("화면 지우기")
                     Button { pty.disconnect() } label: { Image(systemName: "stop.fill") }
-                        .buttonStyle(.glass).controlSize(.mini).help("연결 끊기")
+                        .buttonStyle(.glass).controlSize(.mini).fixedSize().help("연결 끊기").accessibilityLabel("연결 끊기")
                 } else {
                     Button { pty.reconnect(client: store.client) } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.glass).controlSize(.mini).help("다시 연결")
+                        .buttonStyle(.glass).controlSize(.mini).fixedSize().help("다시 연결").accessibilityLabel("다시 연결")
                         .disabled(store.client == nil)
                 }
             }

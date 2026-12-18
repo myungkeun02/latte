@@ -426,57 +426,109 @@ private struct MarkdownInlineImageCard: View {
     var onTap: () -> Void
     @State private var image: PlatformImage?
     @State private var failed = false
+    @State private var reloadNonce = 0
+    @State private var hovering = false
+
+    private static let cardWidth: CGFloat = 220
+    private static let cardHeight: CGFloat = 148
+    private static let cornerRadius: CGFloat = 12
 
     var body: some View {
-        if !failed {
-            Button(action: onTap) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ZStack(alignment: .bottomTrailing) {
-                        Group {
-                            if let image {
-                                Image(platformImage: image)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                            } else {
-                                Rectangle()
-                                    .fill(Color.primary.opacity(0.05))
-                                    .overlay(ProgressView().controlSize(.small))
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+        let caption = ref.alt.isEmpty ? descriptor.name : ref.alt
+        Group {
+            if failed {
+                Button {
+                    Haptics.tap()
+                    failed = false
+                    image = nil
+                    reloadNonce += 1
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text("이미지를 불러오지 못했어요")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if !caption.isEmpty {
+                            Text(caption)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Label("다시 시도", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tint)
+                    }
+                    .padding(12)
+                    .frame(width: Self.cardWidth, height: Self.cardHeight)
+                    .background(Color.primary.opacity(0.04), in: shape)
+                    .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+                    .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .help("클릭해서 이미지 다시 불러오기")
+            } else {
+                Button(action: onTap) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Group {
+                                if let image {
+                                    Image(platformImage: image)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    Rectangle()
+                                        .fill(Color.primary.opacity(0.05))
+                                        .overlay(ProgressView().controlSize(.small))
+                                }
+                            }
+                            .frame(width: Self.cardWidth, height: Self.cardHeight)
+                            .clipped()
+                            .clipShape(shape)
+                            .overlay(
+                                shape.strokeBorder(
+                                    hovering ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.10),
+                                    lineWidth: hovering ? 1.5 : 1
+                                )
+                            )
+
+                            if image != nil {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(6)
+                                    .background(Circle().fill(.black.opacity(hovering ? 0.72 : 0.45)))
+                                    .scaleEffect(hovering ? 1.08 : 1.0)
+                                    .padding(7)
                             }
                         }
-                        .frame(width: 220, height: 148)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-                        )
-
-                        if image != nil {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(5)
-                                .background(Circle().fill(.black.opacity(0.48)))
-                                .padding(7)
+                        if !caption.isEmpty {
+                            Text(caption)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: Self.cardWidth, alignment: .leading)
                         }
                     }
-                    let caption = ref.alt.isEmpty ? descriptor.name : ref.alt
-                    if !caption.isEmpty {
-                        Text(caption)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: 220, alignment: .leading)
-                    }
+                    .contentShape(.rect)
                 }
-                .contentShape(.rect)
+                .buttonStyle(.plain)
+                #if os(macOS)
+                .onHover { hovering = $0 }
+                .animation(.snappy(duration: 0.16), value: hovering)
+                #endif
+                .desktopHoverLift(cornerRadius: Self.cornerRadius)
+                .help("클릭해서 이미지 뷰어로 크게 보기")
+                .accessibilityLabel(caption.isEmpty ? "이미지 미리보기" : caption)
+                .accessibilityHint("눌러서 이미지 크게 보기")
             }
-            .buttonStyle(.plain)
-            .desktopHoverLift(cornerRadius: 12)
-            .help("클릭해서 이미지 뷰어로 크게 보기")
-            .task(id: descriptor.id) {
-                await loadThumbnail()
-            }
+        }
+        .task(id: "\(descriptor.id)#\(reloadNonce)") {
+            await loadThumbnail()
         }
     }
 
@@ -623,8 +675,8 @@ enum MarkdownLinkOpener {
         let start = underHome ? home : file.deletingLastPathComponent()
         let panel = NSOpenPanel()
         panel.message = underHome
-            ? "macOS 보안 때문에 AX가 파일을 바로 열 수 없어요. 이 폴더(홈 폴더)를 한 번 허용하면, 그 안의 파일 링크는 다음부터 바로 열려요."
-            : "macOS 보안 때문에 AX가 파일을 바로 열 수 없어요. 이 파일이 든 폴더를 한 번 허용하면, 그 안의 파일 링크는 다음부터 바로 열려요."
+            ? "macOS 보안 때문에 라떼가 파일을 바로 열 수 없어요. 이 폴더(홈 폴더)를 한 번 허용하면, 그 안의 파일 링크는 다음부터 바로 열려요."
+            : "macOS 보안 때문에 라떼가 파일을 바로 열 수 없어요. 이 파일이 든 폴더를 한 번 허용하면, 그 안의 파일 링크는 다음부터 바로 열려요."
         panel.prompt = "허용하고 열기"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false

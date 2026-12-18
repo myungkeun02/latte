@@ -26,7 +26,12 @@ struct InboxView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if total == 0 {
-                    if loaded { allClear }
+                    if loaded {
+                        allClear
+                    } else {
+                        ProgressView("확인할 항목을 불러오는 중…")
+                            .frame(maxWidth: .infinity, minHeight: 280)
+                    }
                 } else {
                     summary(total: total, permissions: permissions.count, asks: asks.count, cards: cards.count, others: others.count)
 
@@ -41,9 +46,7 @@ struct InboxView: View {
                     if !cards.isEmpty {
                         sectionHeader("라떼 결정 카드", symbol: "sparkles", count: cards.count, tint: .indigo)
                         ForEach(cards) { card in
-                            InboxCard(tint: .indigo) {
-                                CardView(card: card, compact: true, showRoom: false)
-                            }
+                            CardView(card: card, compact: true, showRoom: false)
                         }
                     }
                     if !others.isEmpty {
@@ -372,8 +375,10 @@ private struct InboxAttentionRow: View {
     var body: some View {
         InboxCard(tint: item.kind.inboxTint) {
             InboxItemHeader(item: item)
-            HStack(spacing: 6) {
-                actions
+            HStack(alignment: .top, spacing: 6) {
+                TodoFlow(spacing: 6, lineSpacing: 6) {
+                    actions
+                }
                 Spacer(minLength: 4)
                 Menu {
                     Section("나중에 다시 알림") {
@@ -388,9 +393,14 @@ private struct InboxAttentionRow: View {
                         Task { await dev.dismissAttention(item) }
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle").font(.subheadline).foregroundStyle(.secondary)
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(.rect)
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .desktopHoverHighlight(cornerRadius: 6)
                 .accessibilityLabel("미루기 또는 숨기기")
             }
             .controlSize(.small)

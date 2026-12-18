@@ -98,9 +98,12 @@ struct MacWindowStatusBar: View {
                                             .foregroundStyle(remote.isDegraded ? .orange : .secondary)
                                     }
                                 }
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
-                            .help("플릿에서 호스트 상태 보기 (⌘4)")
+                            .desktopHoverHighlight(cornerRadius: 6)
+                            .help("설정 › 연결에서 호스트 상태 보기 (⌘4)")
 
                             Button {
                                 Task { await dev.pingHosts(force: true) }
@@ -108,8 +111,11 @@ struct MacWindowStatusBar: View {
                                 Image(systemName: dev.pingingHosts ? "antenna.radiowaves.left.and.right" : "arrow.clockwise")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .desktopHoverHighlight(cornerRadius: 5)
                             .disabled(dev.pingingHosts)
                             .help("호스트 지연 시간 다시 점검")
 
@@ -141,8 +147,11 @@ struct MacWindowStatusBar: View {
                                     Image(systemName: "bolt.fill").font(.caption2).foregroundStyle(.green)
                                     Text("작업 \(activeWorkCount)").font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1)
                                 }
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .desktopHoverHighlight(cornerRadius: 6)
                         }
                         if dev.attentionCount > 0 {
                             Button {
@@ -152,8 +161,11 @@ struct MacWindowStatusBar: View {
                                     Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
                                     Text("확인 \(dev.attentionCount)").font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(.orange).lineLimit(1)
                                 }
+                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .desktopHoverHighlight(cornerRadius: 6)
                         }
                     }
                     .fixedSize(horizontal: true, vertical: false)
@@ -169,9 +181,12 @@ struct MacWindowStatusBar: View {
                                     Text("경고 \(anomalyCount)").font(.caption2.weight(.semibold)).lineLimit(1)
                                 }
                                 .foregroundStyle(.red)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
                                 .fixedSize(horizontal: true, vertical: false)
+                                .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .desktopHoverHighlight(cornerRadius: 6)
                             .help("사용량 경고 자세히 보기")
                         }
                         if todayTokens > 0 {
@@ -182,10 +197,12 @@ struct MacWindowStatusBar: View {
                                         .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1)
                                 }
                                 .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 2)
                                 .fixedSize(horizontal: true, vertical: false)
                                 .contentShape(.rect)
                             }
                             .buttonStyle(.plain)
+                            .desktopHoverHighlight(cornerRadius: 6)
                             .help("토큰 사용량과 한도 대시보드 열기")
                         }
                     }
@@ -296,15 +313,17 @@ struct SidebarMiniUsageBar: View {
                     if top.isEmpty {
                         Text(todayTokens > 0 ? "오늘 \(UsageFormat.compactTokens(todayTokens))" : "사용량 · 한도")
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     } else {
-                        ForEach(Array(top.enumerated()), id: \.element.id) { idx, item in
-                            if idx > 0 {
-                                Text(verbatim: "·").foregroundStyle(.tertiary)
-                            }
-                            provider(item)
+                        ViewThatFits(in: .horizontal) {
+                            providerRow(Array(top.prefix(2)))
+                            providerRow(Array(top.prefix(1)), extraCount: max(0, top.count - 1))
+                            Text(todayTokens > 0 ? "오늘 \(UsageFormat.compactTokens(todayTokens))" : "사용량 · 한도")
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 2)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(.tertiary)
@@ -312,13 +331,33 @@ struct SidebarMiniUsageBar: View {
                 .font(.caption2.weight(.medium))
                 .monospacedDigit()
                 .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            .desktopHoverHighlight(cornerRadius: 6)
             .help("토큰 사용량과 한도 대시보드 열기")
             .accessibilityLabel(Self.accessibilityText(top: top, todayTokens: todayTokens))
             .animation(.snappy, value: top)
         }
+    }
+
+    private func providerRow(_ items: [RateLimitBarItem], extraCount: Int = 0) -> some View {
+        HStack(spacing: 5) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 {
+                    Text(verbatim: "·").foregroundStyle(.tertiary)
+                }
+                provider(item)
+            }
+            if extraCount > 0 {
+                Text("+\(extraCount)")
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func provider(_ item: RateLimitBarItem) -> some View {

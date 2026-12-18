@@ -2,7 +2,7 @@ import SwiftUI
 import StudioCore
 
 /// Unified session-first developer sidebar (Claude Desktop / Cursor / Codex layout) for Mac & iPad SplitRoot:
-/// - Top: prominent `+ 새 세션` CTA, compact animated Welsh Corgi 라떼 shortcut, and conditional `확인 필요` row
+/// - Top: prominent `+ 새 세션` CTA, compact 라떼 assistant shortcut, and conditional `확인 필요` row
 /// - Middle: searchable full Dev Session Tree (`작업 중` + `세션`, default-collapsed with `>` chevrons & subtle selection highlight)
 /// - Bottom: mini usage meter + connection dot + `설정 · CLI` + iPhone QR + `⌘K` Quick Open
 struct AppSidebar: View {
@@ -72,20 +72,22 @@ struct AppSidebar: View {
                         .font(.subheadline.weight(.bold))
                     Text("새 세션")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                     Spacer(minLength: 4)
                     Text("⌘N")
                         .font(.caption2.monospaced())
                         .opacity(0.75)
+                        .fixedSize()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
                 .contentShape(.rect)
             }
             .buttonStyle(.glassProminent)
             .help("새 개발 세션 시작 (⌘N)")
 
-            // Compact 라떼 (웰시코기) assistant shortcut row
+            // Compact 라떼 assistant shortcut row
             latteShortcutRow
 
             // Compact 확인 필요 row ONLY when something needs the owner
@@ -97,7 +99,7 @@ struct AppSidebar: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(searchFocused ? Color.accentColor : .secondary)
                 TextField("세션, 레포 찾기", text: $search)
                     .textFieldStyle(.plain)
                     .font(.callout)
@@ -106,25 +108,36 @@ struct AppSidebar: View {
                         dev.query = search
                         Task { await dev.reload() }
                     }
+                    .onKeyPress(.escape) {
+                        if !search.isEmpty {
+                            search = ""
+                        }
+                        searchFocused = false
+                        return .handled
+                    }
                 if !search.isEmpty {
                     Button {
                         search = ""
-                        if !dev.query.isEmpty {
-                            dev.query = ""
-                            Task { await dev.reload() }
-                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .help("검색어 지우기")
                     .accessibilityLabel("검색 지우기")
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.leading, 9)
+            .padding(.trailing, search.isEmpty ? 9 : 4)
             .padding(.vertical, 6)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(searchFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.07), lineWidth: searchFocused ? 1 : 0.5)
+            )
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
@@ -163,6 +176,7 @@ struct AppSidebar: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .desktopHoverHighlight(cornerRadius: 10)
         .help("\(assistantName) 컨트롤 타워 (⌘1)")
         .contextMenu { sectionMenu(.latte) }
     }
@@ -192,6 +206,7 @@ struct AppSidebar: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .desktopHoverHighlight(cornerRadius: 10)
         .help("확인 필요 \(inboxCount)건 (⌘3)")
         .contextMenu { sectionMenu(.inbox) }
     }
@@ -291,6 +306,7 @@ struct AppSidebar: View {
                                 .font(row.isSubsession ? .caption : .callout.weight(selected ? .semibold : .regular))
                                 .foregroundStyle(row.isSubsession ? .secondary : .primary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                         if !row.isSubsession {
                             let subtitle = sessionSubtitle(s)
@@ -299,9 +315,11 @@ struct AppSidebar: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                         }
                     }
+                    .layoutPriority(1)
                     Spacer(minLength: 4)
                     if askCount > 0 {
                         Image(systemName: "questionmark.bubble.fill")
@@ -317,6 +335,7 @@ struct AppSidebar: View {
                                 .foregroundStyle(.green)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Capsule().fill(Color.green.opacity(0.14)))
+                                .fixedSize()
                                 .help("하위 세션 \(row.childCount)개 중 \(row.workingBelowCount)개 작업 중")
                         } else if row.childCount > 0 {
                             Text("\(row.childCount)")
@@ -324,17 +343,19 @@ struct AppSidebar: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                .fixedSize()
                                 .help("하위 세션 \(row.childCount)개")
                         }
                     }
                     statusIndicator(s, rolledUpWorking: row.isEffectivelyWorking)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, row.isSubsession ? 1.5 : 3)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
         }
-        .padding(.leading, CGFloat(row.depth) * 14)
+        .padding(.leading, CGFloat(min(row.depth, 3)) * 12)
+        .desktopHoverHighlight(cornerRadius: 10)
         .listRowBackground(
             sidebarSelectionBackground(selected: selected)
                 .padding(.horizontal, 4)
@@ -352,7 +373,11 @@ struct AppSidebar: View {
     /// Subtle custom selection highlight that keeps colored badges and status text 100% legible in Light & Dark mode.
     private func sidebarSelectionBackground(selected: Bool, tint: Color = .accentColor) -> some View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(selected ? tint.opacity(0.13) : .clear)
+            .fill(selected ? tint.opacity(0.15) : .clear)
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? tint.opacity(0.24) : .clear, lineWidth: 0.75)
+            )
             .overlay(alignment: .leading) {
                 if selected {
                     RoundedRectangle(cornerRadius: 2)
@@ -393,39 +418,42 @@ struct AppSidebar: View {
         }
     }
 
-    /// Live state at a glance: pulsing green dot while working, orange hand when waiting, quiet dot when idle.
+    /// Live state at a glance: pulsing green dot while working, orange hand when waiting, nothing when idle (saves width).
+    @ViewBuilder
     private func statusIndicator(_ s: DevSession, rolledUpWorking: Bool) -> some View {
         let phase = s.phase()
         let effectiveWorking = rolledUpWorking && phase == .idle
-        return Group {
-            if effectiveWorking {
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 6))
-                    .foregroundStyle(.green)
-                    .symbolEffect(.pulse, options: .repeating)
-            } else {
-                switch phase {
-                case .needsYou:
-                    Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
-                case .working:
+        if effectiveWorking || phase != .idle {
+            Group {
+                if effectiveWorking {
                     Image(systemName: "circle.fill")
                         .font(.system(size: 6))
                         .foregroundStyle(.green)
                         .symbolEffect(.pulse, options: .repeating)
-                case .waitingOnWork:
-                    ProgressView().controlSize(.mini)
-                case .rateLimited:
-                    Image(systemName: "hourglass").font(.caption2).foregroundStyle(.orange)
-                case .failed:
-                    Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
-                case .idle:
-                    EmptyView()
+                } else {
+                    switch phase {
+                    case .needsYou:
+                        Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
+                    case .working:
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 6))
+                            .foregroundStyle(.green)
+                            .symbolEffect(.pulse, options: .repeating)
+                    case .waitingOnWork:
+                        ProgressView().controlSize(.mini)
+                    case .rateLimited:
+                        Image(systemName: "hourglass").font(.caption2).foregroundStyle(.orange)
+                    case .failed:
+                        Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
+                    case .idle:
+                        EmptyView()
+                    }
                 }
             }
+            .frame(minWidth: 10)
+            .help(effectiveWorking ? "하위 세션 작업 중" : phase.label)
+            .accessibilityLabel(effectiveWorking ? "하위 세션 작업 중" : phase.label)
         }
-        .frame(minWidth: 10)
-        .help(effectiveWorking ? "하위 세션 작업 중" : phase.label)
-        .accessibilityLabel(effectiveWorking ? "하위 세션 작업 중" : phase.label)
     }
 
     // MARK: Context Menus
@@ -472,29 +500,35 @@ struct AppSidebar: View {
     // MARK: Footer
 
     private var footer: some View {
-        VStack(spacing: 0) {
+        let settingsSelected = router.section == .fleet
+        return VStack(spacing: 0) {
             Divider()
             SidebarMiniUsageBar { router.openUsage(inScene: usageSceneId) }
-                .padding(.horizontal, 12).padding(.top, 7).padding(.bottom, 3)
-            HStack(spacing: 6) {
+                .padding(.horizontal, 8).padding(.top, 5).padding(.bottom, 2)
+            HStack(spacing: 4) {
                 Button { router.openFleet(.connection) } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         ConnectionBadge(size: 7)
                         Image(systemName: "gearshape")
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(settingsSelected ? Color.accentColor : .secondary)
                         Text("설정 · CLI")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .font(.caption.weight(settingsSelected ? .semibold : .medium))
+                            .foregroundStyle(settingsSelected ? Color.accentColor : .secondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
                     .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(settingsSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .help("설정 · CLI · 연결 (\(AppSection.fleet.shortcutLabel)) · \(store.connection.label)")
-                .desktopHoverHighlight(cornerRadius: 6)
+                .desktopHoverHighlight(cornerRadius: 7)
 
                 Spacer(minLength: 4)
 
@@ -502,10 +536,11 @@ struct AppSidebar: View {
                     Image(systemName: "qrcode")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 20)
+                        .frame(width: 24, height: 22)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help("iPhone 연결 (⇧⌘P)")
                 .accessibilityLabel("iPhone 연결")
                 .desktopHoverHighlight(cornerRadius: 6)
@@ -520,11 +555,12 @@ struct AppSidebar: View {
                     .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help("빠른 열기 (⌘K)")
                 .accessibilityLabel("빠른 열기")
                 .desktopHoverHighlight(cornerRadius: 6)
             }
-            .padding(.horizontal, 12).padding(.top, 3).padding(.bottom, 8)
+            .padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 8)
         }
         .background(.bar)
     }

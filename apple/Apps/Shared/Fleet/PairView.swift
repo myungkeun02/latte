@@ -106,12 +106,23 @@ struct PairView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: "link").foregroundStyle(.secondary)
                                 TextField("axstudio://pair?u=…", text: $link, axis: .vertical)
+                                    .textFieldStyle(.plain)
                                     .lineLimit(1...3)
                                     .autocorrectionDisabled()
                                     #if os(iOS)
                                     .textInputAutocapitalization(.never)
                                     .keyboardType(.URL)
                                     #endif
+                                if !link.isEmpty {
+                                    Button { link = "" } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(.rect)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("페어링 링크 지우기")
+                                }
                                 #if os(iOS)
                                 Button { scanning = true } label: {
                                     Image(systemName: "qrcode.viewfinder").font(.title3)
@@ -127,12 +138,23 @@ struct PairView: View {
                                 HStack(spacing: 10) {
                                     Image(systemName: "globe").foregroundStyle(.secondary)
                                     TextField("https://my-mac.tail1234.ts.net 또는 100.x.y.z:47620 / Relay URL", text: $manualServerURL)
+                                        .textFieldStyle(.plain)
                                         .font(.callout.monospaced())
                                         .autocorrectionDisabled()
                                         #if os(iOS)
                                         .textInputAutocapitalization(.never)
                                         .keyboardType(.URL)
                                         #endif
+                                    if !manualServerURL.isEmpty {
+                                        Button { manualServerURL = "" } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 22, height: 22)
+                                                .contentShape(.rect)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("서버 주소 지우기")
+                                    }
                                 }
                                 .padding(14)
                                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
@@ -140,6 +162,7 @@ struct PairView: View {
                                 HStack(spacing: 10) {
                                     Image(systemName: "key.horizontal").foregroundStyle(.secondary)
                                     TextField("페어링 Nonce (링크의 n= 값)", text: $manualNonce)
+                                        .textFieldStyle(.plain)
                                         .font(.callout.monospaced())
                                         .autocorrectionDisabled()
                                         #if os(iOS)
@@ -159,11 +182,17 @@ struct PairView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "number").foregroundStyle(.secondary)
                             TextField("6자리 코드", text: $code)
+                                .textFieldStyle(.plain)
                                 .font(.title3.monospacedDigit())
                                 #if os(iOS)
                                 .keyboardType(.numberPad)
                                 .textContentType(.oneTimeCode)
                                 #endif
+                                .onSubmit {
+                                    if parsed != nil && cleanCode.count >= 6 && !busy {
+                                        Task { await pair() }
+                                    }
+                                }
                         }
                         .padding(14)
                         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
@@ -198,8 +227,8 @@ struct PairView: View {
                 Button {
                     Task { await pair() }
                 } label: {
-                    HStack {
-                        if busy { ProgressView() }
+                    HStack(spacing: 8) {
+                        if busy { ProgressView().controlSize(.small) }
                         Text(busy ? "연결하는 중" : "연결하기").font(.headline)
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 6)

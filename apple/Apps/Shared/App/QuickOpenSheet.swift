@@ -82,9 +82,13 @@ struct QuickOpenSheet: View {
                     }
                 if !query.isEmpty {
                     Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("검색어 지우기")
                 }
                 Button("닫기") { dismiss() }
                     .font(.caption.weight(.semibold))
@@ -92,6 +96,7 @@ struct QuickOpenSheet: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 6))
+                    .desktopHoverHighlight(cornerRadius: 6)
             }
             .padding(.horizontal, 16).padding(.vertical, 14)
 

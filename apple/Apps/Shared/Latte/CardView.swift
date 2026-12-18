@@ -27,12 +27,22 @@ struct CardView: View {
                     MarkdownView(text: note, compact: true).font(.subheadline).foregroundStyle(.secondary)
                 }
             }
-            if !(card.effectLabels ?? []).isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(card.effectLabels ?? [], id: \.self) { Pill(text: $0, symbol: icon(for: $0), tint: tint(for: $0)) }
-                    Spacer()
-                    // a decided or past-due card has no time left to show
-                    if closed == nil, let exp = card.expiresAt, exp > .now { Text(exp, style: .relative).font(.caption2).foregroundStyle(.secondary) + Text(" 남음").font(.caption2).foregroundStyle(.secondary) }
+            let effects = card.effectLabels ?? []
+            let activeExpiry: Date? = (closed == nil && (card.expiresAt.map { $0 > .now } ?? false)) ? card.expiresAt : nil
+            if !effects.isEmpty || activeExpiry != nil {
+                HStack(alignment: .center, spacing: 8) {
+                    if !effects.isEmpty {
+                        TodoFlow(spacing: 6, lineSpacing: 6) {
+                            ForEach(effects, id: \.self) { Pill(text: $0, symbol: icon(for: $0), tint: tint(for: $0)) }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let exp = activeExpiry {
+                        (Text(exp, style: .relative).font(.caption2) + Text(" 남음").font(.caption2))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
                 }
             }
             if let closed = closed {
@@ -101,8 +111,17 @@ struct CardView: View {
                     } label: {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(o.label).font(.subheadline.weight(.semibold))
-                                if let d = o.detail { Text(d).font(.caption).opacity(0.8) }
+                                Text(o.label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let d = o.detail {
+                                    Text(d)
+                                        .font(.caption)
+                                        .opacity(0.8)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                             Spacer()
                             if busy == o.id { ProgressView().controlSize(.small) }
@@ -158,16 +177,19 @@ struct CardView: View {
                 } label: {
                     HStack {
                         Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Color.accentColor : .secondary)
-                        VStack(alignment: .leading) {
-                            Text(c.label).font(.subheadline)
-                            if let d = c.description { Text(d).font(.caption).foregroundStyle(.secondary) }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(c.label).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                            if let d = c.description { Text(d).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                         }
                         Spacer()
                     }
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 7)
+                    .background(on ? Color.accentColor.opacity(0.10) : Color.clear, in: .rect(cornerRadius: 10))
+                    .contentShape(.rect(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
+                .desktopHoverHighlight(cornerRadius: 10)
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
             Button {

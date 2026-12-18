@@ -271,6 +271,13 @@ struct DevOverview: View {
                 .frame(maxWidth: .infinity, alignment: .top)
             }
         }
+        .onAppear {
+            #if os(macOS)
+            if !newSession && !showPrune && !showIssues && activeFanoutId == nil {
+                promptFocused = true
+            }
+            #endif
+        }
         #if os(iOS)
         // DevListView's splitInlineHeader already displays "개발" on iPad split; suppress a duplicate large bar title here.
         .navigationTitle("")
@@ -367,12 +374,35 @@ struct DevOverview: View {
                 }
             }
             if let launchError {
-                Label(launchError, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
+                HStack(spacing: 8) {
+                    Label(launchError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        withAnimation(.snappy) { self.launchError = nil }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("오류 닫기")
+                }
             }
         }
         .padding(16)
         .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(promptFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .animation(.snappy(duration: 0.18), value: promptFocused)
+        .onChange(of: quickPrompt) { _, _ in if launchError != nil { launchError = nil } }
+        .onChange(of: target) { _, _ in if launchError != nil { launchError = nil } }
     }
 
     private var targetMenu: some View {
@@ -399,7 +429,7 @@ struct DevOverview: View {
         } label: {
             pillLabel {
                 Image(systemName: isProject ? "square.stack.3d.up" : "folder").foregroundStyle(.secondary)
-                Text(t.map(targetName) ?? "레포 없음").lineLimit(1)
+                Text(t.map(shortTargetName) ?? "레포 없음").lineLimit(1)
             }
         }
         .menuStyle(.button).buttonStyle(.plain)
@@ -408,6 +438,7 @@ struct DevOverview: View {
         #endif
         .fixedSize()
         .disabled(dev.projects.isEmpty && dev.repos.isEmpty)
+        .help(t.map(targetName) ?? "시작할 프로젝트 또는 레포를 선택하세요")
         .accessibilityLabel("시작할 프로젝트 또는 레포")
     }
 
@@ -430,6 +461,7 @@ struct DevOverview: View {
         #endif
         .fixedSize()
         .disabled(dev.models.isEmpty)
+        .help(m?.label ?? "함께 일할 AI를 선택하세요")
         .accessibilityLabel("함께 일할 AI")
     }
 
@@ -523,6 +555,12 @@ struct DevOverview: View {
         case .repo(let host, let path):
             return dev.repos.first { ($0.host ?? "server") == host && $0.path == path }.map(repoLabel) ?? (path as NSString).lastPathComponent
         }
+    }
+
+    private func shortTargetName(_ t: LaunchTarget) -> String {
+        let full = targetName(t)
+        guard full.count > 26 else { return full }
+        return "\(full.prefix(16))…\(full.suffix(8))"
     }
 
     private func repoLabel(_ r: DevRepo) -> String {
@@ -1933,7 +1971,10 @@ struct DevSessionRow: View {
                         Pill(text: "메인", symbol: "star.fill", tint: Color(red: 0.80, green: 0.54, blue: 0.0))
                             .help("이 프로젝트의 메인 세션이에요. 지시를 받아 하위 세션에 나눠 맡기고, 검수·병합·배포까지 챙기는 지휘 세션이에요.")
                     }
-                    Text(session.title).font(subStyle ? .subheadline.weight(.medium) : .subheadline.weight(.semibold)).lineLimit(1)
+                    Text(session.title)
+                        .font(subStyle ? .subheadline.weight(.medium) : .subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .layoutPriority(1)
                     if askCount > 0 {
                         Pill(text: askCount > 1 ? "질문 \(askCount)" : "질문", symbol: "questionmark.bubble.fill", tint: .teal)
                             .help("답변을 기다리는 질문이 \(askCount)건 있어요.")
@@ -1950,12 +1991,18 @@ struct DevSessionRow: View {
                             .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(Capsule().fill(Color.green.opacity(0.14)))
                             .fixedSize()
+                            .layoutPriority(2)
                         } else if phase == .idle && askCount == 0 {
                             Image(systemName: "checkmark.circle").font(.caption2).foregroundStyle(.tertiary)
                                 .accessibilityLabel("쉬는 중")
                         }
                     }
-                    Text(session.updatedAt.shortLabel).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    Text(session.updatedAt.shortLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .fixedSize()
+                        .layoutPriority(2)
                 }
                 if let parentTitle {
                     Text("↳ \(parentTitle)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -2000,10 +2047,10 @@ struct DevSessionRow: View {
         .padding(.vertical, 4)
     }
 
-    /// "개발 맥 · Claude Code · ax-devstudio · main": which Mac first, then where it was started.
+    /// "개발 맥 · Claude Code · repo · branch": omits repo when already grouped under its repo section.
     var meta: String {
         var parts = [dev.host(session.host)?.label ?? session.host, DevListView.sourceName(session.source)]
-        if !session.repoName.isEmpty { parts.append(session.repoName) }
+        if showRepo, !session.repoName.isEmpty { parts.append(session.repoName) }
         if let b = session.branch, !b.isEmpty, b != "main" { parts.append(b) }
         return parts.joined(separator: " · ")
     }

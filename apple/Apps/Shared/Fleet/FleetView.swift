@@ -20,6 +20,8 @@ struct FleetView: View {
     @State private var savingSettings = false
     @State private var settingsError: String?
     @State private var settingsSavedHint: String?
+    @State private var savedHintTask: Task<Void, Never>?
+    @State private var containerWidth: CGFloat = 800
 
     @AppStorage(NotificationPreferences.chatKey) private var notifyChat = true
     @AppStorage(NotificationPreferences.cardsKey) private var notifyCards = true
@@ -27,10 +29,14 @@ struct FleetView: View {
 
     private var isCompact: Bool {
         #if os(macOS)
-        return false
+        return containerWidth > 0 && containerWidth < 560
         #else
-        return sizeClass == .compact
+        return sizeClass == .compact || (containerWidth > 0 && containerWidth < 560)
         #endif
+    }
+
+    private var settingsSidebarWidth: CGFloat {
+        containerWidth > 0 && containerWidth < 700 ? 176 : 198
     }
 
     private var activeCategory: FleetTab {
@@ -46,6 +52,9 @@ struct FleetView: View {
             }
         }
         .navigationTitle("설정")
+        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { _, w in
+            if w > 0, containerWidth != w { containerWidth = w }
+        }
         .task {
             await loadSettings()
             await dev.loadUsageChips(force: false)
@@ -82,6 +91,7 @@ struct FleetView: View {
                 ForEach(FleetTab.settingsCategories) { category in
                     let selected = activeCategory == category
                     Button {
+                        Haptics.tap()
                         withAnimation(.snappy(duration: 0.18)) {
                             router.fleetTab = category
                         }
@@ -95,6 +105,7 @@ struct FleetView: View {
                                 .font(.callout.weight(selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? .primary : .secondary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.9)
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 12)
@@ -102,42 +113,46 @@ struct FleetView: View {
                         .contentShape(.rect(cornerRadius: 11))
                         .background(
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+                                .fill(selected ? Color.accentColor.opacity(0.15) : Color.clear)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(selected ? Color.accentColor.opacity(0.24) : Color.clear, lineWidth: 0.75)
+                                )
+                                .overlay(alignment: .leading) {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .fill(Color.accentColor)
+                                            .frame(width: 3)
+                                            .padding(.vertical, 7)
+                                    }
+                                }
                         )
                     }
                     .buttonStyle(.plain)
+                    .desktopHoverHighlight(cornerRadius: 11)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
 
                 Spacer(minLength: 12)
-
-                if let hint = settingsSavedHint {
-                    Label(hint, systemImage: "checkmark.circle.fill")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.green)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
-                        .transition(.opacity)
-                }
             }
             .padding(.horizontal, 10)
-            .frame(width: 196)
+            .frame(width: settingsSidebarWidth)
             .frame(maxHeight: .infinity, alignment: .top)
             .background(.background.secondary.opacity(0.45))
 
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 20) {
                     categoryHeader(activeCategory)
                     if let settingsError {
                         statusBanner(settingsError, isError: true)
                     }
                     detailContent(for: activeCategory)
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 20)
-                .frame(maxWidth: 760, alignment: .leading)
+                .padding(.horizontal, containerWidth < 700 ? 18 : 26)
+                .padding(.vertical, 22)
+                .frame(maxWidth: 780, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .refreshable {
@@ -187,6 +202,14 @@ struct FleetView: View {
                             .padding(.vertical, 14)
                         }
                         .navigationTitle(category.title)
+                        .toolbar {
+                            if let hint = settingsSavedHint {
+                                ToolbarItem(placement: .primaryAction) {
+                                    savedHintPill(hint)
+                                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                                }
+                            }
+                        }
                         .refreshable {
                             await loadSettings()
                             await dev.pingHosts(force: true)
@@ -224,12 +247,16 @@ struct FleetView: View {
     // MARK: - Category Routing
 
     private func categoryHeader(_ category: FleetTab) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(category.title).font(.title2.weight(.bold))
                 Text(category.subtitle).font(.callout).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
+            if let hint = settingsSavedHint {
+                savedHintPill(hint)
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
             Button {
                 Task {
                     await loadSettings()
@@ -247,6 +274,21 @@ struct FleetView: View {
             .controlSize(.small)
             .disabled(loadingSettings)
         }
+        .animation(.snappy, value: settingsSavedHint)
+    }
+
+    private func savedHintPill(_ text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+            Text(text)
+                .font(.caption.weight(.semibold))
+        }
+        .foregroundStyle(.green)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color.green.opacity(0.14)))
+        .accessibilityLabel(text)
     }
 
     @ViewBuilder
@@ -344,11 +386,13 @@ struct FleetView: View {
     }
 
     private func showSavedHint(_ text: String) {
+        savedHintTask?.cancel()
         withAnimation(.snappy) { settingsSavedHint = text }
-        Task {
-            try? await Task.sleep(for: .seconds(2))
+        savedHintTask = Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
             withAnimation(.snappy) {
-                if settingsSavedHint == text { settingsSavedHint = nil }
+                settingsSavedHint = nil
             }
         }
     }
@@ -366,9 +410,9 @@ private struct SettingsGlassCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) { content }
+        VStack(alignment: .leading, spacing: 14) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
+            .padding(18)
             .glassCard(cornerRadius: 20, tint: tint)
     }
 }
@@ -403,12 +447,12 @@ private struct ConnectionSettingsCategoryView: View {
 
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 12) {
-                        relayModeCard
-                        tailscaleModeCard
+                        relayModeCard(minWidth: 230)
+                        tailscaleModeCard(minWidth: 230)
                     }
                     VStack(spacing: 12) {
-                        relayModeCard
-                        tailscaleModeCard
+                        relayModeCard(minWidth: nil)
+                        tailscaleModeCard(minWidth: nil)
                     }
                 }
             }
@@ -446,96 +490,146 @@ private struct ConnectionSettingsCategoryView: View {
         tailscaleDraft = settings.tailscaleUrl ?? ""
     }
 
-    private var relayModeCard: some View {
+    private func relayModeCard(minWidth: CGFloat?) -> some View {
         let selected = settings.connectionMode == .relay
         let relayLive = settings.relayConnected || macRelayConnected
         return Button {
             selectMode(.relay)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "cloud.fill")
-                        .font(.title3)
-                        .foregroundStyle(selected ? .blue : .secondary)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(selected ? Color.blue.opacity(0.18) : Color.primary.opacity(0.06))
+                        Image(systemName: "cloud.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(selected ? Color.blue : .secondary)
+                    }
+                    .frame(width: 32, height: 32)
                     Spacer(minLength: 4)
                     if selected {
-                        Pill(text: "사용 중", symbol: "checkmark", tint: .blue)
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("사용 중")
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.blue))
                     } else {
-                        Pill(text: "선택", tint: .secondary)
+                        Label("선택", systemImage: "circle")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
                     }
                 }
-                Text("Cloud Relay").font(.headline)
-                Text("QR 간편 연결 · Tailscale 없이 어디서나 iPhone에서 즉시 접속")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cloud Relay")
+                        .font(.headline)
+                        .foregroundStyle(selected ? .primary : .secondary)
+                    Text("QR 간편 연결 · Tailscale 없이 어디서나 iPhone에서 즉시 접속")
+                        .font(.caption)
+                        .foregroundStyle(selected ? .secondary : .tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(relayLive ? Color.green : (settings.relayConfigured ? Color.orange : Color.secondary.opacity(0.5)))
+                        .fill(relayLive ? Color.green : (settings.relayConfigured ? Color.orange : Color.secondary.opacity(0.45)))
                         .frame(width: 7, height: 7)
                     Text(relayLive ? "릴레이 연결됨" : (settings.relayConfigured ? "릴레이 설정됨" : "릴레이 미설정"))
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(selected ? .secondary : .tertiary)
                 }
-                .padding(.top, 2)
             }
-            .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
-            .padding(14)
+            .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+            .padding(16)
             .contentShape(.rect(cornerRadius: 18))
         }
         .buttonStyle(.plain)
-        .glassCard(cornerRadius: 18, interactive: true, tint: selected ? Color.blue.opacity(0.14) : nil)
+        .glassCard(cornerRadius: 18, interactive: true, tint: selected ? Color.blue.opacity(0.16) : nil)
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(selected ? Color.blue.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                .strokeBorder(selected ? Color.blue.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: selected ? 1.75 : 1)
         )
+        .desktopHoverLift(cornerRadius: 18)
+        .opacity(selected ? 1 : 0.88)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private var tailscaleModeCard: some View {
+    private func tailscaleModeCard(minWidth: CGFloat?) -> some View {
         let selected = settings.connectionMode == .tailscale
         let ts = settings.tailscale
         return Button {
             selectMode(.tailscale)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "network.badge.shield.half.filled")
-                        .font(.title3)
-                        .foregroundStyle(selected ? .indigo : .secondary)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(selected ? Color.indigo.opacity(0.18) : Color.primary.opacity(0.06))
+                        Image(systemName: "network.badge.shield.half.filled")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(selected ? Color.indigo : .secondary)
+                    }
+                    .frame(width: 32, height: 32)
                     Spacer(minLength: 4)
                     if selected {
-                        Pill(text: "사용 중", symbol: "checkmark", tint: .indigo)
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("사용 중")
+                        }
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.indigo))
                     } else {
-                        Pill(text: "선택", tint: .secondary)
+                        Label("선택", systemImage: "circle")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
                     }
                 }
-                Text("Tailscale (직접 연결)").font(.headline)
-                Text("같은 Tailnet 내 초저지연 직접 연결 · 릴레이 서버를 거치지 않아요")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tailscale (직접 연결)")
+                        .font(.headline)
+                        .foregroundStyle(selected ? .primary : .secondary)
+                    Text("같은 Tailnet 내 초저지연 직접 연결 · 릴레이 서버를 거치지 않아요")
+                        .font(.caption)
+                        .foregroundStyle(selected ? .secondary : .tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(ts.running ? Color.green : (ts.installed ? Color.orange : Color.secondary.opacity(0.5)))
+                        .fill(ts.running ? Color.green : (ts.installed ? Color.orange : Color.secondary.opacity(0.45)))
                         .frame(width: 7, height: 7)
                     Text(ts.running ? (ts.dnsName ?? ts.ip ?? "실행 중") : (ts.installed ? "설치됨 · 꺼짐" : "미설치"))
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(selected ? .secondary : .tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .padding(.top, 2)
             }
-            .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
-            .padding(14)
+            .frame(minWidth: minWidth, maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+            .padding(16)
             .contentShape(.rect(cornerRadius: 18))
         }
         .buttonStyle(.plain)
-        .glassCard(cornerRadius: 18, interactive: true, tint: selected ? Color.indigo.opacity(0.14) : nil)
+        .glassCard(cornerRadius: 18, interactive: true, tint: selected ? Color.indigo.opacity(0.16) : nil)
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(selected ? Color.indigo.opacity(0.55) : Color.primary.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                .strokeBorder(selected ? Color.indigo.opacity(0.65) : Color.primary.opacity(0.08), lineWidth: selected ? 1.75 : 1)
         )
+        .desktopHoverLift(cornerRadius: 18)
+        .opacity(selected ? 1 : 0.88)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var macRelayConnected: Bool {
@@ -557,10 +651,24 @@ private struct ConnectionSettingsCategoryView: View {
         }
     }
 
+    private func isValidOptionalURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host(), !host.isEmpty else { return false }
+        return true
+    }
+
     // MARK: Relay Config Card
 
     private var relayConfigCard: some View {
-        SettingsGlassCard {
+        let trimmed = relayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = (settings.relayUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirty = trimmed != saved
+        let valid = isValidOptionalURL(trimmed)
+        return SettingsGlassCard {
             HStack(spacing: 8) {
                 Label("Cloud Relay 설정", systemImage: "cloud").font(.subheadline.weight(.semibold))
                 Spacer()
@@ -580,21 +688,32 @@ private struct ConnectionSettingsCategoryView: View {
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
                     #endif
-                Button("저장") {
-                    let trimmed = relayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    #if os(macOS)
-                    daemon?.configuredRelayURL = trimmed
-                    #endif
-                    Task {
-                        _ = await onPatch([
-                            "connectionMode": .string("relay"),
-                            "relayUrl": trimmed.isEmpty ? .null : .string(trimmed),
-                        ])
+                    .onSubmit {
+                        if dirty && valid && !saving { saveRelayDraft() }
                     }
+                if !relayDraft.isEmpty {
+                    Button {
+                        relayDraft = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("입력 지우기")
+                    .accessibilityLabel("릴레이 주소 지우기")
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
-                .disabled(saving)
+                Button("저장") { saveRelayDraft() }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(saving || !dirty || !valid)
+            }
+
+            if !valid {
+                Label("http:// 또는 https:// 로 시작하는 올바른 주소를 입력해 주세요.", systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
             if let pub = settings.relayPublicUrl, !pub.isEmpty {
@@ -619,10 +738,28 @@ private struct ConnectionSettingsCategoryView: View {
         }
     }
 
+    private func saveRelayDraft() {
+        let trimmed = relayDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidOptionalURL(trimmed) else { return }
+        #if os(macOS)
+        daemon?.configuredRelayURL = trimmed
+        #endif
+        Task {
+            _ = await onPatch([
+                "connectionMode": .string("relay"),
+                "relayUrl": trimmed.isEmpty ? .null : .string(trimmed),
+            ])
+        }
+    }
+
     // MARK: Tailscale Config Card
 
     private var tailscaleConfigCard: some View {
         let ts = settings.tailscale
+        let trimmed = tailscaleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = (settings.tailscaleUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirty = trimmed != saved
+        let valid = isValidOptionalURL(trimmed)
         return SettingsGlassCard {
             HStack(spacing: 8) {
                 Label("Tailscale 직접 연결", systemImage: "network.badge.shield.half.filled")
@@ -676,19 +813,44 @@ private struct ConnectionSettingsCategoryView: View {
                     .textInputAutocapitalization(.never)
                     .keyboardType(.URL)
                     #endif
-                Button("저장") {
-                    let trimmed = tailscaleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Task {
-                        _ = await onPatch([
-                            "connectionMode": .string("tailscale"),
-                            "tailscaleUrl": trimmed.isEmpty ? .null : .string(trimmed),
-                        ])
+                    .onSubmit {
+                        if dirty && valid && !saving { saveTailscaleDraft() }
                     }
+                if !tailscaleDraft.isEmpty {
+                    Button {
+                        tailscaleDraft = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .help("입력 지우기")
+                    .accessibilityLabel("Tailscale 주소 지우기")
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
-                .disabled(saving)
+                Button("저장") { saveTailscaleDraft() }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(saving || !dirty || !valid)
             }
+
+            if !valid {
+                Label("http:// 또는 https:// 로 시작하는 올바른 주소를 입력해 주세요.", systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func saveTailscaleDraft() {
+        let trimmed = tailscaleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidOptionalURL(trimmed) else { return }
+        Task {
+            _ = await onPatch([
+                "connectionMode": .string("tailscale"),
+                "tailscaleUrl": trimmed.isEmpty ? .null : .string(trimmed),
+            ])
         }
     }
 
@@ -696,43 +858,57 @@ private struct ConnectionSettingsCategoryView: View {
 
     private var qrPairingCard: some View {
         let mode = settings.connectionMode
+        let qrActionButton = Button {
+            #if os(macOS)
+            daemon?.pairingMode = mode
+            if let onboarding {
+                onboarding.requestPair(mode: mode)
+            } else if let open = openMacPairingSheet {
+                open()
+            } else {
+                router.showPairing = true
+            }
+            #else
+            router.showPairing = true
+            #endif
+        } label: {
+            #if os(macOS)
+            Label("QR 열기", systemImage: "qrcode")
+            #else
+            Label("서버 페어링", systemImage: "qrcode.viewfinder")
+            #endif
+        }
+        .buttonStyle(.glassProminent)
+        .controlSize(.regular)
+
         return SettingsGlassCard(tint: mode == .tailscale ? Color.indigo.opacity(0.06) : Color.blue.opacity(0.06)) {
-            HStack(spacing: 12) {
-                Image(systemName: "qrcode")
-                    .font(.title2)
-                    .foregroundStyle(.tint)
-                    .frame(width: 38, height: 38)
-                    .background(Color.accentColor.opacity(0.12), in: .rect(cornerRadius: 10))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("iPhone · iPad QR 페어링").font(.headline)
-                    Text("현재 선택된 **\(mode.shortTitle)** 방식으로 페어링 QR을 만들거나 다른 서버에 연결해요.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    qrPairingHeader(mode: mode)
+                    Spacer(minLength: 8)
+                    qrActionButton.fixedSize()
                 }
-                Spacer(minLength: 8)
-                Button {
-                    #if os(macOS)
-                    daemon?.pairingMode = mode
-                    if let onboarding {
-                        onboarding.requestPair(mode: mode)
-                    } else if let open = openMacPairingSheet {
-                        open()
-                    } else {
-                        router.showPairing = true
-                    }
-                    #else
-                    router.showPairing = true
-                    #endif
-                } label: {
-                    #if os(macOS)
-                    Label("QR 열기", systemImage: "qrcode")
-                    #else
-                    Label("서버 페어링", systemImage: "qrcode.viewfinder")
-                    #endif
+                VStack(alignment: .leading, spacing: 12) {
+                    qrPairingHeader(mode: mode)
+                    qrActionButton
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.regular)
+            }
+        }
+    }
+
+    private func qrPairingHeader(mode: RemoteConnectionMode) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "qrcode")
+                .font(.title2)
+                .foregroundStyle(.tint)
+                .frame(width: 38, height: 38)
+                .background(Color.accentColor.opacity(0.12), in: .rect(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("iPhone · iPad QR 페어링").font(.headline)
+                Text("현재 선택된 **\(mode.shortTitle)** 방식으로 페어링 QR을 만들거나 다른 서버에 연결해요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -772,7 +948,7 @@ private struct ConnectionSettingsCategoryView: View {
             #endif
 
             GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
+                TodoFlow(spacing: 8, lineSpacing: 8) {
                     Button {
                         Task {
                             reconnecting = true
@@ -807,8 +983,6 @@ private struct ConnectionSettingsCategoryView: View {
                     }
                     #endif
 
-                    Spacer(minLength: 4)
-
                     Button(role: .destructive) { confirmUnpair = true } label: {
                         Label("서버 재설정", systemImage: "xmark.circle")
                     }
@@ -818,7 +992,7 @@ private struct ConnectionSettingsCategoryView: View {
                 }
                 .controlSize(.regular)
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
         }
     }
 
@@ -1031,17 +1205,17 @@ private struct UsageSettingsCategoryView: View {
                 SettingsGlassCard {
                     HStack {
                         Label("오늘 사용량 요약", systemImage: "chart.bar.fill").font(.headline)
-                        Spacer()
+                        Spacer(minLength: 8)
                         Button {
                             router.openUsage(anchor: nil, inScene: usageSceneId)
                         } label: {
-                            Label("상세 사용량 창 열기", systemImage: "arrow.up.right.square")
+                            Label("상세 보기", systemImage: "arrow.up.right.square")
                         }
                         .buttonStyle(.glassProminent)
                         .controlSize(.small)
                     }
 
-                    HStack(spacing: 16) {
+                    HStack(spacing: 10) {
                         statTile(
                             title: "오늘 토큰",
                             value: UsageFormat.compactTokens(dev.todayTokens),
@@ -1119,9 +1293,12 @@ private struct UsageSettingsCategoryView: View {
                             Spacer()
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .desktopHoverHighlight(cornerRadius: 10)
                 }
             }
         }
@@ -1178,43 +1355,58 @@ private struct GeneralAndNotificationsCategoryView: View {
 
                 Divider().opacity(0.5)
 
-                Toggle(isOn: $notifyChat) {
+                Toggle(isOn: Binding(
+                    get: { notifyChat },
+                    set: { newValue in
+                        notifyChat = newValue
+                        Task { _ = await onPatch(["notifyChat": .bool(newValue)]) }
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("라떼 채팅 응답 알림").font(.subheadline.weight(.medium))
                         Text("라떼 컨트롤 타워에 새 메시지가 도착하면 알려드려요.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: notifyChat) { _, newValue in
-                    Task { _ = await onPatch(["notifyChat": .bool(newValue)]) }
-                }
+                .disabled(saving)
 
                 Divider().opacity(0.4)
 
-                Toggle(isOn: $notifyCards) {
+                Toggle(isOn: Binding(
+                    get: { notifyCards },
+                    set: { newValue in
+                        notifyCards = newValue
+                        Task { _ = await onPatch(["notifyApprovals": .bool(newValue)]) }
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("권한 승인 · 결정 카드 알림").font(.subheadline.weight(.medium))
                         Text("에이전트가 실행 승인이나 의사결정을 기다릴 때 즉시 알려드려요.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: notifyCards) { _, newValue in
-                    Task { _ = await onPatch(["notifyApprovals": .bool(newValue)]) }
-                }
+                .disabled(saving)
 
                 Divider().opacity(0.4)
 
-                Toggle(isOn: $notifySessionDone) {
+                Toggle(isOn: Binding(
+                    get: { notifySessionDone },
+                    set: { newValue in
+                        notifySessionDone = newValue
+                        Task { _ = await onPatch(["notifySessionDone": .bool(newValue)]) }
+                    }
+                )) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("개발 세션 완료 알림").font(.subheadline.weight(.medium))
                         Text("실행 중이던 코딩 에이전트 세션이 완료되거나 오류가 나면 알려드려요.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: notifySessionDone) { _, newValue in
-                    Task { _ = await onPatch(["notifySessionDone": .bool(newValue)]) }
-                }
+                .disabled(saving)
             }
 
             // 2) Default Workspace Root Folder
             SettingsGlassCard {
+                let trimmedWS = workspaceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                let savedWS = (settings.workspaceRoot ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let wsDirty = trimmedWS != savedWS
                 Label("기본 워크스페이스 루트 폴더", systemImage: "folder").font(.headline)
                 Text("새 레포지토리 탐색과 워크스페이스 기본 경로로 사용돼요.")
                     .font(.caption)
@@ -1228,6 +1420,9 @@ private struct GeneralAndNotificationsCategoryView: View {
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
+                        .onSubmit {
+                            if wsDirty && !saving { saveWorkspaceDraft() }
+                        }
 
                     #if os(macOS)
                     Button("폴더 선택…") { pickWorkspaceFolder() }
@@ -1235,15 +1430,10 @@ private struct GeneralAndNotificationsCategoryView: View {
                         .controlSize(.small)
                     #endif
 
-                    Button("저장") {
-                        let trimmed = workspaceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task {
-                            _ = await onPatch(["workspaceRoot": trimmed.isEmpty ? .null : .string(trimmed)])
-                        }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .disabled(saving)
+                    Button("저장") { saveWorkspaceDraft() }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.small)
+                        .disabled(saving || !wsDirty)
                 }
             }
 
@@ -1284,6 +1474,13 @@ private struct GeneralAndNotificationsCategoryView: View {
         .onAppear { workspaceDraft = settings.workspaceRoot ?? "" }
         .onChange(of: settings.workspaceRoot) { _, new in
             workspaceDraft = new ?? ""
+        }
+    }
+
+    private func saveWorkspaceDraft() {
+        let trimmed = workspaceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            _ = await onPatch(["workspaceRoot": trimmed.isEmpty ? .null : .string(trimmed)])
         }
     }
 

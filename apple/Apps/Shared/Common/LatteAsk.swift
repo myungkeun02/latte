@@ -94,6 +94,10 @@ struct LatteAskSheet: View {
                             Clipboard.copy(a.fullText)
                             Haptics.tap()
                             copied = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.8))
+                                copied = false
+                            }
                         }
                     }
                 }
@@ -164,14 +168,14 @@ struct LatteAskSheet: View {
             } label: {
                 Label(isFailure ? "다시 해 보기" : "다시 묻기", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             Button {
                 if let closeParent { closeParent() } else { dismiss() }
                 router.open(room: "")
             } label: {
                 Label("라떼 방에서 이어서", systemImage: "bubble.left.and.bubble.right").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.glass)
         }
         .controlSize(.large)
         .padding(.horizontal, 20).padding(.vertical, 12)

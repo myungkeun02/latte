@@ -767,8 +767,10 @@ struct UsageScreen: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(active ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
                         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(active ? Color.accentColor.opacity(0.4) : .clear, lineWidth: 1))
+                        .contentShape(.rect(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
+                    .desktopHoverHighlight(cornerRadius: 12)
                 }
             }
         }
@@ -1189,7 +1191,7 @@ private struct UsageSessionsCard: View {
         let sorted = sessions.sorted { ($0.totalTokens, $0.estKrw) > ($1.totalTokens, $1.estKrw) }
         let top = max(sorted.first?.totalTokens ?? 1, 1)
         AICard(title: "상위 세션", symbol: "chevron.left.forwardslash.chevron.right", tint: .teal) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(showAll ? sorted : Array(sorted.prefix(6))) { s in
                     Button { onOpen(s.sessionId) } label: {
                         HStack(alignment: .center, spacing: 10) {
@@ -1227,9 +1229,12 @@ private struct UsageSessionsCard: View {
                             .frame(width: costColumnWidth, alignment: .trailing)
                             Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                         }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5)
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .desktopHoverHighlight(cornerRadius: 10)
                 }
             }
         } trailing: {

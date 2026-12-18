@@ -42,7 +42,7 @@ struct DevPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Scrollable compact glass pill strip with auto-scroll to active tab; fits all 6 tabs cleanly on Mac & iPhone.
+            // Scrollable compact glass pill strip with auto-scroll to active tab; fits all 7 tabs cleanly at any split width.
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -52,18 +52,30 @@ struct DevPanel: View {
                                 Label(t.title, systemImage: t.symbol)
                                     .font(.caption.weight(.semibold))
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 6)
+                                    .contentShape(.capsule)
                             }
                             .buttonStyle(.plain)
                             .glassEffect(selected ? .regular.tint(Color.accentColor.opacity(0.35)).interactive() : .regular.interactive(), in: .capsule)
+                            .help(t.title)
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .id(t)
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 20)
                     .padding(.vertical, 10)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .mask(
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 16)
+                    }
+                )
                 .onAppear { proxy.scrollTo(tab, anchor: .center) }
                 .onChange(of: tab) { _, next in withAnimation(.snappy) { proxy.scrollTo(next, anchor: .center) } }
             }
@@ -383,7 +395,7 @@ struct PRCard: View {
                 Spacer()
                 if pr.isDraft == true { Pill(text: "초안") }
             }
-            HStack(spacing: 6) {
+            TodoFlow(spacing: 6, lineSpacing: 4) {
                 if pr.state == "MERGED" { Pill(text: "머지됨", symbol: "arrow.triangle.merge", tint: .purple) }
                 else if pr.state == "CLOSED" { Pill(text: "닫힘", symbol: "xmark.circle", tint: .secondary) }
                 // no CI at all is not "waiting": gray, not the orange clock pending checks get
@@ -396,7 +408,12 @@ struct PRCard: View {
                          tint: r == "APPROVED" ? .green : r == "CHANGES_REQUESTED" ? .orange : .secondary)
                 }
                 if pr.mergeable == "CONFLICTING" { Pill(text: "충돌", symbol: "exclamationmark.triangle.fill", tint: .red) }
-                if let a = pr.additions, let d = pr.deletions { Text("+\(a) −\(d)").font(.caption2.monospaced()).foregroundStyle(.secondary) }
+                if let a = pr.additions, let d = pr.deletions {
+                    Text("+\(a) −\(d)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
             }
             if let items = pr.checks?.items, !items.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
@@ -419,13 +436,13 @@ struct PRCard: View {
                 Label(fixError, systemImage: "exclamationmark.triangle")
                     .font(.caption2).foregroundStyle(.orange)
             }
-            HStack(spacing: 8) {
+            TodoFlow(spacing: 6, lineSpacing: 6) {
                 if let u = DiffURLSafety.safeWebURL(pr.url) {
-                    Button("GitHub에서 열기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small)
+                    Button("GitHub에서 열기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small).fixedSize()
                 }
                 if let onAskLatte {
                     Button("라떼에게 묻기", systemImage: "sparkles") { onAskLatte(pr) }
-                        .buttonStyle(.glass).controlSize(.small)
+                        .buttonStyle(.glass).controlSize(.small).fixedSize()
                 }
                 if let sid = sessionId, pr.state == "OPEN", pr.checks?.state == "failure" {
                     Button(fixSent ? "수정 요청 보냄" : (fixingChecks ? "전송 중…" : "AI로 CI 고치기"), systemImage: "wand.and.stars") {
@@ -444,6 +461,7 @@ struct PRCard: View {
                     .buttonStyle(.glassProminent)
                     .tint(.orange)
                     .controlSize(.small)
+                    .fixedSize()
                     .disabled(fixingChecks || fixSent)
                 }
             }

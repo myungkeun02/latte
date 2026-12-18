@@ -236,8 +236,10 @@ struct FileAttachmentCard: View {
             .frame(maxWidth: compact ? 260 : 240, alignment: .leading)
             .card(cornerRadius: 14, tint: thumbnail == nil ? tint : nil)
             .clipShape(.rect(cornerRadius: 14, style: .continuous))
+            .contentShape(.rect(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .desktopHoverLift(cornerRadius: 14)
         .accessibilityHint("눌러서 앱 안에서 열기")
         .contextMenu {
             Button { openFile(.single(descriptor)) } label: { Label("열기", systemImage: "eye") }
@@ -401,24 +403,67 @@ struct MessageAttachmentGallery: View {
     }
 
     private func imageButton(for desc: FileDescriptor, index: Int, width: CGFloat, height: CGFloat, cornerRadius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return Button {
+        AttachmentImageButton(
+            descriptor: desc,
+            width: width,
+            height: height,
+            cornerRadius: cornerRadius
+        ) {
             Haptics.tap()
             if let onTapImage {
                 onTapImage(index, desc)
             } else {
                 openFile(.gallery(images, startAt: index))
             }
-        } label: {
-            AttachmentImageTile(descriptor: desc, contentMode: .fill)
-                .frame(width: width, height: height)
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
-                .contentShape(shape)
+        }
+    }
+}
+
+private struct AttachmentImageButton: View {
+    var descriptor: FileDescriptor
+    var width: CGFloat
+    var height: CGFloat
+    var cornerRadius: CGFloat
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Button(action: action) {
+            ZStack(alignment: .bottomTrailing) {
+                AttachmentImageTile(descriptor: descriptor, contentMode: .fill)
+                    .frame(width: width, height: height)
+                    .background(Color.primary.opacity(0.05))
+                    .clipped()
+                    .clipShape(shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            hovering ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.10),
+                            lineWidth: hovering ? 1.5 : 1
+                        )
+                    )
+                #if os(macOS)
+                if hovering {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(Circle().fill(.black.opacity(0.62)))
+                        .padding(6)
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+                #endif
+            }
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering = $0 }
+        .animation(.snappy(duration: 0.16), value: hovering)
+        .help("클릭해서 이미지 크게 보기")
+        #endif
         .desktopHoverLift(cornerRadius: cornerRadius)
-        .accessibilityLabel(desc.name)
+        .accessibilityLabel(descriptor.name)
         .accessibilityHint("눌러서 이미지 크게 보기")
     }
 }

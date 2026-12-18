@@ -470,6 +470,7 @@ struct FileViewer: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
 
                     moreMenu(localURL: localURL)
                         .menuStyle(.borderedButton)
@@ -480,6 +481,7 @@ struct FileViewer: View {
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

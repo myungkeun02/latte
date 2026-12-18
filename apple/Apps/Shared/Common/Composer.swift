@@ -37,6 +37,8 @@ struct AttachMenu: View {
         .menuIndicator(.hidden)
         .buttonStyle(.glass)
         .buttonBorderShape(.circle)
+        .help("사진·파일 첨부 또는 이미지 붙여넣기")
+        .accessibilityLabel("사진 또는 파일 첨부")
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 6, matching: .images)
         .onChange(of: photoItems) { _, items in
             Task {
@@ -215,10 +217,10 @@ struct AttachmentTray: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 7)
-                    .padding(.trailing, 6)
-                    .padding(.bottom, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 8)
+                    .padding(.trailing, 8)
+                    .padding(.bottom, 4)
                 }
             }
         }
@@ -321,6 +323,7 @@ struct AttachmentTray: View {
         }
         .buttonStyle(.plain)
         .offset(x: 6, y: -6)
+        .help("\(f.name) 첨부 삭제")
         .accessibilityLabel("\(f.name) 첨부 삭제")
     }
 }
@@ -402,6 +405,20 @@ struct Composer: View {
                     #endif
                 }
             }
+            #if os(macOS)
+            HStack(spacing: 10) {
+                Text("↩ 보내기")
+                Text("·").opacity(0.5)
+                Text("⌘↩ 줄바꿈")
+                Text("·").opacity(0.5)
+                Text("⌘V 이미지·파일 첨부")
+                Spacer(minLength: 0)
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 48)
+            .accessibilityHidden(true)
+            #endif
         }
         .padding(.horizontal, 12).padding(.bottom, 8).padding(.top, 4)
         // lines up with the conversation column on a wide window

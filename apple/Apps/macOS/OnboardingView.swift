@@ -118,7 +118,7 @@ struct WelcomeSheetView: View {
         .padding(.horizontal, 32)
         .padding(.top, 20)
         .padding(.bottom, 22)
-        .frame(width: 460, height: 420)
+        .frame(minWidth: 490, maxWidth: 490, minHeight: 420)
         .animation(.snappy, value: daemon.state)
         .animation(.snappy, value: daemon.isPreparingLocal)
         .animation(.snappy, value: daemon.didScanCLIs)
@@ -131,33 +131,42 @@ struct WelcomeSheetView: View {
 
     private var cliPills: some View {
         GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                ForEach(featuredCLIs) { cli in
-                    HStack(spacing: 6) {
-                        AgentLogo(vendor: cli.vendor, size: 15)
-                            .opacity(cli.installed || isScanning ? 1 : 0.4)
-                        Text(cli.vendor.label)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(cli.installed || isScanning ? .primary : .tertiary)
-                            .lineLimit(1)
-                        if isScanning {
-                            ProgressView().controlSize(.mini)
-                        } else if cli.installed {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                                .transition(.scale.combined(with: .opacity))
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .help(cli.resolvedPath.map(DaemonManager.displayPath) ?? "\(cli.name) 미설치")
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(cli.vendor.label) \(cli.installed ? "설치됨" : (isScanning ? "확인 중" : "설치 안 됨"))")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(featuredCLIs) { cli in cliPillItem(cli) }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                TodoFlow(spacing: 8, lineSpacing: 8) {
+                    ForEach(featuredCLIs) { cli in cliPillItem(cli) }
                 }
             }
         }
+    }
+
+    private func cliPillItem(_ cli: DaemonManager.CLIStatus) -> some View {
+        HStack(spacing: 6) {
+            AgentLogo(vendor: cli.vendor, size: 15)
+                .opacity(cli.installed || isScanning ? 1 : 0.4)
+            Text(cli.vendor.label)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(cli.installed || isScanning ? .primary : .tertiary)
+                .lineLimit(1)
+            if isScanning {
+                ProgressView().controlSize(.mini)
+            } else if cli.installed {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: .capsule)
+        .help(cli.resolvedPath.map(DaemonManager.displayPath) ?? "\(cli.name) 미설치")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(cli.vendor.label) \(cli.installed ? "설치됨" : (isScanning ? "확인 중" : "설치 안 됨"))")
     }
 
     // MARK: Status
@@ -198,13 +207,15 @@ struct WelcomeSheetView: View {
         }
         .font(.caption)
         .foregroundStyle(.secondary)
-        .lineLimit(1)
+        .multilineTextAlignment(.center)
+        .lineLimit(2)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: Secondary actions
 
     private var secondaryRow: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 12) {
             Button {
                 daemon.addFolderViaPanel()
             } label: {
@@ -220,13 +231,21 @@ struct WelcomeSheetView: View {
                             .background(Capsule().fill(Color.accentColor.opacity(0.18)))
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .contentShape(.rect)
             }
+            .desktopHoverHighlight(cornerRadius: 8)
             Button {
                 onboardingDone = true
                 coordinator.request(.pair)
             } label: {
                 Label("iPhone 연결", systemImage: "iphone.gen3")
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .contentShape(.rect)
             }
+            .desktopHoverHighlight(cornerRadius: 8)
         }
         .buttonStyle(.borderless)
         .font(.callout)
@@ -417,7 +436,7 @@ struct DaemonStatusCard: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("ax-devstudio").font(.headline.monospaced())
+                        Text("Latte 데몬").font(.headline)
                         Text(daemon.state.label).font(.callout.weight(.semibold)).foregroundStyle(daemon.state.tint).lineLimit(2)
                         if daemon.state.isRunning { RelayStatusBadge() }
                     }
@@ -589,12 +608,25 @@ struct WorkspaceFolderList: View {
                             Spacer()
                             Button {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                            } label: { Image(systemName: "magnifyingglass") }
-                                .buttonStyle(.borderless).help("Finder에서 보기")
+                            } label: {
+                                Image(systemName: "magnifyingglass")
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.borderless)
+                            .desktopHoverHighlight(cornerRadius: 6)
+                            .help("Finder에서 보기")
                             Button(role: .destructive) {
                                 withAnimation(.snappy) { daemon.removeFolder(path) }
-                            } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).help("목록에서 빼기")
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .desktopHoverHighlight(cornerRadius: 6)
+                            .help("목록에서 빼기")
                         }
                         .padding(.horizontal, 14).padding(.vertical, 11)
                         .glassEffect(.regular, in: .rect(cornerRadius: 14))
@@ -629,6 +661,7 @@ struct PairingQRCard: View {
     @Environment(DaemonManager.self) private var daemon
     var mode: RemoteConnectionMode? = nil
     @State private var copied = false
+    @State private var copiedLink = false
 
     private var activeMode: RemoteConnectionMode { mode ?? daemon.pairing?.mode ?? daemon.pairingMode }
 
@@ -699,8 +732,18 @@ struct PairingQRCard: View {
                         .buttonStyle(.glassProminent)
                     }
                     if let url = daemon.pairing?.url {
-                        Button("링크 복사", systemImage: "link") { Clipboard.copy(url) }
-                            .buttonStyle(.glass)
+                        Button {
+                            Clipboard.copy(url)
+                            copiedLink = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.6))
+                                copiedLink = false
+                            }
+                        } label: {
+                            Label(copiedLink ? "링크 복사됨" : "링크 복사", systemImage: copiedLink ? "checkmark" : "link")
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .buttonStyle(.glass)
                     }
                 }
                 .controlSize(.regular)
@@ -861,6 +904,7 @@ struct CloudRelaySection: View {
     @State private var draft = ""
     @State private var applying = false
     @State private var copied = false
+    @State private var savedHint = false
 
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var draftIsValid: Bool { trimmedDraft.isEmpty || DaemonManager.normalizedRelayURL(trimmedDraft) != nil }
@@ -870,9 +914,16 @@ struct CloudRelaySection: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Label("클라우드 릴레이 URL", systemImage: "cloud").font(.callout.weight(.semibold))
+                if savedHint {
+                    Label("저장됨", systemImage: "checkmark.circle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
                 Spacer(minLength: 8)
                 RelayStatusBadge()
             }
+            .animation(.snappy, value: savedHint)
 
             HStack(spacing: 8) {
                 TextField("https://relay.example.com (선택 사항)", text: $draft)
@@ -982,6 +1033,11 @@ struct CloudRelaySection: View {
         guard draftIsValid else { return }
         daemon.configuredRelayURL = trimmedDraft
         draft = trimmedDraft
+        withAnimation(.snappy) { savedHint = true }
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            withAnimation(.snappy) { savedHint = false }
+        }
     }
 
     private func applyAndRestart() {

@@ -95,6 +95,10 @@ struct DevSimulatorPaneView: View {
     @State private var urlInput = ""
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var paneWidth: CGFloat = 420
+
+    private var isNarrow: Bool { paneWidth < 390 }
+    private var isVeryNarrow: Bool { paneWidth < 360 }
 
     private var activeDevice: SimulatorDevice? {
         if let selectedUDID, let match = devices.first(where: { $0.udid == selectedUDID }) {
@@ -119,6 +123,9 @@ struct DevSimulatorPaneView: View {
             contentArea
         }
         .background(.background)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, w in
+            if w > 0 { paneWidth = w }
+        }
         .task(id: sessionId) {
             await loadDevices(captureIfBooted: true)
         }
@@ -168,6 +175,7 @@ struct DevSimulatorPaneView: View {
                     Text(activeDevice?.name ?? "시뮬레이터 선택")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.secondary)
@@ -180,7 +188,9 @@ struct DevSimulatorPaneView: View {
             #if os(macOS)
             .menuIndicator(.hidden)
             #endif
+            .frame(minWidth: 96, alignment: .leading)
             .disabled(loadingDevices)
+            .help(activeDevice.map { $0.shortRuntime.isEmpty ? $0.name : "\($0.name) (\($0.shortRuntime))" } ?? "시뮬레이터 기기 선택")
 
             Spacer(minLength: 4)
 
@@ -193,35 +203,48 @@ struct DevSimulatorPaneView: View {
                     } else {
                         Image(systemName: isActiveBooted ? "macwindow" : "play.fill")
                     }
-                    Text(isActiveBooted ? "Simulator 열기" : "부팅")
+                    Text(booting ? "부팅 중…" : (isActiveBooted ? (isNarrow ? "열기" : "Simulator 열기") : "부팅"))
                 }
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 8).padding(.vertical, 5)
             }
             .buttonStyle(.glass)
             .controlSize(.small)
+            .fixedSize()
             .disabled(booting || !available || store.client == nil)
             .help("선택한 시뮬레이터를 부팅하고 Simulator.app을 열어요")
 
             Toggle(isOn: $autoRefresh) {
-                Label("자동", systemImage: autoRefresh ? "livephoto" : "livephoto.slash")
-                    .font(.caption.weight(.semibold))
+                if isVeryNarrow {
+                    Image(systemName: autoRefresh ? "livephoto" : "livephoto.slash")
+                        .font(.caption.weight(.semibold))
+                } else {
+                    Label("자동", systemImage: autoRefresh ? "livephoto" : "livephoto.slash")
+                        .font(.caption.weight(.semibold))
+                }
             }
             .toggleStyle(.button)
             .controlSize(.small)
+            .fixedSize()
             .tint(autoRefresh ? .green : .secondary)
+            .accessibilityLabel("2초마다 자동 새로고침")
             .help("2초마다 화면 자동 새로고침")
 
             Button {
                 Task { await refreshNow() }
             } label: {
-                if refreshingShot || loadingDevices {
-                    ProgressView().controlSize(.mini).frame(width: 14, height: 14)
-                } else {
-                    Image(systemName: "arrow.clockwise").font(.caption.weight(.semibold))
+                Group {
+                    if refreshingShot || loadingDevices {
+                        ProgressView().controlSize(.mini).frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "arrow.clockwise").font(.caption.weight(.semibold))
+                    }
                 }
+                .frame(width: 24, height: 24)
+                .contentShape(.rect)
             }
             .buttonStyle(.borderless)
+            .fixedSize()
             .disabled(refreshingShot || loadingDevices)
             .help("지금 새로고침")
             .accessibilityLabel("새로고침")
@@ -238,7 +261,7 @@ struct DevSimulatorPaneView: View {
             Image(systemName: "link")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            TextField("URL 또는 딥링크 열기 (예: axstudio://dev, https://...)", text: $urlInput)
+            TextField("딥링크 또는 URL (예: myapp://, https://…)", text: $urlInput)
                 .textFieldStyle(.plain)
                 .font(.caption.monospaced())
                 .autocorrectionDisabled()
@@ -248,6 +271,7 @@ struct DevSimulatorPaneView: View {
                     Image(systemName: "xmark.circle.fill").font(.caption).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("입력 지우기")
             }
             Button {
                 Task { await openURLInSimulator() }
@@ -255,12 +279,14 @@ struct DevSimulatorPaneView: View {
                 if openingURL {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Text("URL 열기").font(.caption2.weight(.semibold))
+                    Text(isVeryNarrow ? "열기" : "URL 열기").font(.caption2.weight(.semibold))
                 }
             }
             .buttonStyle(.glass)
             .controlSize(.mini)
+            .fixedSize()
             .disabled(openingURL || urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isActiveBooted)
+            .help(isActiveBooted ? "시뮬레이터에서 입력한 URL 열기" : "시뮬레이터를 먼저 부팅해 주세요")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -302,7 +328,14 @@ struct DevSimulatorPaneView: View {
                     Button {
                         Task { await bootSimulator() }
                     } label: {
-                        Label(booting ? "부팅 중…" : "시뮬레이터 부팅 & 열기", systemImage: "play.fill")
+                        HStack(spacing: 6) {
+                            if booting {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "play.fill")
+                            }
+                            Text(booting ? "부팅 중…" : "시뮬레이터 부팅 & 열기")
+                        }
                     }
                     .buttonStyle(.glassProminent)
                     .disabled(booting)
@@ -334,13 +367,35 @@ struct DevSimulatorPaneView: View {
         .overlay(alignment: .bottom) {
             if let banner = statusMessage ?? errorMessage {
                 let isErr = statusMessage == nil && errorMessage != nil
-                Text(banner)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(isErr ? .orange : .secondary)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-                    .glassEffect(.regular, in: .capsule)
-                    .padding(.bottom, 10)
-                    .transition(.opacity)
+                HStack(spacing: 6) {
+                    if isErr {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    Text(banner)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isErr ? .primary : .secondary)
+                        .lineLimit(2)
+                    if isErr {
+                        Button {
+                            withAnimation(.snappy) { errorMessage = nil }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("오류 닫기")
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+                .transition(.opacity)
             }
         }
         .animation(.snappy, value: statusMessage)
@@ -363,35 +418,44 @@ struct DevSimulatorPaneView: View {
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: cornerRadius - 5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius - 5, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+                        )
                         .padding(7)
                         .background(
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .fill(Color.black.opacity(0.9))
-                                .shadow(color: .black.opacity(0.24), radius: 14, y: 6)
+                                .fill(Color.black.opacity(0.92))
+                                .shadow(color: .black.opacity(0.26), radius: 14, y: 6)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1.2)
+                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.2)
                         )
                         .frame(
-                            maxWidth: max(180, geo.size.width - 36),
-                            maxHeight: max(220, geo.size.height - 52)
+                            maxWidth: max(140, geo.size.width - 32),
+                            maxHeight: max(160, geo.size.height - 48)
                         )
                 }
                 .buttonStyle(.plain)
+                .desktopHoverLift(cornerRadius: cornerRadius)
                 .help("클릭해서 시뮬레이터 스크린샷 크게 보기")
 
                 HStack(spacing: 6) {
                     if let d = activeDevice {
                         Text(d.shortRuntime.isEmpty ? d.name : "\(d.name) · \(d.shortRuntime)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     if let ts = lastCapturedAt {
                         Text("· \(ts.formatted(date: .omitted, time: .standard))")
                             .monospacedDigit()
+                            .fixedSize()
                     }
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
                 Spacer(minLength: 4)
             }
             .frame(width: geo.size.width, height: geo.size.height)
