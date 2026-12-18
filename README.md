@@ -14,6 +14,8 @@
 [![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#apple-native-experience)
 [![Zero Postgres](https://img.shields.io/badge/Daemon-Zero--DB%20Local--First-6366F1.svg?style=flat-square)](#architecture)
 
+**English · [한국어](./README.ko.md)**
+
 [Features](#-key-features) · [Auto-Orchestration Harness](#-built-in-multi-model-cross-review-harness) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [CLI Reference](#-cli-reference) · [Contributing](./CONTRIBUTING.md)
 
 </div>
