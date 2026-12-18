@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a crash, connection drop, or unexpected behavior in Latte
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Latte
+        2. Start a session with ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: macOS / iOS version, Node.js version, installed CLIs (claude / codex / opencode / gemini / agy)
+      placeholder: "macOS 26.2, Node 24.x, claude 2.x, codex 0.x"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots (please redact any secrets/tokens)
+      render: shell

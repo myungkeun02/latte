@@ -8,11 +8,12 @@
 
 **세션 하나에 작업만 던지세요 — Latte가 알아서 여러 AI 모델로 하위 세션을 나누고, 이종 모델 간 교차 코드 리뷰를 강제하며, 라이브 브라우저·iOS 시뮬레이터 QA까지 끝낸 뒤 Mac과 iPhone으로 보고합니다.**
 
+[![CI](https://github.com/myungkeun02/latte/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/myungkeun02/latte/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/myungkeun02/latte?style=flat-square&color=111111&label=macOS%20%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C)](https://github.com/myungkeun02/latte/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#-apple-네이티브-경험)
-[![Zero Postgres](https://img.shields.io/badge/Daemon-Zero--DB%20Local--First-6366F1.svg?style=flat-square)](#-아키텍처)
 
 **[English](./README.md) · 한국어**
 
@@ -34,7 +35,7 @@ AI 코딩 환경은 금세 수십 개의 터미널 창, 서로 다른 벤더 CLI
 | ⚡ **Latte 통합 관제 타워** | 실행 중인 세션·열린 PR·CI 체크·토큰 한도를 통합 감시하고, 어떤 Diff·PR·세션에서도 `LatteAsk`로 즉시 맥락 질의가 가능하며 Apple 온디바이스 음성 입력을 지원합니다. |
 | 🧪 **자율 브라우저 · iOS 시뮬레이터 QA** | 우측 패널의 **라이브 iOS 시뮬레이터**(`xcrun simctl`)와 **브라우저 프리뷰 + Design Mode**(`aside` CLI / Chromium QA)를 통해 에이전트가 직접 시뮬레이터를 부팅하고 스크린샷·DOM을 검증한 뒤 작업을 마무리합니다. |
 | 🗂️ **익숙한 세션 중심 워크스페이스** | 하위 세션이 작업 중일 때 메인 세션만 상단 `작업 중`에 대표 표출하고 `>` 펼침으로 트리 구조를 확인하는 깔끔한 사이드바, 첨부·생성 이미지 인라인 미리보기, 내장 `FileViewer`, PTY 터미널, Diff 주석기를 제공합니다. |
-| 📱 **Mac + iPhone 어디서나 원격 관제** | 자체 호스팅 가능한 경량 **Cloud Relay + APNs Push 서버**로 Tailscale 없이 QR 스캔 10초 만에 iPhone을 페어링하고, Dynamic Island 실시간 현황과 잠금화면 권한 승인(`DEV_PERM` / `DEV_ASK`)을 지원합니다. |
+| 📱 **Mac + iPhone 원격 관제 (Cloud Relay · Tailscale 선택)** | 설정에서 **Cloud Relay**(Tailscale 없이 QR 10초 연결) 또는 **Tailscale**(Tailnet HTTPS/IP 자동 감지 직접 연결) 중 원하는 방식을 선택해 Dynamic Island 실시간 현황과 잠금화면 권한 승인(`DEV_PERM` / `DEV_ASK`)을 지원합니다. |
 | 🔄 **실시간 최신 모델 탐색 & 안전 CLI 업데이터** | 설치된 CLI의 최신 모델을 동적으로 끌어오고 `claude`, `codex`, `opencode`, `gemini`, `agy`, `aside`의 버전을 확인·업데이트합니다(`curl \| sh` 없이 allowlist `execFile`만 사용). |
 
 ---
@@ -121,7 +122,31 @@ flowchart TB
 
 ---
 
+## ⚖️ 기존 도구(Orca 등)와의 차이
+
+| 비교 | **Latte** | **Orca / Electron 기반 에이전트 IDE** |
+|---|---|---|
+| **앱 아키텍처** | **100% 네이티브 SwiftUI** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, 위젯) | Electron + React + xterm.js (Mac/Win/Linux 크로스플랫폼) |
+| **기본 워크플로우** | **멀티모델 자동 오케스트레이션 + 이종 모델 교차 검수 기본 ON** — 작업 1건만 던지면 알아서 분배·검수 | 사용자가 여러 터미널·워크트리를 직접 관리 |
+| **시각적 QA** | **우측 라이브 iOS 시뮬레이터 + 브라우저/Design Mode** + 에이전트 MCP 도구(`sim_*`, `browser_qa`) | PR / CI 상태 모니터링 중심 |
+| **원격 연결** | **Cloud Relay · Tailscale 듀얼 선택** + 네이티브 iOS 잠금화면 승인 & Dynamic Island | 웹/Expo 컴패니언 |
+| **실전 운영** | **개발 전용 관제 AI**, 5h/7d 구독 한도 자동 대기·폴백, **CLI 안전 자동 업데이터** | 기본 상태 추적 |
+
+---
+
 ## 🚀 빠른 시작
+
+### 방법 A: macOS 원라인 설치 (Apple Silicon · Xcode 불필요)
+
+**macOS 26.1+** 및 **Node.js 22+** (`brew install node`) 환경에서 한 줄로 설치합니다:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/myungkeun02/latte/main/scripts/install.sh | bash
+```
+
+또는 [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest)에서 `Latte-v0.1.0-macOS-arm64.zip`을 직접 받아 `/Applications`로 옮겨 실행하세요.
+
+### 방법 B: 소스에서 직접 빌드
 
 ### 사전 요구사항
 - **Node.js 22+** (내장 `node:sqlite`를 위해 Node 24 권장) 및 **pnpm**

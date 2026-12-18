@@ -8,11 +8,12 @@
 
 **Give one task to one session — Latte automatically fans out across different AI models, enforces cross-vendor code review, runs live Browser & iOS Simulator QA, and reports back to your Mac and iPhone.**
 
+[![CI](https://github.com/myungkeun02/latte/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/myungkeun02/latte/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/myungkeun02/latte?style=flat-square&color=111111&label=macOS%20Download)](https://github.com/myungkeun02/latte/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
 [![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#apple-native-experience)
-[![Zero Postgres](https://img.shields.io/badge/Daemon-Zero--DB%20Local--First-6366F1.svg?style=flat-square)](#architecture)
 
 **English · [한국어](./README.ko.md)**
 
@@ -34,7 +35,7 @@ AI coding workflows today shatter across half a dozen terminals, separate vendor
 | ⚡ **Latte Control Tower** | A dedicated engineering chief-of-staff that monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
 | 🧪 **Autonomous Browser & iOS Simulator QA** | Built-in right-side **Live iOS Simulator** (`xcrun simctl`) and **Browser Preview + Design Mode** (`aside` CLI / Chromium QA) let agents boot simulators, capture screenshots, test live DOM/UI, and verify visually before declaring done. |
 | 🗂️ **Familiar Session-First Workspace** | Clean developer sidebar with **Main-Session Working Rollup** (when subsessions work, the root session rises cleanly to the top; expand `>` to inspect nested worker trees), inline attached & generated image previews, built-in `FileViewer`, PTY terminal, and diff annotator. |
-| 📱 **Mac + iPhone Anywhere (Zero Tailscale)** | Pair your iPhone in 10 seconds via QR code using the self-hostable **Cloud Relay + APNs Push Server** — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
+| 📱 **Mac + iPhone Anywhere (Cloud Relay or Tailscale)** | Choose between **Cloud Relay** (zero-Tailscale 10-second QR pairing via `services/relay-push`) or direct **Tailscale** (auto-detected Tailnet HTTPS/IP) right in Settings — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
 | 🔄 **Live Model Discovery & Safe CLI Updater** | Dynamically probes installed CLIs for their latest models and checks/updates `claude`, `codex`, `opencode`, `gemini`, `agy`, and `aside` safely (allowlisted `execFile` only — never `curl \| sh`). |
 
 ---
@@ -121,7 +122,31 @@ flowchart TB
 
 ---
 
+## ⚖️ How Latte Compares
+
+| | **Latte** | **Orca / Electron Agent IDEs** |
+|---|---|---|
+| **App Stack** | **100% Native SwiftUI** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, Widgets) | Electron + React + xterm.js (cross-platform Mac/Win/Linux) |
+| **Default Workflow** | **Built-in Auto-Orchestrate + Cross-Vendor Review Harness (ON by default)** — give 1 task, auto-delegates across model families & cross-reviews | Manual multi-terminal / worktree orchestration |
+| **Visual QA** | **Right-Side Live iOS Simulator + Browser/Design Mode** with agent MCP tools (`sim_*`, `browser_qa`) | PR / CI status monitoring |
+| **Remote Companion** | **Dual Mode (Cloud Relay OR Tailscale)** + native iOS app with lock-screen approvals & Dynamic Island | Web/Expo companion |
+| **Operations** | Built-in **Dev Control Tower**, 5h/7d rate-limit monitor + auto-fallback, & **safe CLI auto-updater** | Basic status tracking |
+
+---
+
 ## 🚀 Quick Start
+
+### Option A: One-Line macOS Install (Apple Silicon · No Xcode Required)
+
+Requires **macOS 26.1+** and **Node.js 22+** (`brew install node`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/myungkeun02/latte/main/scripts/install.sh | bash
+```
+
+Or download `Latte-v0.1.0-macOS-arm64.zip` directly from [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest) and drag `Latte.app` into `/Applications`.
+
+### Option B: Build from Source
 
 ### Prerequisites
 - **Node.js 22+** (Node 24 recommended for built-in `node:sqlite`) and **pnpm**
