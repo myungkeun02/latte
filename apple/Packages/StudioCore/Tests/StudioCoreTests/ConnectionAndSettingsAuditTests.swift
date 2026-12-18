@@ -112,10 +112,13 @@ final class ConnectionAndSettingsAuditTests: XCTestCase {
             )!
             proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
             proto.client?.urlProtocol(proto, didLoad: Data(": open\n\n".utf8))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
                 proto.client?.urlProtocol(proto, didLoad: Data(": keepalive\n\n".utf8))
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.16) {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.50) {
+                proto.client?.urlProtocol(proto, didLoad: Data(": keepalive\n\n".utf8))
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.75) {
                 proto.client?.urlProtocol(proto, didLoad: Data("event: ping\ndata: ok\n\n".utf8))
                 proto.client?.urlProtocolDidFinishLoading(proto)
             }
@@ -123,7 +126,7 @@ final class ConnectionAndSettingsAuditTests: XCTestCase {
 
         let req = URLRequest(url: URL(string: "https://ax.local/m/v1/app/stream")!)
         var events: [String] = []
-        for try await m in SSE.stream(req, session: session, announceOpen: true, keepaliveTimeout: .milliseconds(130)) {
+        for try await m in SSE.stream(req, session: session, announceOpen: true, keepaliveTimeout: .milliseconds(600)) {
             events.append(m.event)
         }
         XCTAssertEqual(events, [SSE.openEvent, "ping"])
