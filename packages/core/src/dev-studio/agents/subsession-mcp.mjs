@@ -305,10 +305,48 @@ const BROWSER_QA = {
   },
 };
 
+const GENERATE_IMAGE = {
+  name: 'generate_image',
+  description: [
+    'Generate or edit high-quality images, app icons, logos, banners, or UI illustrations using Nano Banana 3 (Gemini image generation).',
+    'Automatically saves the generated image to disk and returns the saved file path and Markdown image tag (`![...](path)`) so Latte renders it inline.',
+    'Whenever the user requests an image, logo, icon, mascot, or illustration, call this tool directly instead of returning plain text or crude SVG placeholders.',
+  ].join(' '),
+  inputSchema: {
+    type: 'object',
+    properties: {
+      prompt: {
+        type: 'string',
+        description: 'Detailed visual prompt describing the image or logo to generate or edit.',
+      },
+      aspectRatio: {
+        type: 'string',
+        enum: ['1:1', '16:9', '9:16', '4:3', '3:4'],
+        description: 'Optional aspect ratio (default "1:1" for logos/icons, "16:9" for banners/hero images).',
+      },
+      outputPath: {
+        type: 'string',
+        description: 'Optional output PNG file path inside the workspace (omit to save under Latte managed generated images directory).',
+      },
+      referenceImagePaths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional list of up to 4 existing local image paths inside the workspace to edit or use as style references.',
+      },
+      model: {
+        type: 'string',
+        description: 'Optional image model override (defaults to Nano Banana 3: "gemini-nano-banana-3").',
+      },
+    },
+    required: ['prompt'],
+    additionalProperties: false,
+  },
+};
+
 const TOOLS = [
   TOOL, CONSULT, ORCHESTRATE_PLAN, WORKER_STATUS, WORKER_READ, WORKER_SEND,
   REPORT_STATUS, ASK_OWNER, BROWSER_SHOW, CLEANUP_CHILDREN, WAIT_FOR_CI,
-  SIM_STATUS, SIM_BOOT, SIM_SCREENSHOT, SIM_OPEN_URL, BROWSER_QA,
+  SIM_STATUS, SIM_BOOT, SIM_SCREENSHOT, SIM_OPEN_URL, BROWSER_QA, GENERATE_IMAGE,
 ];
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);

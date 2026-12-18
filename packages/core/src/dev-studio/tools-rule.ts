@@ -136,9 +136,13 @@ export function asideBrowserRule(present: boolean): string {
   return present ? ASIDE_BROWSER_RULE : '';
 }
 
-/** One-line prompt rule listing the installed operator CLIs, or `''` when none are installed. */
+export const NANO_BANANA_IMAGE_RULE =
+  '이미지·로고·앱 아이콘·배너·일러스트 생성/편집 요청을 받으면 자동으로 내장 `generate_image` MCP 도구(Nano Banana 3)를 호출해 이미지를 만들고, 반환된 경로를 Markdown 이미지(`![설명](경로)`)로 포함해 화면에 바로 표시하세요.';
+
+/** One-line prompt rule listing the installed operator CLIs and built-in image generation capability. */
 export function toolsRule(clis: readonly KnownCli[]): string {
-  if (!clis.length) return '';
-  const list = clis.map((c) => `${c.bin} (${c.label})`).join(', ');
-  return `(Installed CLIs on this machine: ${list}. Use them instead of web consoles when the task needs them. If one is not logged in, say so and continue without it; never ask for or paste credentials. Anything that changes production (deploys, DNS, deleting, sending mail or messages) needs the owner's go-ahead unless the task already asked for it.)`;
+  const cliLine = clis.length
+    ? `(Installed CLIs on this machine: ${clis.map((c) => `${c.bin} (${c.label})`).join(', ')}. Use them instead of web consoles when the task needs them. If one is not logged in, say so and continue without it; never ask for or paste credentials. Anything that changes production (deploys, DNS, deleting, sending mail or messages) needs the owner's go-ahead unless the task already asked for it.)`
+    : '';
+  return [cliLine, NANO_BANANA_IMAGE_RULE].filter(Boolean).join('\n');
 }

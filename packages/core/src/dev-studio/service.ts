@@ -302,6 +302,8 @@ export interface LocalDevOptions {
   stallThresholdMs?: number;
   stallRenotifyMs?: number;
   stallCheckIntervalMs?: number;
+  /** Optional resolver returning the configured Nano Banana 3 / Gemini API key and default image model. */
+  resolveImageConfig?: () => Promise<{ apiKey?: string; model?: string }>;
   /** Live turn silence timeout (default 20 min; tests set it above the watchdog window). */
   runTimeoutMs?: number;
 }
@@ -399,6 +401,7 @@ export class LocalDevService implements DevBackend {
       ...(o.stallRenotifyMs !== undefined ? { stallRenotifyMs: o.stallRenotifyMs } : {}),
       ...(o.stallCheckIntervalMs !== undefined ? { stallCheckIntervalMs: o.stallCheckIntervalMs } : {}),
       ...(o.runTimeoutMs !== undefined ? { runTimeoutMs: o.runTimeoutMs } : {}),
+      ...(o.resolveImageConfig ? { resolveImageConfig: o.resolveImageConfig } : {}),
     });
     this.fanout = new FanoutDesk(
       this.runner,
@@ -1078,10 +1081,11 @@ export class LocalDevService implements DevBackend {
           ...(repoPath ? { repoPath } : {}),
         });
         await audit('devstudio.queue', sessionId, { op: 'add', id: item.id });
-        return { queued: item, queue, session: await detailOf(sessionId) };
+        // Fast summary return: avoids blocking on gitSnapshot/subagents/3x disk reloads while the active turn is streaming.
+        return { queued: item, queue, session: await this.summaryOf(sessionId) };
       };
-      // the agent is busy (or the owner asked for the queue): the message waits on the server instead of being lost
-      if (b.queue === true || r.isRunning(sessionId)) return queueIt();
+      // the agent is busy (active, draining, or live CLI turn unwinding) or the owner asked for the queue: wait on server
+      if (b.queue === true || r.isBusy(sessionId)) return queueIt();
       try {
         await r.send({
           sessionId, prompt, targets, mode: b.mode === 'relay' ? 'relay' : 'each', images: strList(b.images),
@@ -1092,7 +1096,8 @@ export class LocalDevService implements DevBackend {
         throw e;
       }
       await audit('devstudio.send', sessionId, { targets, mode: b.mode === 'relay' ? 'relay' : 'each' });
-      return { session: await detailOf(sessionId) };
+      // Skip blocking gitSnapshot/subagents on send; SSE + diff tab update git state asynchronously.
+      return { session: await this.detail(sessionId, { peek: true, limit: 30 }) };
     }
 
     if (action === 'invite' || action === 'uninvite') {

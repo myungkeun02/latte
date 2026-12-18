@@ -83,6 +83,18 @@ export {
   type SimulatorActionResult,
 } from './dev-studio/simulator.js';
 export {
+  DEFAULT_IMAGE_MODEL,
+  FALLBACK_IMAGE_MODELS,
+  VALID_ASPECT_RATIOS,
+  resolveConfinedImagePath,
+  resolveImageApiKey,
+  buildModelChain,
+  generateNanoBananaImage,
+  type ImageGenInput,
+  type ImageGenOptions,
+  type ImageGenResult,
+} from './dev-studio/image-gen.js';
+export {
   validateBrowserQaUrl,
   detectBrowserEngines,
   extractHtmlTitle,

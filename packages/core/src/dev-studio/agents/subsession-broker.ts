@@ -42,7 +42,9 @@ export const WAIT_FOR_CI_TOOL = 'wait_for_ci';
 export const SIMULATOR_TOOLS = ['sim_status', 'sim_boot', 'sim_screenshot', 'sim_open_url'] as const;
 /** Built-in autonomous Chromium / aside browser QA tool (MCP-only). */
 export const BROWSER_QA_TOOL = 'browser_qa';
-/** Our tools: answered by the runner (the owner's card, consultant, orchestration desk, browser-live, CI wake, simulator, or browser QA), so the CLI needs no permission prompt. */
+/** Built-in Nano Banana 3 image & logo generation tool (MCP-only). */
+export const GENERATE_IMAGE_TOOL = 'generate_image';
+/** Our tools: answered by the runner (the owner's card, consultant, orchestration desk, browser-live, CI wake, simulator, browser QA, or Nano Banana 3 image generation), so the CLI needs no permission prompt. */
 export const AX_TOOLS: readonly string[] = [
   SUBSESSION_TOOL,
   CONSULT_TOOL,
@@ -54,6 +56,7 @@ export const AX_TOOLS: readonly string[] = [
   WAIT_FOR_CI_TOOL,
   ...SIMULATOR_TOOLS,
   BROWSER_QA_TOOL,
+  GENERATE_IMAGE_TOOL,
 ];
 /** Tools allowed for restricted shell tokens (confined/bot/ask sessions): status/read/report only. */
 export const CLI_RESTRICTED_TOOLS: readonly string[] = [REPORT_STATUS_TOOL, 'worker_status', 'worker_read'];

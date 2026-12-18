@@ -973,6 +973,10 @@ export interface DaemonSettings {
   notifyChat: boolean;
   notifyApprovals: boolean;
   notifySessionDone: boolean;
+  /** Write-only Gemini API key for Nano Banana 3 image generation (persisted in mode 0600 settings.json, never echoed back by API). */
+  geminiApiKey?: string;
+  /** Default image generation model (defaults to `gemini-nano-banana-3`). */
+  imageModel?: string;
 }
 
 export interface DaemonSettingsStoreOptions {
@@ -1074,6 +1078,42 @@ export function validateAndApplySettingsPatch(
     }
   }
 
+  if (patch.geminiApiKey !== undefined) {
+    if (patch.geminiApiKey === null) {
+      delete next.geminiApiKey;
+    } else if (typeof patch.geminiApiKey === 'string') {
+      const trimmed = patch.geminiApiKey.trim();
+      if (!trimmed) {
+        delete next.geminiApiKey;
+      } else {
+        if (trimmed.length > 256 || /[\s\0]/.test(trimmed)) {
+          throw new DaemonHttpError(400, 'invalid_settings', 'geminiApiKey contains invalid characters or exceeds 256 chars.');
+        }
+        next.geminiApiKey = trimmed;
+      }
+    } else {
+      throw new DaemonHttpError(400, 'invalid_settings', 'geminiApiKey must be a string or null.');
+    }
+  }
+
+  if (patch.imageModel !== undefined) {
+    if (patch.imageModel === null) {
+      delete next.imageModel;
+    } else if (typeof patch.imageModel === 'string') {
+      const trimmed = patch.imageModel.trim();
+      if (!trimmed) {
+        delete next.imageModel;
+      } else {
+        if (!/^[a-zA-Z0-9._-]{2,80}$/.test(trimmed)) {
+          throw new DaemonHttpError(400, 'invalid_settings', 'imageModel contains invalid characters.');
+        }
+        next.imageModel = trimmed;
+      }
+    } else {
+      throw new DaemonHttpError(400, 'invalid_settings', 'imageModel must be a string or null.');
+    }
+  }
+
   return next;
 }
 
@@ -1129,6 +1169,15 @@ export class DaemonSettingsStore {
         ? 'relay'
         : 'local';
 
+    const geminiApiKey =
+      typeof raw.geminiApiKey === 'string' && raw.geminiApiKey.trim() && raw.geminiApiKey.trim().length <= 256 && !/[\s\0]/.test(raw.geminiApiKey.trim())
+        ? raw.geminiApiKey.trim()
+        : undefined;
+    const imageModel =
+      typeof raw.imageModel === 'string' && /^[a-zA-Z0-9._-]{2,80}$/.test(raw.imageModel.trim())
+        ? raw.imageModel.trim()
+        : undefined;
+
     return {
       connectionMode,
       ...(relayUrl ? { relayUrl } : {}),
@@ -1143,6 +1192,8 @@ export class DaemonSettingsStore {
         typeof raw.notifyApprovals === 'boolean' ? raw.notifyApprovals : base.notifyApprovals,
       notifySessionDone:
         typeof raw.notifySessionDone === 'boolean' ? raw.notifySessionDone : base.notifySessionDone,
+      ...(geminiApiKey ? { geminiApiKey } : {}),
+      ...(imageModel ? { imageModel } : {}),
     };
   }
 

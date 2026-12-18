@@ -1653,9 +1653,11 @@ public final class DevStore {
         let localId = "local-\(UUID().uuidString)"
         sentNonce[id, default: 0] += 1
         let previousStatus = details[id]?.status
-        // The agent is busy: the server queues the message (like Claude desktop), so show it in the queue at once.
+        // The agent is busy: the server queues the message (like Claude desktop), so show it in the queue at once
+        // and explicitly signal `queue: true` so brief server transitions never race with the active turn.
         let busy = details[id]?.isActivelyBusy() == true && collab == nil
         if busy {
+            body["queue"] = .bool(true)
             let q = (details[id]?.queue ?? []) + [DevQueuedMessage(id: localId, text: prompt, images: images.isEmpty ? nil : images, targets: targets.isEmpty ? nil : targets, mode: mode)]
             setQueue(id, q)
         } else {

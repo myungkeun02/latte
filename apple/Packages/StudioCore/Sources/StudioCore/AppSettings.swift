@@ -140,6 +140,9 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
     public var defaultWorktree: Bool
     public var workspaceRoot: String?
     public var notifications: NotificationSettingsPayload
+    public var hasGeminiApiKey: Bool
+    public var geminiApiKeySource: String
+    public var imageModel: String
 
     public init(
         connectionMode: RemoteConnectionMode = .relay,
@@ -155,7 +158,10 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         defaultAutoOrchestrate: Bool = true,
         defaultWorktree: Bool = true,
         workspaceRoot: String? = nil,
-        notifications: NotificationSettingsPayload = NotificationSettingsPayload()
+        notifications: NotificationSettingsPayload = NotificationSettingsPayload(),
+        hasGeminiApiKey: Bool = false,
+        geminiApiKeySource: String = "none",
+        imageModel: String = "gemini-nano-banana-3"
     ) {
         self.connectionMode = connectionMode
         self.rawConnectionMode = rawConnectionMode
@@ -171,6 +177,9 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         self.defaultWorktree = defaultWorktree
         self.workspaceRoot = workspaceRoot
         self.notifications = notifications
+        self.hasGeminiApiKey = hasGeminiApiKey
+        self.geminiApiKeySource = geminiApiKeySource
+        self.imageModel = imageModel
     }
 
     private struct NestedSettings: Decodable {
@@ -186,6 +195,9 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         var notifyApprovals: Bool?
         var notifyCards: Bool?
         var notifySessionDone: Bool?
+        var hasGeminiApiKey: Bool?
+        var geminiApiKeySource: String?
+        var imageModel: String?
     }
 
     private struct RelayStatusObj: Decodable {
@@ -210,6 +222,7 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         case tailscaleUrl, tailscale, localUrl
         case defaultAutoOrchestrate, defaultWorktree, workspaceRoot
         case notifications, notifyChat, notifyApprovals, notifyCards, notifySessionDone
+        case hasGeminiApiKey, geminiApiKeySource, imageModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -257,6 +270,15 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
             ?? true
         workspaceRoot = nested?.workspaceRoot
             ?? (try? c.decodeIfPresent(String.self, forKey: .workspaceRoot))
+        hasGeminiApiKey = nested?.hasGeminiApiKey
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .hasGeminiApiKey))
+            ?? false
+        geminiApiKeySource = nested?.geminiApiKeySource
+            ?? (try? c.decodeIfPresent(String.self, forKey: .geminiApiKeySource))
+            ?? "none"
+        imageModel = nested?.imageModel
+            ?? (try? c.decodeIfPresent(String.self, forKey: .imageModel))
+            ?? "gemini-nano-banana-3"
 
         if let n = nested?.notifications ?? (try? c.decodeIfPresent(NotificationSettingsPayload.self, forKey: .notifications)) {
             notifications = n

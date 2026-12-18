@@ -19,10 +19,11 @@ import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ASK_OWNER_TOOL, BROWSER_QA_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SIMULATOR_TOOLS, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec } from './agents/subsession-broker.js';
+import { ASK_OWNER_TOOL, BROWSER_QA_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, GENERATE_IMAGE_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SIMULATOR_TOOLS, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec } from './agents/subsession-broker.js';
 import { insideWorkspace, isSecretPath } from './agents/policy.js';
 import { runBrowserQa } from './browser-qa.js';
 import { detectCiWaitsFromText, parseGithubRepoSlug, parsePrInput } from './ci-wake.js';
+import { generateNanoBananaImage } from './image-gen.js';
 import { bootSimulator, captureSimulatorScreenshot, listSimulators, openSimulatorUrl } from './simulator.js';
 import type { DevRunner } from './runner.js';
 import { gitCmd, loadStudioSession, studioSessionsDir } from './scanner.js';
@@ -403,6 +404,7 @@ export class SubsessionDesk {
       if (tool === WAIT_FOR_CI_TOOL) return this.waitForCi(sessionId, args);
       if ((SIMULATOR_TOOLS as readonly string[]).includes(tool)) return this.handleSimulatorTool(sessionId, tool, args);
       if (tool === BROWSER_QA_TOOL) return this.browserQa(sessionId, args);
+      if (tool === GENERATE_IMAGE_TOOL) return this.generateImageTool(sessionId, args);
       if ((ORCHESTRATE_TOOLS as readonly string[]).includes(tool)) return this.runner.orchestration.handleTool(sessionId, tool, args);
       return this.propose(sessionId, args, signal);
     });
@@ -844,6 +846,53 @@ export class SubsessionDesk {
       ...(res.summary ? [`Summary: ${res.summary}`] : []),
     ];
     return parts.join('\n');
+  }
+
+  /** Built-in Nano Banana 3 image & logo generation MCP tool (`generate_image`). */
+  async generateImageTool(sessionId: string, args: Record<string, unknown>): Promise<string> {
+    const prompt = str(args.prompt).trim();
+    if (!prompt) throw new Error('"prompt" is required.');
+    const aspectRatio = str(args.aspectRatio).trim() || undefined;
+    const outputPath = str(args.outputPath).trim() || undefined;
+    const model = str(args.model).trim() || undefined;
+    const referenceImagePaths = Array.isArray(args.referenceImagePaths)
+      ? args.referenceImagePaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : undefined;
+
+    const loaded = await this.runner.load(sessionId).catch(() => null);
+    const workspaceRoot = loaded?.summary.repoPath || undefined;
+    const outputDir = path.join(this.runner.deps.axHome, 'dev-studio', 'generated');
+    const allowedRoots = [
+      outputDir,
+      path.join(this.runner.deps.axHome, 'dev-studio'),
+      ...(workspaceRoot ? [workspaceRoot] : []),
+    ];
+
+    const cfg = await this.runner.deps.resolveImageConfig?.().catch(() => ({} as { apiKey?: string; model?: string })) ?? {};
+    const res = await generateNanoBananaImage(
+      {
+        prompt,
+        ...(aspectRatio ? { aspectRatio } : {}),
+        ...(outputPath ? { outputPath } : {}),
+        ...(referenceImagePaths?.length ? { referenceImagePaths } : {}),
+        ...(model ? { model } : {}),
+      },
+      {
+        apiKey: cfg.apiKey,
+        defaultModel: cfg.model,
+        outputDir,
+        allowedRoots,
+        workspaceRoot,
+      },
+    );
+    if (!res.ok) throw new Error(res.error ?? 'Nano Banana 3 이미지 생성에 실패했어요.');
+    return [
+      `Generated image with Nano Banana 3 (${res.model ?? 'gemini-nano-banana-3'}):`,
+      `Path: ${res.path}`,
+      `MIME: ${res.mimeType ?? 'image/png'} (${res.bytes ?? 0} bytes)`,
+      ...(res.caption ? [`Caption: ${res.caption}`] : []),
+      `Include this Markdown in your response so Latte renders the image inline:\n${res.markdown}`,
+    ].join('\n');
   }
 
   /** `cleanup_children` MCP tool: archive this coordinator's finished children via the hub's shared rules. */

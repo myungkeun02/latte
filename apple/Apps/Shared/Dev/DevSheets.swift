@@ -113,6 +113,9 @@ struct NewSessionSheet: View {
                 }
                 Section("첫 지시") {
                     TextField("무엇을 할까요?", text: $prompt, axis: .vertical).lineLimit(3...10)
+                        .composerClipboardPaste(isFocused: { true }) { pasted, _ in
+                            if !pasted.isEmpty { files.append(contentsOf: pasted) }
+                        }
                     AttachmentTray(files: $files)
                     AttachMenu(files: $files)
                     if !(fanoutMode && models.count > 1) {

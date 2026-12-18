@@ -1065,6 +1065,7 @@ private struct ModelsAndCLISettingsCategoryView: View {
     var onPatch: ([String: JSONValue]) async -> Bool
 
     @State private var refreshingModels = false
+    @State private var geminiKeyDraft = ""
 
     private var featuredModels: [DevModel] {
         // Pick up to 6 distinct models prioritizing different vendors for multi-model team preview.
@@ -1084,6 +1085,64 @@ private struct ModelsAndCLISettingsCategoryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             CliUpdatesSection()
+
+            SettingsGlassCard {
+                HStack(spacing: 8) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.title3)
+                        .foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("이미지 · 로고 자동 생성 (Nano Banana 3)").font(.headline)
+                        Text("이미지·로고·아이콘 생성 요청 시 에이전트가 자동으로 Nano Banana 3(\(settings.imageModel))를 호출해 인라인 렌더링해요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Pill(
+                        text: settings.hasGeminiApiKey ? "사용 가능" : "API 키 필요",
+                        symbol: settings.hasGeminiApiKey ? "checkmark.circle.fill" : "key.fill",
+                        tint: settings.hasGeminiApiKey ? .green : .orange
+                    )
+                }
+
+                Divider().opacity(0.5)
+
+                HStack(spacing: 8) {
+                    SecureField(
+                        settings.hasGeminiApiKey
+                            ? "새 Gemini API 키로 교체 (저장됨: \(settings.geminiApiKeySource == "env" ? "환경 변수" : "로컬 설정"))"
+                            : "Gemini API 키 입력 (GEMINI_API_KEY)",
+                        text: $geminiKeyDraft
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout.monospaced())
+
+                    Button("저장") {
+                        let trimmed = geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        Task {
+                            if await onPatch(["geminiApiKey": .string(trimmed)]) {
+                                geminiKeyDraft = ""
+                            }
+                        }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(saving || geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if settings.geminiApiKeySource == "settings" {
+                        Button("삭제", role: .destructive) {
+                            Task { _ = await onPatch(["geminiApiKey": .null]) }
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(saving)
+                    }
+                }
+                Text("키는 ~/.ax-devstudio/settings.json (권한 0600)에만 안전하게 보관되며 응답으로 노출되지 않아요.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
 
             SettingsGlassCard {
                 HStack(spacing: 8) {

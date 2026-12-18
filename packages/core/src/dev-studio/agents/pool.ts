@@ -128,6 +128,11 @@ export class AgentPool {
     return this.entries.filter((e) => e.owner === owner && e.conn.alive).reduce((n, e) => n + (e.conn.pendingTasks ?? 0), 0);
   }
 
+  /** True when any live process owned by `owner` is currently executing a turn (owner or agent-started self-turn). */
+  hasBusy(owner: string): boolean {
+    return this.entries.some((e) => e.owner === owner && e.conn.alive && e.conn.busy);
+  }
+
   get size(): number { return this.entries.length; }
 
   private same(e: Entry, owner: string, spec: AgentSpec): boolean {
@@ -157,6 +162,12 @@ export class AgentPool {
         if (!hit.stale && !hit.retiring && hit.conn.alive && !hit.conn.busy && this.entries.includes(hit)) {
           return { conn: hit.conn, reused: true };
         }
+      }
+      // Never retire a busy connection for the same resumeId and spawn a concurrent second CLI process on it:
+      // two processes resuming the same CLI conversation race on the transcript and drop the session.
+      const busySame = this.entries.find((e) => e.owner === owner && refOf(e) === spec.resumeId && e.conn.vendor === spec.model.vendor && !!e.conn.spec.chatOnly === !!spec.chatOnly && e.conn.alive && e.conn.busy);
+      if (busySame) {
+        throw Object.assign(new Error('busy'), { status: 409, code: 'busy', easy: '이 세션은 이미 실행 중이에요. 대기열에 넣어 차례로 실행할게요.' });
       }
       // the same conversation kept with other settings (mode / effort changed): its memory would go stale, close it.
       // Keep `chatOnly` (single-shot review/consult) entries separate from normal agent entries so interleaved

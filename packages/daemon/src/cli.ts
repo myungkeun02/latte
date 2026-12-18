@@ -265,6 +265,13 @@ export function createCli(): Command {
         onRateLimit: (r) => telemetry.recordRateLimit(r),
         onTurnUsage: (ev) => telemetry.recordLlmCall(ev),
         archivedSessions: async () => new Set((await devOrg.read()).archived),
+        resolveImageConfig: async () => {
+          const s = await settings.read();
+          return {
+            ...(s.geminiApiKey ? { apiKey: s.geminiApiKey } : {}),
+            ...(s.imageModel ? { model: s.imageModel } : {}),
+          };
+        },
       });
 
       const hub = new DevHub({

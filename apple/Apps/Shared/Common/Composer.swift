@@ -29,7 +29,7 @@ struct AttachMenu: View {
             Button("카메라", systemImage: "camera") { showCamera = true }
             #endif
             Button("파일", systemImage: "doc") { showFiles = true }
-            Button("클립보드 이미지 붙여넣기", systemImage: "doc.on.clipboard") { pasteImage() }
+            Button("클립보드 이미지·파일 붙여넣기", systemImage: "doc.on.clipboard") { pasteImage() }
         } label: {
             Image(systemName: "plus").font(.title3.weight(.semibold)).frame(width: 36, height: 36)
         }
@@ -81,7 +81,10 @@ struct AttachMenu: View {
         #if os(iOS)
         if let img = UIPasteboard.general.image, let jpeg = img.jpegData() { files.append(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
         #else
-        if let img = NSImage(pasteboard: .general), let jpeg = img.jpegData() { files.append(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
+        if let pasted = OutgoingFile.fromPasteboard(.general) {
+            if !pasted.files.isEmpty { files.append(contentsOf: pasted.files) }
+            if pasted.skipped > 0 { onSkipped?(pasted.skipped) }
+        }
         #endif
     }
 }
@@ -108,6 +111,45 @@ extension OutgoingFile {
     }
 
     #if os(macOS)
+    /// Reads Finder-copied file URLs or clipboard image data from `NSPasteboard`.
+    /// Returns `nil` when the clipboard holds plain text only (so normal text paste stays native).
+    static func fromPasteboard(_ pasteboard: NSPasteboard = .general) -> (files: [OutgoingFile], skipped: Int)? {
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            var added: [OutgoingFile] = []
+            var skipped = 0
+            for url in urls {
+                if let f = OutgoingFile.from(url: url) { added.append(f) }
+                else { skipped += 1 }
+            }
+            return (added, skipped)
+        }
+
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            .tiff,
+            NSPasteboard.PasteboardType(UTType.jpeg.identifier),
+            NSPasteboard.PasteboardType(UTType.webP.identifier),
+            NSPasteboard.PasteboardType(UTType.heic.identifier),
+        ]
+        guard pasteboard.availableType(from: imageTypes) != nil else { return nil }
+
+        let stamp = Int(Date().timeIntervalSince1970)
+        if let pngData = pasteboard.data(forType: .png),
+           pngData.count <= 12_000_000,
+           let img = PlatformImage(data: pngData) {
+            return ([OutgoingFile(data: pngData, name: "paste-\(stamp).png", contentType: "image/png", thumbnail: img)], 0)
+        }
+        if let img = NSImage(pasteboard: pasteboard),
+           let jpeg = img.jpegData(),
+           jpeg.count <= 12_000_000 {
+            return ([OutgoingFile(data: jpeg, name: "paste-\(stamp).jpg", contentType: "image/jpeg", thumbnail: img)], 0)
+        }
+        return ([], 1)
+    }
+
     /// Loads pasted images or file URLs from `NSItemProvider`s on macOS.
     static func loadFromPaste(_ providers: [NSItemProvider], onLoaded: @escaping @MainActor (OutgoingFile) -> Void) {
         for p in providers {
@@ -378,6 +420,10 @@ struct Composer: View {
                         #if os(macOS)
                         .textFieldStyle(.plain)
                         .composerReturnKey(send: submit)
+                        .composerClipboardPaste(isFocused: { focused }) { pasted, skipped in
+                            if !pasted.isEmpty { files.append(contentsOf: pasted) }
+                            if skipped > 0 { showDropSkipped(skipped) }
+                        }
                         .onPasteCommand(of: [.fileURL, .png, .tiff, .jpeg]) { providers in
                             OutgoingFile.loadFromPaste(providers) { f in files.append(f) }
                         }
@@ -411,7 +457,7 @@ struct Composer: View {
                 Text("·").opacity(0.5)
                 Text("⌘↩ 줄바꿈")
                 Text("·").opacity(0.5)
-                Text("⌘V 이미지·파일 첨부")
+                Text("⌘V / ⌃V 이미지·파일 첨부")
                 Spacer(minLength: 0)
             }
             .font(.caption2)

@@ -316,8 +316,19 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       ? (relayStatus.publicUrl ?? relayStatus.relayUrl)
       : settings.relayUrl;
     const localUrl = detectLocalLanUrl(bindHost, boundPort);
+    // Strip raw geminiApiKey before sending to clients; expose status + model only.
+    const { geminiApiKey: savedKey, ...publicSettings } = settings;
+    const hasEnvKey = Boolean(
+      process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || process.env.NANOBANANA_API_KEY?.trim(),
+    );
+    const hasSavedKey = Boolean(savedKey?.trim());
     return {
-      settings,
+      settings: {
+        ...publicSettings,
+        hasGeminiApiKey: hasSavedKey || hasEnvKey,
+        geminiApiKeySource: hasSavedKey ? 'settings' : hasEnvKey ? 'env' : 'none',
+        imageModel: settings.imageModel ?? 'gemini-nano-banana-3',
+      },
       connection: {
         mode: settings.connectionMode,
         relay: {
@@ -1118,9 +1129,14 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         return sendJson(res, 400, { ok: false, error: 'absolute_path_required' });
       }
       const absPath = path.resolve(expanded);
+      const studioDataDir = path.dirname(opts.devices.file);
       const file = await safeReadRepoFile(path.dirname(absPath), path.basename(absPath), {
         userHome,
-        extraRoots: opts.extraRoots,
+        extraRoots: [
+          ...(opts.extraRoots ?? []),
+          path.join(studioDataDir, 'dev-studio', 'generated'),
+          path.join(studioDataDir, 'dev-studio', 'screenshots'),
+        ],
         maxBytes: FILE_VIEWER_MAX_BYTES,
       });
       res.writeHead(200, {

@@ -409,6 +409,8 @@ const BRANCH_RE = /^[A-Za-z0-9._/-]{1,100}$/;
 
 export interface RunnerDeps {
   axHome: string;
+  /** Optional resolver returning the configured Nano Banana 3 / Gemini API key and default image model. */
+  resolveImageConfig?: () => Promise<{ apiKey?: string; model?: string }>;
   /** How often running turns are written to the restart journal (default 3 s). */
   journalFlushMs?: number;
   userHome?: string;
@@ -510,6 +512,8 @@ export interface ActiveRun {
   selfSide?: Set<{ turn: DevTurn; cwd: string; promote: (run: ActiveRun) => void }>;
   /** The run is a turn the agent started on its own (no owner message): see `openSelfTurn`. */
   self?: boolean;
+  /** True when the turn was cleanly yielded for an urgent queued steering message ("바로 실행"). */
+  steering?: boolean;
   /** Review turn id currently being applied by `applyReview` (used to deduplicate concurrent/double-tapped requests). */
   reviewTurnId?: string;
   /** Orchestration task reference associated with this running turn (keeps queued/reused child completions exact). */
@@ -748,14 +752,19 @@ export class DevRunner {
     return this.active.has(sessionId);
   }
 
+  /** True while the session holds an active run, is draining a queued turn, or still has a live busy agent process. */
+  isBusy(sessionId: string): boolean {
+    return this.active.has(sessionId) || this.draining.has(sessionId) || (this.agents?.hasBusy(sessionId) ?? false);
+  }
+
   async idle(): Promise<void> {
     while (this.pending.size) await Promise.allSettled([...this.pending]);
   }
 
-  stop(sessionId: string): boolean {
+  stop(sessionId: string, reason?: 'steering'): boolean {
     const run = this.active.get(sessionId);
     if (!run) return false;
-    run.controller.abort();
+    run.controller.abort(reason);
     return true;
   }
 
@@ -1148,7 +1157,7 @@ export class DevRunner {
       if (q.length >= QUEUE_MAX) throw Object.assign(new Error('queue_full'), { status: 409, code: 'queue_full', easy: `대기 메시지는 ${QUEUE_MAX}개까지예요.` });
       q.push(item);
     });
-    if (!this.isRunning(sessionId)) this.track(this.drain(sessionId));
+    if (!this.isBusy(sessionId)) this.track(this.drain(sessionId));
     return { item, queue };
   }
 
@@ -1198,7 +1207,9 @@ export class DevRunner {
     });
     // an explicit run overrides an earlier stop's hold
     this.paused.delete(sessionId);
-    const interrupted = this.stop(sessionId);
+    const activeRun = this.active.get(sessionId);
+    if (activeRun) activeRun.steering = true;
+    const interrupted = this.stop(sessionId, 'steering');
     if (!interrupted) this.track(this.drain(sessionId));
     return { queue, interrupted };
   }
@@ -2219,13 +2230,14 @@ export class DevRunner {
   private async finishSelfTurn(sessionId: string, turn: DevTurn, r: AgentTurnResult, o: { own?: ActiveRun; signal: AbortSignal; errorText: string; resultText: string; started: number; cwd: string; readOnly: boolean }): Promise<void> {
     try {
       const aborted = o.signal.aborted || (r.cancelled === true && !o.errorText);
+      const steering = aborted && (o.signal.reason === 'steering' || o.own?.steering === true);
       const ok = r.ok && !o.errorText;
       shiftToolsForTrim(turn);
       let text = turn.text.trim() || (r.text ?? o.resultText).trim();
-      if (!ok) text = failText(aborted ? '사용자가 실행을 중지했어요.' : (o.errorText || r.error || '').slice(0, 1200), text);
-      turn.text = text || '작업을 마쳤어요.';
-      turn.status = ok ? 'done' : 'error';
-      if (!ok && aborted) turn.aborted = true;
+      if (!ok && !steering) text = failText(aborted ? '사용자가 실행을 중지했어요.' : (o.errorText || r.error || '').slice(0, 1200), text);
+      turn.text = text || (steering ? '새 메시지로 전환했어요.' : '작업을 마쳤어요.');
+      turn.status = ok || steering ? 'done' : 'error';
+      if (!ok && aborted && !steering) turn.aborted = true;
       turn.at = new Date().toISOString();
       turn.usage = { ...(turn.usage ?? {}), durationMs: turn.usage?.durationMs ?? Date.now() - o.started };
       for (const t of turn.tools ?? []) if (t.status === 'running') t.status = ok ? 'done' : 'error';
@@ -2458,10 +2470,11 @@ export class DevRunner {
           }
         }
       }
+      const isSteeringAbort = () => opts.controller.signal.reason === 'steering' || run?.steering === true;
       if (live && opts.controller.signal.aborted) {
         // stopped while the process was starting: send nothing
         aborted = true;
-        turn.text = fail('사용자가 실행을 중지했어요.', turn.text.trim());
+        if (!isSteeringAbort()) turn.text = fail('사용자가 실행을 중지했어요.', turn.text.trim());
         if (opts.mirrored) this.agents?.discard(live.conn);
       } else if (live) {
         const conn = live.conn;
@@ -2471,7 +2484,7 @@ export class DevRunner {
         const policy = await this.policyFor(sessionId, opts.repoPath);
         if (signal.aborted) {
           aborted = true;
-          turn.text = fail('사용자가 실행을 중지했어요.', turn.text.trim());
+          if (!isSteeringAbort()) turn.text = fail('사용자가 실행을 중지했어요.', turn.text.trim());
           if (opts.mirrored) this.agents?.discard(conn);
           break;
         }
@@ -2527,11 +2540,12 @@ export class DevRunner {
           else if (forkSession) this.agents?.discard(conn);
           if (res.text) resultText = res.text;
           aborted = signal.aborted || (res.cancelled === true && !errorText);
+          const steering = aborted && isSteeringAbort();
           ok = res.ok && !errorText;
           shiftToolsForTrim(turn);
           let text = turn.text.trim() || resultText.trim();
-          if (!ok) text = fail(aborted ? '사용자가 실행을 중지했어요.' : (errorText || res.error || '').slice(0, 1200), text);
-          turn.text = text || '작업을 마쳤어요.';
+          if (!ok && !steering) text = fail(aborted ? '사용자가 실행을 중지했어요.' : (errorText || res.error || '').slice(0, 1200), text);
+          turn.text = text || (steering ? '새 메시지로 전환했어요.' : '작업을 마쳤어요.');
         } catch (err) {
           turn.text = `${turn.text}\n\n실행 오류: ${(err as Error)?.message ?? String(err)}`.trim();
         } finally {
@@ -2571,13 +2585,14 @@ export class DevRunner {
           const res = await this.invoke(bin, args, { cwd: opts.repoPath, timeoutMs: opts.timeoutMs ?? this.deps.runTimeoutMs ?? RUN_TIMEOUT_MS, signal: opts.controller.signal, onStdout: (c) => { this.touchActivity(sessionId); apply(parser.feed(c)); }, ...(stdin !== undefined ? { input: stdin } : {}), ...(oneShotEnv ? { env: oneShotEnv } : {}) });
           apply(parser.end());
           aborted = res.aborted === true || opts.controller.signal.aborted;
+          const steering = aborted && isSteeringAbort();
           ok = res.ok && !errorText;
           shiftToolsForTrim(turn);
           let text = turn.text.trim() || resultText.trim();
           // a CLI that printed plain text (older builds, test doubles)
           if (!text && res.stdout.trim() && !res.stdout.trim().startsWith('{')) text = res.stdout.trim().slice(0, 20_000);
-          if (!ok) text = fail(res.aborted ? '사용자가 실행을 중지했어요.' : (errorText || res.stderr.trim()).slice(0, 1200), text);
-          turn.text = text || '작업을 마쳤어요.';
+          if (!ok && !steering) text = fail(res.aborted ? '사용자가 실행을 중지했어요.' : (errorText || res.stderr.trim()).slice(0, 1200), text);
+          turn.text = text || (steering ? '새 메시지로 전환했어요.' : '작업을 마쳤어요.');
         } catch (err) {
           turn.text = `${turn.text}\n\n실행 오류: ${(err as Error)?.message ?? String(err)}`.trim();
         }
@@ -2683,8 +2698,9 @@ export class DevRunner {
     }
     // a CLI that ignored --fork-session wrote into the owner's own conversation: nothing was copied
     if (forkSession && sessionRef === resumeId) sessionRef = undefined;
-    turn.status = ok ? 'done' : 'error';
-    if (!ok && aborted) turn.aborted = true;
+    const steering = aborted && (opts.controller.signal.reason === 'steering' || run?.steering === true);
+    turn.status = ok || steering ? 'done' : 'error';
+    if (!ok && aborted && !steering) turn.aborted = true;
     turn.at = new Date().toISOString();
     if (!turn.usage) {
       const partial = parser.partialUsage();

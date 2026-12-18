@@ -347,6 +347,7 @@ export function defaultCoordinatorBlock(
     '5. `orchestrate_plan` 호출 후 이번 턴을 마치면 모든 하위 작업 완료 시 AX가 집계 결과로 자동 깨워 준다.',
     `6. 자율 QA(웹): ${webQaHint}`,
     '7. 자율 QA(iOS/SwiftUI): iOS·SwiftUI 변경은 `sim_boot`, `xcodebuild test`, `sim_screenshot`으로 iOS 시뮬레이터에서 빌드·테스트·화면을 시각적으로 검증한 뒤 완료 보고한다.',
+    '8. 이미지·로고 자동 생성(Nano Banana 3): 사용자가 이미지·로고·앱 아이콘·배너·일러스트 생성이나 편집을 요청하면 임의 SVG나 텍스트 설명으로 대체하지 말고 내장 `generate_image` MCP 도구(Nano Banana 3)를 자동으로 호출해 생성하고, 반환된 파일 경로를 Markdown 이미지(`![설명](경로)`)로 응답에 포함해 화면에 바로 렌더링되게 한다.',
   ];
   return lines.join('\n');
 }

@@ -1875,6 +1875,10 @@ struct DevComposer: View {
                         #if os(macOS)
                         .textFieldStyle(.plain)
                         .composerReturnKey(send: submit)
+                        .composerClipboardPaste(isFocused: { focused }) { pasted, skipped in
+                            if !pasted.isEmpty { files.append(contentsOf: pasted) }
+                            if skipped > 0 { dropNote = OutgoingFile.skippedMessage(count: skipped) }
+                        }
                         // an image or a file on the clipboard is attached; plain text pastes as usual
                         .onPasteCommand(of: [.fileURL, .png, .tiff, .jpeg]) { providers in attach(providers) }
                         #endif
