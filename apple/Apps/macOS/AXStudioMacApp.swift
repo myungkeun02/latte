@@ -57,6 +57,7 @@ struct AXMacApp: App {
         // and `axstudio://` links always bring the same window forward instead of stacking duplicates.
         Window("AX DevStudio", id: "main") {
             RootView()
+                .background(MacLaunchTasks())
                 .environment(store)
                 .environment(dev)
                 .environment(router)
@@ -64,7 +65,6 @@ struct AXMacApp: App {
                 .environment(onboarding)
                 .environment(\.supportsMultiWindow, true)
                 .frame(minWidth: 980, minHeight: 640)
-                .background(MacLaunchTasks())
                 .onAppear {
                     MacDelegate.store = store
                     MacDelegate.dev = dev
@@ -115,6 +115,7 @@ struct AXMacApp: App {
             OnboardingView()
                 .environment(store)
                 .environment(dev)
+                .environment(router)
                 .environment(daemon)
                 .environment(onboarding)
                 .focusedSceneValue(\.axWindowActions, AXWindowActions.disabled)
@@ -128,12 +129,12 @@ struct AXMacApp: App {
 
         MenuBarExtra {
             MenuBarPanel()
+                .background(MainWindowOpenerRegistrar())
                 .environment(store)
                 .environment(dev)
                 .environment(router)
                 .environment(daemon)
                 .environment(onboarding)
-                .background(MainWindowOpenerRegistrar())
         } label: {
             let devBadge = dev.attentionCount > 0 ? dev.attentionCount : dev.running.count
             let n = store.approvalCount + devBadge
