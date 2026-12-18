@@ -209,6 +209,63 @@ export function createLatteHttpHandler(
     }
 
     /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/events — Paginated Timeline Events                       */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'events') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const afterParam = url.searchParams.get('after');
+      const beforeParam = url.searchParams.get('before');
+      const limitParam = url.searchParams.get('limit');
+      const channelParam = url.searchParams.get('channel');
+      const afterSeq = afterParam !== null && /^\d+$/.test(afterParam) ? Number(afterParam) : undefined;
+      const beforeSeq = beforeParam !== null && /^\d+$/.test(beforeParam) ? Number(beforeParam) : undefined;
+      const limit = limitParam !== null && /^\d+$/.test(limitParam) ? Number(limitParam) : undefined;
+      const page = service.store.listEventsPage({
+        afterSeq,
+        beforeSeq,
+        limit,
+        ...(channelParam !== null ? { channel: channelParam } : {}),
+      });
+      sendJson(res, 200, {
+        ok: true,
+        events: page.events,
+        hasMore: page.hasMore,
+        lastSeq: page.lastSeq,
+        oldestSeq: page.oldestSeq,
+      });
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  POST /m/v1/app/read — Track Read Cursor                                */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'read') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const parsed = await readJsonBody(req, maxBodyBytes);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { ok: false, error: parsed.error });
+        return true;
+      }
+      const v = parsed.value;
+      const channel = typeof v.channel === 'string' ? v.channel : '';
+      const rawSeq =
+        typeof v.upTo === 'number'
+          ? v.upTo
+          : typeof v.seq === 'number'
+            ? v.seq
+            : service.store.getLatestSeq();
+      const readSeq = service.store.setReadSeq(channel, rawSeq);
+      sendJson(res, 200, { ok: true, channel, readSeq });
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
     /*  GET /m/v1/app/views/latte — Snapshot View                              */
     /* ---------------------------------------------------------------------- */
     if (rest === 'views/latte') {
@@ -221,7 +278,83 @@ export function createLatteHttpHandler(
       const limit = limitParam && /^\d+$/.test(limitParam) ? Number(limitParam) : undefined;
       const afterSeq = afterParam && /^\d+$/.test(afterParam) ? Number(afterParam) : undefined;
       const view = service.getView({ limit, afterSeq });
-      sendJson(res, 200, { ok: true, ...view });
+      sendJson(res, 200, { ok: true, data: view });
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/views/approvals — Open & Closed Decision Cards           */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'views/approvals') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const openStored = service.store.listOpenCards();
+      const closedStored = service.store.listClosedCards(50);
+      const openEvents = openStored.map((c) => c.event);
+      const closedEvents = closedStored.map((c) => ({
+        ...c.event,
+        state: c.state,
+        ...(c.answer !== undefined ? { answer: c.answer } : {}),
+        ...(c.remembered ? { remembered: true } : {}),
+        updatedAt: c.updatedAt,
+      }));
+      sendJson(res, 200, {
+        ok: true,
+        data: {
+          cards: openEvents,
+          open: openEvents,
+          closed: closedEvents,
+        },
+      });
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/views/channels — Dev-Latte Control-Tower Channel         */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'views/channels') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const summary = service.store.getChannelSummary('');
+      sendJson(res, 200, {
+        ok: true,
+        data: {
+          channels: [
+            {
+              id: '',
+              label: 'Latte',
+              kind: 'main',
+              group: 'Dev',
+              writable: true,
+              ...summary,
+            },
+          ],
+        },
+      });
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/views/bots — Stub Bots View (Prevents 404 Toasts)        */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'views/bots') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        data: {
+          main: { name: 'Latte', subtitle: 'Dev Control Tower' },
+          groups: [],
+          bots: [],
+          triggers: [],
+        },
+      });
       return true;
     }
 

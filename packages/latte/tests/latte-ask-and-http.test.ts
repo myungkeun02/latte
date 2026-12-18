@@ -1,6 +1,11 @@
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { LocalCliLlmExecutor, spawnCliWithStdin } from '../src/bridge.js';
+import { buildReplyEvents } from '../src/choreography.js';
 import { createLatteHttpHandler } from '../src/http.js';
 import { LatteService } from '../src/service.js';
 import { ASK_CONTEXT_MAX } from '../src/types.js';
@@ -121,19 +126,21 @@ describe('Latte HTTP/SSE routes & Inline LatteAsk', () => {
     expect(cardJson).toMatchObject({ ok: true, state: 'approved', remembered: true });
     expect(bridgeState.actions.some((a) => a.action === 'steer')).toBe(true);
 
-    // 3. GET /m/v1/app/views/latte
+    // 3. GET /m/v1/app/views/latte (wrapped in { ok: true, data })
     const viewRes = await fetch(`${baseUrl}/m/v1/app/views/latte`);
     expect(viewRes.status).toBe(200);
     const viewJson = (await viewRes.json()) as {
       ok: boolean;
-      events: unknown[];
-      openCards: unknown[];
-      memoryCount: number;
+      data: {
+        events: unknown[];
+        openCards: unknown[];
+        memoryCount: number;
+      };
     };
     expect(viewJson.ok).toBe(true);
-    expect(viewJson.events.length).toBeGreaterThanOrEqual(4);
-    expect(viewJson.openCards).toHaveLength(0);
-    expect(viewJson.memoryCount).toBe(1);
+    expect(viewJson.data.events.length).toBeGreaterThanOrEqual(4);
+    expect(viewJson.data.openCards).toHaveLength(0);
+    expect(viewJson.data.memoryCount).toBe(1);
 
     // 4. GET & DELETE /m/v1/app/latte/memory
     const memListRes = await fetch(`${baseUrl}/m/v1/app/latte/memory`);
@@ -250,5 +257,210 @@ describe('Latte HTTP/SSE routes & Inline LatteAsk', () => {
     expect(buffer).toContain('Second notice');
     expect(buffer).toContain('Third live notice');
     expect(buffer).toContain(': keepalive\n\n');
+  });
+
+  it('serves GET /events pagination, views/approvals, views/channels, views/bots, and POST /read', async () => {
+    const { baseUrl, service } = await startTestServer(() => ({ text: '{}' }));
+
+    const ev1 = service.store.appendEvent({ type: 'message', role: 'assistant', text: 'Msg 1' });
+    const ev2 = service.store.appendEvent({ type: 'message', role: 'assistant', text: 'Msg 2' });
+    const ev3 = service.store.appendEvent({
+      type: 'card',
+      cardId: 'card_open_1',
+      cardKind: 'permission',
+      summary: 'Approve migration?',
+      effects: ['execute'],
+      effectLabels: ['Run migration'],
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      options: [{ id: 'approve', label: 'Approve', tone: 'primary' }],
+    });
+    service.store.appendEvent({
+      type: 'card',
+      cardId: 'card_closed_1',
+      cardKind: 'confirm',
+      summary: 'Deploy preview?',
+      effects: ['execute'],
+      effectLabels: ['Deploy'],
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    service.store.closeCard('card_closed_1', 'approved', { answer: 'Approved' });
+
+    // GET /events?after=0&limit=2
+    const page1 = (await (await fetch(`${baseUrl}/m/v1/app/events?after=0&limit=2`)).json()) as {
+      ok: boolean;
+      events: { seq: number }[];
+      hasMore: boolean;
+      lastSeq: number;
+    };
+    expect(page1.ok).toBe(true);
+    expect(page1.events.map((e) => e.seq)).toEqual([ev1.seq, ev2.seq]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.lastSeq).toBeGreaterThan(ev3.seq);
+
+    // GET /events?before=<ev3.seq>&limit=2
+    const pageBefore = (await (await fetch(`${baseUrl}/m/v1/app/events?before=${ev3.seq}&limit=2`)).json()) as {
+      ok: boolean;
+      events: { seq: number }[];
+      hasMore: boolean;
+    };
+    expect(pageBefore.ok).toBe(true);
+    expect(pageBefore.events.map((e) => e.seq)).toEqual([ev1.seq, ev2.seq]);
+    expect(pageBefore.hasMore).toBe(false);
+
+    // GET /views/approvals
+    const approvals = (await (await fetch(`${baseUrl}/m/v1/app/views/approvals`)).json()) as {
+      ok: boolean;
+      data: {
+        cards: { cardId: string; summary: string }[];
+        open: { cardId: string }[];
+        closed: { cardId: string; state: string }[];
+      };
+    };
+    expect(approvals.ok).toBe(true);
+    expect(approvals.data.cards).toHaveLength(1);
+    expect(approvals.data.cards[0]?.cardId).toBe('card_open_1');
+    expect(approvals.data.open).toHaveLength(1);
+    expect(approvals.data.closed).toHaveLength(1);
+    expect(approvals.data.closed[0]?.cardId).toBe('card_closed_1');
+    expect(approvals.data.closed[0]?.state).toBe('approved');
+
+    // GET /views/channels before and after POST /read
+    const chBefore = (await (await fetch(`${baseUrl}/m/v1/app/views/channels`)).json()) as {
+      ok: boolean;
+      data: { channels: { id: string; readSeq: number; unread: number; lastSeq: number }[] };
+    };
+    expect(chBefore.ok).toBe(true);
+    expect(chBefore.data.channels).toHaveLength(1);
+    expect(chBefore.data.channels[0]?.id).toBe('');
+    expect(chBefore.data.channels[0]?.unread).toBeGreaterThanOrEqual(3);
+
+    const readRes = await fetch(`${baseUrl}/m/v1/app/read`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ channel: '', upTo: page1.lastSeq }),
+    });
+    expect(readRes.status).toBe(200);
+    const chAfter = (await (await fetch(`${baseUrl}/m/v1/app/views/channels`)).json()) as {
+      ok: boolean;
+      data: { channels: { id: string; readSeq: number; unread: number }[] };
+    };
+    expect(chAfter.data.channels[0]?.readSeq).toBe(page1.lastSeq);
+    expect(chAfter.data.channels[0]?.unread).toBe(0);
+
+    // GET /views/bots
+    const botsRes = (await (await fetch(`${baseUrl}/m/v1/app/views/bots`)).json()) as {
+      ok: boolean;
+      data: { bots: unknown[]; triggers: unknown[]; groups: unknown[] };
+    };
+    expect(botsRes.ok).toBe(true);
+    expect(botsRes.data.bots).toEqual([]);
+    expect(botsRes.data.triggers).toEqual([]);
+    expect(botsRes.data.groups).toEqual([]);
+  });
+
+  it('passes prompt via closed stdin with safe cwd in LocalCliLlmExecutor and keeps readable choreography text', async () => {
+    const executor = new LocalCliLlmExecutor({
+      preferredOrder: ['claude'],
+      binaries: { claude: process.execPath },
+      hasBinary: () => true,
+      cwd: '/nonexistent/path/that/does/not/exist',
+      execRunner: async (_bin, args, opts) => {
+        // Verify prompt is passed via stdin (not argv) and cwd fell back to a valid directory
+        expect(args).toEqual(['-p', '--output-format', 'text']);
+        expect(opts.input).toContain('hello via stdin');
+        expect(opts.cwd).toBeTruthy();
+        // Actually run a real spawned child via spawnCliWithStdin reading stdin to EOF
+        const { spawnCliWithStdin } = await import('../src/bridge.js');
+        return spawnCliWithStdin(
+          process.execPath,
+          ['-e', "let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>process.stdout.write(JSON.stringify({cwd:process.cwd(),len:d.length,hasPrompt:d.includes('hello via stdin')})));"],
+          { timeoutMs: 5_000, input: opts.input, cwd: opts.cwd },
+        );
+      },
+    });
+
+    const out = await executor.complete({ prompt: 'hello via stdin' });
+    const parsed = JSON.parse(out.text) as { cwd: string; len: number; hasPrompt: boolean };
+    expect(parsed.hasPrompt).toBe(true);
+    expect(parsed.len).toBeGreaterThan(10);
+    expect(parsed.cwd.length).toBeGreaterThan(0);
+
+    // Choreography keeps text strictly as concise summary without duplicating sections/structuredCard,
+    // while storing the full plain-text mirror in fallbackText
+    const richEvents = buildReplyEvents({
+      summary: 'CI failed on PR #42.',
+      sections: [{ heading: 'Root Cause', body: 'Missing mock in tests/auth.test.ts:18' }],
+      card: {
+        kind: 'checklist',
+        title: 'Next Steps',
+        items: [{ label: 'Fix mock', detail: 'Update auth test fixture' }],
+      },
+      nextActions: ['Run tests'],
+      choices: [],
+    });
+    expect(richEvents[0]?.sections).toHaveLength(1);
+    expect(richEvents[0]?.structuredCard?.title).toBe('Next Steps');
+    expect(richEvents[0]?.text).toBe('CI failed on PR #42.');
+    expect(richEvents[0]?.text).not.toContain('Root Cause');
+    expect(richEvents[0]?.text).not.toContain('Next Steps');
+    expect(richEvents[0]?.text).not.toContain('Fix mock');
+    expect(richEvents[0]?.fallbackText).toContain('CI failed on PR #42.');
+    expect(richEvents[0]?.fallbackText).toContain('Root Cause');
+    expect(richEvents[0]?.fallbackText).toContain('Next Steps');
+    expect(richEvents[0]?.fallbackText).toContain('Fix mock');
+  });
+
+  it('handles pre-aborted AbortSignal without TDZ ReferenceError and survives to SIGKILL on timeout', async () => {
+    // 1. Pre-aborted signal rejects cleanly without ReferenceError
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      spawnCliWithStdin(process.execPath, ['-e', 'process.stdout.write("never")'], {
+        timeoutMs: 5_000,
+        signal: ac.signal,
+      }),
+    ).rejects.toThrow(/CLI execution aborted/);
+
+    // 2. Timeout sends SIGTERM, settles promise, and keeps killTimer alive to SIGKILL a SIGTERM-ignoring child
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'latte-sigkill-'));
+    const pidFile = path.join(tmpDir, 'child.pid');
+    try {
+      const trapScript = [
+        "const fs = require('node:fs');",
+        "process.on('SIGTERM', () => {});",
+        'fs.writeFileSync(process.env.PID_FILE, String(process.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join(' ');
+
+      await expect(
+        spawnCliWithStdin(process.execPath, ['-e', trapScript], {
+          timeoutMs: 250,
+          killGraceMs: 150,
+          env: { ...process.env, PID_FILE: pidFile },
+        }),
+      ).rejects.toThrow(/CLI execution timed out/);
+
+      const childPid = Number((await fs.readFile(pidFile, 'utf8')).trim());
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+
+      // Wait for killTimer (150ms) to deliver SIGKILL and confirm the child process actually exited
+      const deadline = Date.now() + 2_000;
+      let alive = true;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(childPid, 0);
+          await new Promise((r) => setTimeout(r, 30));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
+            alive = false;
+            break;
+          }
+          throw err;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });

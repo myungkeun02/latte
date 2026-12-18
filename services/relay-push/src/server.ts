@@ -18,6 +18,8 @@ export interface CreateRelayPushServerOptions {
   security?: RelaySecurityGuards;
   log?: RelayLogger;
   now?: () => number;
+  /** Optional override for NODE_ENV (defaults to process.env.NODE_ENV). */
+  nodeEnv?: string;
 }
 
 export interface RelayPushServer {
@@ -79,6 +81,9 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
       now: options.now,
       ipMaxRequestsPerMinute: config.limits.ipMaxRequestsPerMinute,
       machineMaxRequestsPerMinute: config.limits.machineMaxRequestsPerMinute,
+      registrationMaxRequestsPerHour: config.limits.registrationMaxRequestsPerHour,
+      registrationWindowMs: config.limits.registrationWindowMs,
+      wsUpgradeMaxRequestsPerMinute: config.limits.wsUpgradeMaxRequestsPerMinute,
       pairing: {
         maxRequestsPerWindow: config.limits.pairingMaxRequestsPerWindow,
         windowMs: config.limits.pairingWindowMs,
@@ -86,6 +91,16 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
         lockoutDurationMs: config.limits.pairingLockoutDurationMs,
       },
     });
+
+  const effectiveNodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+  if (effectiveNodeEnv === 'production' && config.allowOpenRegistration && !config.registrationToken) {
+    log({
+      level: 'warn',
+      event: 'open_registration_enabled_without_token',
+      reason:
+        'RELAY_ALLOW_OPEN_REGISTRATION is enabled in production without RELAY_REGISTRATION_TOKEN; set RELAY_REGISTRATION_TOKEN or set RELAY_ALLOW_OPEN_REGISTRATION=false to harden POST /v1/machines/register',
+    });
+  }
 
   const tunnelManager = new TunnelManager({
     registry,

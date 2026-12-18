@@ -37,6 +37,7 @@ public struct ServerStatus: Decodable, Sendable {
     public struct ServerVersion: Decodable, Sendable, Hashable { public var version: String?; public var commit: String?; public var committedAt: Date? }
     public struct AppRelease: Decodable, Sendable, Hashable { public var version: String?; public var build: String? }
     public struct LatestApp: Decodable, Sendable, Hashable { public var ios: AppRelease?; public var macos: AppRelease? }
+    public var protocolVersion: Int?
     public var assistant: Assistant?
     public var lastSeq: Int?
     public var serverTime: Date?
@@ -45,9 +46,17 @@ public struct ServerStatus: Decodable, Sendable {
     public var local: Bool?
     public var serverInfo: ServerVersion?
     public var latestApp: LatestApp?
-    enum CodingKeys: String, CodingKey { case assistant, lastSeq, serverTime, stopped, serverId, local, server, serverInfo, latestApp }
+    public var publicUrl: String?
+    public var relayUrl: String?
+    public var relayConnected: Bool?
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol"
+        case assistant, lastSeq, serverTime, stopped, serverId, local, server, serverInfo, latestApp
+        case publicUrl, relayUrl, relayConnected
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        protocolVersion = try? c.decodeIfPresent(Int.self, forKey: .protocolVersion)
         assistant = try? c.decodeIfPresent(Assistant.self, forKey: .assistant)
         lastSeq = try? c.decodeIfPresent(Int.self, forKey: .lastSeq)
         serverTime = try? c.decodeIfPresent(Date.self, forKey: .serverTime)
@@ -57,6 +66,9 @@ public struct ServerStatus: Decodable, Sendable {
         // `server` was a plain "ax-devstudio" string in v1 and is an object with the version in v2.
         serverInfo = (try? c.decodeIfPresent(ServerVersion.self, forKey: .serverInfo)) ?? (try? c.decodeIfPresent(ServerVersion.self, forKey: .server))
         latestApp = try? c.decodeIfPresent(LatestApp.self, forKey: .latestApp)
+        publicUrl = try? c.decodeIfPresent(String.self, forKey: .publicUrl)
+        relayUrl = try? c.decodeIfPresent(String.self, forKey: .relayUrl)
+        relayConnected = try? c.decodeIfPresent(Bool.self, forKey: .relayConnected)
     }
 }
 

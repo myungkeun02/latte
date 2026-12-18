@@ -184,7 +184,20 @@ async function startMockMacDaemon(opts: {
   });
 
   localServer.on('upgrade', (req, socket, head) => {
-    if ((req.url ?? '').startsWith('/m/v1/app/dev/pty')) {
+    const reqUrl = req.url ?? '';
+    if (reqUrl.startsWith('/m/v1/app/dev/pty')) {
+      const parsed = new URL(reqUrl, 'http://localhost');
+      const rejectMode = parsed.searchParams.get('reject');
+      if (rejectMode === '401' || rejectMode === 'legacy') {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (rejectMode === '403') {
+        socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       localWss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('message', (data, isBinary) => {
           const buf = rawDataToBuffer(data);
@@ -309,8 +322,23 @@ async function startMockMacDaemon(opts: {
     if (frame.type === 'ws_open') {
       const upstreamWs = new WebSocket(`ws://127.0.0.1:${localPort}${frame.path}`, frame.protocols);
       activeWs.set(frame.streamId, upstreamWs);
+      let closedSent = false;
       upstreamWs.on('open', () => {
         sendFrame({ type: 'ws_opened', streamId: frame.streamId });
+      });
+      upstreamWs.on('unexpected-response', (_req, res) => {
+        if (closedSent) return;
+        closedSent = true;
+        activeWs.delete(frame.streamId);
+        const isLegacy = frame.path.includes('reject=legacy');
+        sendFrame({
+          type: 'ws_close',
+          streamId: frame.streamId,
+          code: 1008,
+          reason: res.statusCode === 401 ? 'unauthorized' : res.statusCode === 403 ? 'forbidden' : 'upstream_ws_rejected',
+          ...(!isLegacy && res.statusCode ? { httpStatus: res.statusCode } : {}),
+        });
+        res.resume();
       });
       upstreamWs.on('message', (data, bin) => {
         sendFrame({
@@ -322,6 +350,8 @@ async function startMockMacDaemon(opts: {
       });
       upstreamWs.on('close', (code, reasonBuf) => {
         activeWs.delete(frame.streamId);
+        if (closedSent) return;
+        closedSent = true;
         sendFrame({
           type: 'ws_close',
           streamId: frame.streamId,
@@ -331,6 +361,8 @@ async function startMockMacDaemon(opts: {
       });
       upstreamWs.on('error', () => {
         activeWs.delete(frame.streamId);
+        if (closedSent) return;
+        closedSent = true;
         sendFrame({ type: 'ws_close', streamId: frame.streamId, code: 1011, reason: 'upstream_ws_error' });
       });
       return;
@@ -956,6 +988,331 @@ describe('RelayPushServer end-to-end integration', () => {
     expect(JSON.parse(res.body.toString('utf8'))).toEqual({
       ok: false,
       error: 'machine_offline',
+    });
+  });
+
+  it('ignores spoofed X-Forwarded-For / X-Forwarded-Proto by default (trustProxy=false)', async () => {
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          ipMaxRequestsPerMinute: 2,
+        },
+        enableLogs: false,
+      },
+    });
+    expect(relay.config.trustProxy).toBe(false);
+    const addr = await relay.listen(0, '127.0.0.1');
+    const reg = relay.registry.register({ machineId: 'mac-spoof1' });
+    const daemon = await startMockMacDaemon({
+      relayPort: addr.port,
+      machineId: 'mac-spoof1',
+      machineSecret: reg.machineSecret,
+    });
+    daemons.push(daemon);
+
+    // Request 1 & 2 try rotating spoofed X-Forwarded-For & X-Forwarded-Proto
+    // Note: connecting the daemon tunnel consumed 1 IP request on upgrade; reset or use distinct limit.
+    // Let's verify forwarded client IP & proto are NOT spoofed, and rotating XFF cannot bypass rate limit.
+    const r1 = await httpRequest({
+      port: addr.port,
+      path: '/m/v1/app/dev/web/127.0.0.1/3000/test',
+      headers: {
+        host: 'mac-spoof1.relay.localhost',
+        'x-forwarded-for': '203.0.113.10',
+        'x-forwarded-proto': 'https',
+        'cf-connecting-ip': '203.0.113.11',
+      },
+    });
+    expect(r1.status).toBe(200);
+    const body1 = JSON.parse(r1.body.toString('utf8')) as { headers: Record<string, string> };
+    expect(body1.headers['x-forwarded-for']).toBe('127.0.0.1');
+    expect(body1.headers['x-forwarded-proto']).toBe('http');
+
+    // 2nd HTTP request (3rd total from 127.0.0.1 including WS upgrade) must be rate-limited despite spoofed XFF
+    const r2 = await httpRequest({
+      port: addr.port,
+      path: '/m/v1/app/dev/web/127.0.0.1/3000/test',
+      headers: {
+        host: 'mac-spoof1.relay.localhost',
+        'x-forwarded-for': '198.51.100.99',
+      },
+    });
+    expect(r2.status).toBe(429);
+  });
+
+  it('trusts X-Forwarded-For only from matching trustedProxies CIDR and picks rightmost untrusted hop', async () => {
+    // 1. Remote socket (127.0.0.1) NOT in trustedProxies -> XFF ignored
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        trustProxy: true,
+        trustedProxies: ['10.0.0.0/8'],
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        enableLogs: false,
+      },
+    });
+    const addrUntrusted = await relay.listen(0, '127.0.0.1');
+    const regA = relay.registry.register({ machineId: 'mac-cidr1' });
+    const daemonA = await startMockMacDaemon({
+      relayPort: addrUntrusted.port,
+      machineId: 'mac-cidr1',
+      machineSecret: regA.machineSecret,
+    });
+    daemons.push(daemonA);
+
+    const untrustedRes = await httpRequest({
+      port: addrUntrusted.port,
+      path: '/m/v1/app/dev/web/127.0.0.1/3000/check',
+      headers: {
+        host: 'mac-cidr1.relay.localhost',
+        'x-forwarded-for': '198.51.100.44',
+        'x-forwarded-proto': 'https',
+      },
+    });
+    expect(untrustedRes.status).toBe(200);
+    const untrustedBody = JSON.parse(untrustedRes.body.toString('utf8')) as { headers: Record<string, string> };
+    expect(untrustedBody.headers['x-forwarded-for']).toBe('127.0.0.1');
+    expect(untrustedBody.headers['x-forwarded-proto']).toBe('http');
+
+    await daemonA.close();
+    daemons.pop();
+    await relay.close();
+
+    // 2. Remote socket (127.0.0.1) IS in trustedProxies -> rightmost untrusted hop extracted
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        trustProxy: true,
+        trustedProxies: ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12'],
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        enableLogs: false,
+      },
+    });
+    const addrTrusted = await relay.listen(0, '127.0.0.1');
+    const regB = relay.registry.register({ machineId: 'mac-cidr2' });
+    const daemonB = await startMockMacDaemon({
+      relayPort: addrTrusted.port,
+      machineId: 'mac-cidr2',
+      machineSecret: regB.machineSecret,
+    });
+    daemons.push(daemonB);
+
+    const trustedRes = await httpRequest({
+      port: addrTrusted.port,
+      path: '/m/v1/app/dev/web/127.0.0.1/3000/check',
+      headers: {
+        host: 'mac-cidr2.relay.localhost',
+        // Leftmost 6.6.6.6 is client-spoofed; 203.0.113.55 is real client; 10.2.3.4 is internal proxy hop
+        'x-forwarded-for': '6.6.6.6, 203.0.113.55, 10.2.3.4',
+        'x-forwarded-proto': 'https',
+      },
+    });
+    expect(trustedRes.status).toBe(200);
+    const trustedBody = JSON.parse(trustedRes.body.toString('utf8')) as { headers: Record<string, string> };
+    expect(trustedBody.headers['x-forwarded-for']).toBe('203.0.113.55');
+    expect(trustedBody.headers['x-forwarded-proto']).toBe('https');
+  });
+
+  it('rejects reserved machineIds (400), enforces registration token & rate limit (429), and warns in production without token', async () => {
+    const prodLogs: RelayLogEvent[] = [];
+    const prodWarnServer = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.axstudio.dev',
+        allowOpenRegistration: true,
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+      },
+      nodeEnv: 'production',
+      log: (ev) => prodLogs.push(ev),
+    });
+    expect(
+      prodLogs.some(
+        (ev) => ev.level === 'warn' && ev.event === 'open_registration_enabled_without_token',
+      ),
+    ).toBe(true);
+    await prodWarnServer.close();
+
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        registrationToken: 'super-secret-reg-token-xyz',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          registrationMaxRequestsPerHour: 4,
+        },
+        enableLogs: false,
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+
+    // 1. Missing/wrong token -> 401
+    const unauth = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer wrong-token' },
+      body: JSON.stringify({ machineId: 'mac-tok01' }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // 2. Reserved machineId with valid Bearer token -> 400
+    const reserved = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer super-secret-reg-token-xyz',
+      },
+      body: JSON.stringify({ machineId: 'admin' }),
+    });
+    expect(reserved.status).toBe(400);
+    expect(JSON.parse(reserved.body.toString('utf8'))).toMatchObject({
+      ok: false,
+      error: 'Reserved machineId: admin',
+    });
+
+    // 3. Valid registration via Authorization: Bearer -> 201
+    const okBearer = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer super-secret-reg-token-xyz',
+      },
+      body: JSON.stringify({ machineId: 'mac-reg01' }),
+    });
+    expect(okBearer.status).toBe(201);
+
+    // 4. Valid registration via X-Registration-Token -> 201
+    const okHeader = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: {
+        'content-type': 'application/json',
+        'x-registration-token': 'super-secret-reg-token-xyz',
+      },
+      body: JSON.stringify({ machineId: 'mac-reg02' }),
+    });
+    expect(okHeader.status).toBe(201);
+
+    // 5. 5th request from same IP exceeds registrationMaxRequestsPerHour (4) -> 429
+    const limited = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: {
+        'content-type': 'application/json',
+        'x-registration-token': 'super-secret-reg-token-xyz',
+      },
+      body: JSON.stringify({ machineId: 'mac-reg03' }),
+    });
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    expect(JSON.parse(limited.body.toString('utf8'))).toMatchObject({
+      ok: false,
+      error: 'registration_rate_limited',
+    });
+  });
+
+  it('preserves upstream HTTP 401/403 on rejected PTY WebSocket upgrades (with 502 fallback) and enforces WS upgrade rate limits', async () => {
+    const attemptWsUpgrade = (
+      url: string,
+      headers?: Record<string, string>,
+    ): Promise<{ status: number; statusMessage: string; retryAfter?: string; body: string }> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(url, { headers });
+        ws.once('open', () => {
+          ws.close();
+          reject(new Error('Expected upgrade to be rejected, but it opened'));
+        });
+        ws.once('unexpected-response', (_req, res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              statusMessage: res.statusMessage ?? '',
+              retryAfter: typeof res.headers['retry-after'] === 'string' ? res.headers['retry-after'] : undefined,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        });
+        ws.once('error', () => {
+          // Handled via unexpected-response
+        });
+      });
+
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          wsUpgradeMaxRequestsPerMinute: 4, // 1 for daemon tunnel + 3 client attempts -> 4th client hits 429
+        },
+        enableLogs: false,
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+    const reg = relay.registry.register({ machineId: 'mac-pty401' });
+    const daemon = await startMockMacDaemon({
+      relayPort: addr.port,
+      machineId: 'mac-pty401',
+      machineSecret: reg.machineSecret,
+    });
+    daemons.push(daemon);
+
+    // 1. Upstream daemon rejects PTY upgrade with 401 -> Relay returns HTTP/1.1 401 Unauthorized
+    const res401 = await attemptWsUpgrade(
+      `ws://127.0.0.1:${addr.port}/m/v1/app/dev/pty?reject=401`,
+      { host: 'mac-pty401.relay.localhost' },
+    );
+    expect(res401.status).toBe(401);
+    expect(res401.statusMessage).toBe('Unauthorized');
+    expect(JSON.parse(res401.body)).toEqual({ ok: false, error: 'unauthorized' });
+
+    // 2. Upstream daemon rejects PTY upgrade with 403 -> Relay returns HTTP/1.1 403 Forbidden
+    const res403 = await attemptWsUpgrade(
+      `ws://127.0.0.1:${addr.port}/m/v1/app/dev/pty?reject=403`,
+      { host: 'mac-pty401.relay.localhost' },
+    );
+    expect(res403.status).toBe(403);
+    expect(res403.statusMessage).toBe('Forbidden');
+    expect(JSON.parse(res403.body)).toEqual({ ok: false, error: 'forbidden' });
+
+    // 3. Legacy daemon omits httpStatus on ws_close -> Relay falls back gracefully to 502 Bad Gateway
+    const res502 = await attemptWsUpgrade(
+      `ws://127.0.0.1:${addr.port}/m/v1/app/dev/pty?reject=legacy`,
+      { host: 'mac-pty401.relay.localhost' },
+    );
+    expect(res502.status).toBe(502);
+    expect(res502.statusMessage).toBe('Bad Gateway');
+
+    // 4. 5th WS upgrade from same IP exceeds wsUpgradeMaxRequestsPerMinute (4) -> 429 on proxied PTY
+    const pty429 = await attemptWsUpgrade(
+      `ws://127.0.0.1:${addr.port}/m/v1/app/dev/pty`,
+      { host: 'mac-pty401.relay.localhost' },
+    );
+    expect(pty429.status).toBe(429);
+    expect(Number(pty429.retryAfter)).toBeGreaterThan(0);
+    expect(JSON.parse(pty429.body)).toMatchObject({
+      ok: false,
+      error: 'ws_upgrade_rate_limited',
+    });
+
+    // 5. /tunnel/connect is ALSO rate-limited per IP -> 429
+    const tunnel429 = await attemptWsUpgrade(
+      `ws://127.0.0.1:${addr.port}/tunnel/connect?machineId=mac-pty401`,
+      { authorization: `Bearer ${reg.machineSecret}` },
+    );
+    expect(tunnel429.status).toBe(429);
+    expect(Number(tunnel429.retryAfter)).toBeGreaterThan(0);
+    expect(JSON.parse(tunnel429.body)).toMatchObject({
+      ok: false,
+      error: 'ws_upgrade_rate_limited',
     });
   });
 });

@@ -3,11 +3,9 @@
  * `@ax-devstudio/daemon`) and to local CLI or OpenAI-compatible LLM executors.
  */
 
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import os from 'node:os';
 
 /* -------------------------------------------------------------------------- */
 /*  DevStudioBridge Types                                                      */
@@ -230,6 +228,7 @@ export interface LlmCompletionRequest {
   jsonSchema?: Record<string, unknown>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  cwd?: string;
 }
 
 export interface LlmCompletionResponse {
@@ -263,16 +262,183 @@ export interface LocalCliLlmExecutorOptions {
   openAiCompat?: OpenAiCompatConfig;
   /** Default command timeout in milliseconds (default: 120_000). */
   defaultTimeoutMs?: number;
+  /** Optional default working directory for spawned CLI processes (falls back to `os.tmpdir()`). */
+  cwd?: string;
+  /** Optional dynamic working directory resolver (e.g. first registered project's `repoPath`). */
+  resolveCwd?: () => string | undefined | Promise<string | undefined>;
   /** Custom exec runner (for dependency injection in tests). */
   execRunner?: (
     bin: string,
     args: string[],
-    opts: { timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv },
+    opts: { timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; input?: string; cwd?: string },
   ) => Promise<{ stdout: string; stderr: string }>;
   /** Custom fetch function (for dependency injection in tests). */
   fetchFn?: typeof fetch;
   /** Custom binary availability checker. */
   hasBinary?: (name: string) => boolean;
+}
+
+const MAX_CLI_BUFFER_BYTES = 4 * 1024 * 1024;
+
+function isExistingDir(dir?: string): dir is string {
+  if (!dir?.trim()) return false;
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function spawnCliWithStdin(
+  bin: string,
+  args: string[],
+  runOpts: {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    env?: NodeJS.ProcessEnv;
+    input?: string;
+    cwd?: string;
+    killGraceMs?: number;
+  },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    // Declare timers BEFORE checking runOpts.signal?.aborted to avoid TDZ ReferenceError
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+    if (runOpts.signal?.aborted) {
+      reject(new Error(`CLI execution aborted (${bin})`));
+      return;
+    }
+
+    const safeCwd = isExistingDir(runOpts.cwd) ? runOpts.cwd : os.tmpdir();
+    const child = spawn(bin, args, {
+      cwd: safeCwd,
+      env: runOpts.env ?? process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let settled = false;
+    let exited = false;
+    const killGraceMs = runOpts.killGraceMs ?? 2_000;
+
+    const clearKillTimer = () => {
+      exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    // Promise settlement: clears execution timer & abort listener, but leaves killTimer
+    // alive until the child process actually exits so SIGKILL still fires if SIGTERM is ignored.
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      runOpts.signal?.removeEventListener('abort', onAbort);
+      if (err) {
+        reject(err);
+      } else {
+        resolve({
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: Buffer.concat(errChunks).toString('utf8'),
+        });
+      }
+    };
+
+    const terminate = (reason: Error) => {
+      if (!exited && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            if (!exited && child.exitCode === null && child.signalCode === null) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                /* ignore */
+              }
+            }
+          }, killGraceMs);
+          killTimer.unref?.();
+        }
+      }
+      finish(reason);
+    };
+
+    const onAbort = () => {
+      terminate(new Error(`CLI execution aborted (${bin})`));
+    };
+    if (runOpts.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    runOpts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      terminate(new Error(`CLI execution timed out after ${runOpts.timeoutMs}ms (${bin})`));
+    }, runOpts.timeoutMs);
+    timer.unref?.();
+
+    child.once('exit', clearKillTimer);
+    child.once('close', clearKillTimer);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      outBytes += chunk.length;
+      if (outBytes > MAX_CLI_BUFFER_BYTES) {
+        terminate(new Error(`CLI stdout exceeded ${MAX_CLI_BUFFER_BYTES} bytes (${bin})`));
+        return;
+      }
+      outChunks.push(chunk);
+    });
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      errBytes += chunk.length;
+      if (errBytes <= MAX_CLI_BUFFER_BYTES) {
+        errChunks.push(chunk);
+      }
+    });
+
+    child.on('error', (err) => {
+      clearKillTimer();
+      finish(err);
+    });
+
+    child.on('close', (code, signal) => {
+      clearKillTimer();
+      if (settled) return;
+      if (code === 0) {
+        finish();
+      } else {
+        const stderr = Buffer.concat(errChunks).toString('utf8').trim().slice(0, 400);
+        finish(
+          new Error(
+            `CLI ${bin} exited with ${code !== null ? `code ${code}` : `signal ${signal}`}${stderr ? `: ${stderr}` : ''}`,
+          ),
+        );
+      }
+    });
+
+    child.stdin.on('error', () => {
+      /* ignore EPIPE if child exits before reading stdin */
+    });
+    if (runOpts.input !== undefined && runOpts.input.length > 0) {
+      child.stdin.write(runOpts.input, 'utf8');
+    }
+    child.stdin.end();
+  });
 }
 
 const COMMON_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
@@ -346,6 +512,8 @@ export class LocalCliLlmExecutor implements LlmExecutor {
   private readonly binaries: Partial<Record<'claude' | 'codex' | 'agy' | 'gemini', string>>;
   private readonly openAiCompat?: OpenAiCompatConfig;
   private readonly defaultTimeoutMs: number;
+  private readonly defaultCwd?: string;
+  private readonly resolveCwdFn?: () => string | undefined | Promise<string | undefined>;
   private readonly execRunner: NonNullable<LocalCliLlmExecutorOptions['execRunner']>;
   private readonly fetchFn: typeof fetch;
   private readonly hasBinaryFn?: (name: string) => boolean;
@@ -355,19 +523,25 @@ export class LocalCliLlmExecutor implements LlmExecutor {
     this.binaries = opts.binaries ?? {};
     this.openAiCompat = opts.openAiCompat;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 120_000;
+    this.defaultCwd = opts.cwd;
+    this.resolveCwdFn = opts.resolveCwd;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.hasBinaryFn = opts.hasBinary;
-    this.execRunner =
-      opts.execRunner ??
-      (async (bin, args, runOpts) => {
-        const res = await execFileAsync(bin, args, {
-          timeout: runOpts.timeoutMs,
-          maxBuffer: 4 * 1024 * 1024,
-          signal: runOpts.signal,
-          env: runOpts.env ?? process.env,
-        });
-        return { stdout: String(res.stdout ?? ''), stderr: String(res.stderr ?? '') };
-      });
+    this.execRunner = opts.execRunner ?? spawnCliWithStdin;
+  }
+
+  private async pickCwd(reqCwd?: string): Promise<string> {
+    if (isExistingDir(reqCwd)) return reqCwd;
+    if (this.resolveCwdFn) {
+      try {
+        const resolved = await this.resolveCwdFn();
+        if (isExistingDir(resolved)) return resolved;
+      } catch {
+        /* fallback */
+      }
+    }
+    if (isExistingDir(this.defaultCwd)) return this.defaultCwd;
+    return os.tmpdir();
   }
 
   private resolveBin(cli: 'claude' | 'codex' | 'agy' | 'gemini'): string | null {
@@ -412,33 +586,35 @@ export class LocalCliLlmExecutor implements LlmExecutor {
     }
 
     const combined = buildCombinedPrompt(req);
+    const cwd = await this.pickCwd(req.cwd);
     let args: string[];
+    let input: string | undefined = combined;
 
     switch (vendor) {
       case 'claude': {
-        args = ['-p', combined];
+        args = ['-p'];
         if (req.model) args.push('--model', req.model);
         args.push('--output-format', 'text');
         break;
       }
       case 'codex': {
-        args = ['exec', combined];
+        args = ['exec', '-'];
         if (req.model) args.push('--model', req.model);
         break;
       }
       case 'agy': {
-        args = ['--print', combined];
+        args = ['--print=-'];
         if (req.model) args.push('--model', req.model);
         break;
       }
       case 'gemini': {
-        args = ['-p', combined];
+        args = ['-p', ''];
         if (req.model) args.push('--model', req.model);
         break;
       }
     }
 
-    const { stdout } = await this.execRunner(bin, args, { timeoutMs, signal: req.signal });
+    const { stdout } = await this.execRunner(bin, args, { timeoutMs, signal: req.signal, input, cwd });
     const text = stdout.trim();
     const json = req.jsonSchema ? extractJsonFromText(text) : undefined;
     return {

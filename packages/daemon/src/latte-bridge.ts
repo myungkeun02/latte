@@ -26,7 +26,168 @@ import type {
   ListPrsOpts,
   ListSessionsOpts,
 } from '@ax-devstudio/latte';
-import type { LocalTelemetryStore } from './storage.js';
+import { DaemonHttpError, type LocalTelemetryStore } from './storage.js';
+
+export const DEFAULT_SAFE_FILE_MAX_BYTES = 256 * 1024;
+export const FILE_VIEWER_MAX_BYTES = 20 * 1024 * 1024;
+
+function formatMaxFileSize(maxBytes: number): string {
+  if (maxBytes >= 1024 * 1024) return `${Math.round(maxBytes / (1024 * 1024))}MB`;
+  if (maxBytes >= 1024) return `${Math.round(maxBytes / 1024)}KB`;
+  return `${maxBytes}B`;
+}
+
+const BLOCKED_BASENAME_PATTERNS = [
+  /^\.env(?:\..+)?$/i,
+  /\.(?:pem|key|p8)$/i,
+  /^id_rsa(?:\..*)?$/i,
+  /^id_ed25519(?:\..*)?$/i,
+  /^\.netrc$/i,
+  /^credentials\.json$/i,
+];
+
+function isBlockedSinglePath(candidate: string): boolean {
+  const normalized = candidate.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) return false;
+  const segments = normalized.split('/').filter(Boolean);
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+  const base = lowerSegments.at(-1) ?? '';
+
+  for (const re of BLOCKED_BASENAME_PATTERNS) {
+    if (re.test(base)) return true;
+  }
+  for (let i = 0; i < lowerSegments.length; i++) {
+    const seg = lowerSegments[i]!;
+    if (seg === '.aws' || seg === '.ssh') return true;
+    if (seg === '.git' && lowerSegments[i + 1] === 'config') return true;
+  }
+  return false;
+}
+
+export function isBlockedSecretPath(relPath: string, realPath?: string): boolean {
+  if (isBlockedSinglePath(relPath)) return true;
+  if (realPath && isBlockedSinglePath(realPath)) return true;
+  return false;
+}
+
+export interface SafeReadRepoFileOptions {
+  userHome?: string;
+  extraRoots?: string[];
+  maxBytes?: number;
+}
+
+export interface SafeReadRepoFileResult {
+  repoRoot: string;
+  realRoot: string;
+  realTarget: string;
+  relPath: string;
+  name: string;
+  size: number;
+  bytes: Buffer;
+}
+
+/**
+ * Hardened repository file reader:
+ * 1. Verifies `repoRoot` is inside an allowed workspace root (`isAllowedRepoPath`).
+ * 2. Resolves BOTH `realRoot` and `realTarget` via `fs.realpath` and verifies containment
+ *    (`realTarget === realRoot || realTarget.startsWith(realRoot + path.sep)`), blocking all symlink escapes.
+ * 3. Blocks sensitive secret files/directories (`.env*`, `*.pem`, `*.key`, `*.p8`, `id_rsa*`, `id_ed25519*`,
+ *    `.netrc`, `credentials.json`, `.git/config`, `.aws/`, `.ssh/`).
+ * 4. Opens via a `FileHandle`, verifies `(await fh.stat()).isFile()`, and performs a true bounded
+ *    `fh.read` loop capped at `maxBytes + 1` bytes so a concurrently growing file can never exceed `maxBytes`.
+ */
+export async function safeReadRepoFile(
+  repoRoot: string,
+  relPath: string,
+  opts: SafeReadRepoFileOptions = {},
+): Promise<SafeReadRepoFileResult> {
+  const maxBytes = opts.maxBytes ?? DEFAULT_SAFE_FILE_MAX_BYTES;
+  const resolvedRoot = path.resolve(repoRoot);
+  if (!isAllowedRepoPath(resolvedRoot, opts.userHome, opts.extraRoots)) {
+    throw new DaemonHttpError(403, 'forbidden_root', '허용된 작업 공간 밖의 파일에는 접근할 수 없어요.');
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(resolvedRoot);
+  } catch {
+    throw new DaemonHttpError(404, 'not_found', '작업 경로를 찾지 못했어요.');
+  }
+  if (!isAllowedRepoPath(realRoot, opts.userHome, opts.extraRoots)) {
+    throw new DaemonHttpError(403, 'forbidden_root', '허용된 작업 공간 밖의 파일에는 접근할 수 없어요.');
+  }
+
+  const cleanRel = relPath.trim();
+  if (!cleanRel || cleanRel.includes('\0')) {
+    throw new DaemonHttpError(400, 'invalid_path', '파일 경로가 올바르지 않아요.');
+  }
+  if (isBlockedSecretPath(cleanRel)) {
+    throw new DaemonHttpError(403, 'forbidden_secret', '보안상 민감한 파일은 열 수 없어요.');
+  }
+
+  const candidate = path.resolve(realRoot, cleanRel);
+  if (candidate !== realRoot && !candidate.startsWith(`${realRoot}${path.sep}`)) {
+    throw new DaemonHttpError(403, 'path_escape', '저장소 밖의 파일에는 접근할 수 없어요.');
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = await fs.realpath(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new DaemonHttpError(404, 'not_found', '파일을 찾지 못했어요.');
+    }
+    throw new DaemonHttpError(403, 'forbidden', '파일에 접근할 수 없어요.');
+  }
+
+  if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new DaemonHttpError(403, 'symlink_escape', '심볼릭 링크로 저장소 밖 파일에 접근할 수 없어요.');
+  }
+
+  const relFromRealRoot = path.relative(realRoot, realTarget);
+  if (isBlockedSecretPath(relFromRealRoot, realTarget)) {
+    throw new DaemonHttpError(403, 'forbidden_secret', '보안상 민감한 파일은 열 수 없어요.');
+  }
+
+  const fh = await fs.open(realTarget, 'r');
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new DaemonHttpError(400, 'not_a_file', '일반 파일만 열 수 있어요.');
+    }
+    if (st.size > maxBytes) {
+      throw new DaemonHttpError(413, 'file_too_large', `파일이 너무 커요 (최대 ${formatMaxFileSize(maxBytes)}).`);
+    }
+
+    const limit = maxBytes + 1;
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    while (totalRead < limit) {
+      const toRead = Math.min(64 * 1024, limit - totalRead);
+      const chunk = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(chunk, 0, toRead, null);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+      if (totalRead > maxBytes) {
+        throw new DaemonHttpError(413, 'file_too_large', `파일이 너무 커요 (최대 ${formatMaxFileSize(maxBytes)}).`);
+      }
+      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
+    }
+
+    const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+    return {
+      repoRoot: resolvedRoot,
+      realRoot,
+      realTarget,
+      relPath: relFromRealRoot,
+      name: path.basename(realTarget),
+      size: bytes.length,
+      bytes,
+    };
+  } finally {
+    await fh.close();
+  }
+}
 
 function mapSessionStatus(s: CoreSessionSummary): DevSessionStatus {
   if (s.waiting?.kind === 'permission') return 'waiting_permission';
@@ -315,9 +476,10 @@ export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBrid
           }
           const full = path.join(dir, entry.name);
           const rel = path.relative(resolved, full);
+          if (isBlockedSecretPath(rel, full)) continue;
           if (entry.isDirectory()) {
             await walk(full, depth + 1);
-          } else if (rel.toLowerCase().includes(needle)) {
+          } else if (entry.isFile() && rel.toLowerCase().includes(needle)) {
             matches.push({ relPath: rel });
           }
         }
@@ -332,18 +494,19 @@ export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBrid
       startLine = 1,
       endLine = 120,
     ): Promise<FileSnippet | null> {
-      const root = path.resolve(repoPath);
-      if (!isAllowedRepoPath(root, userHome, extraRoots)) return null;
-      const target = path.resolve(root, relPath);
-      if (!target.startsWith(`${root}${path.sep}`)) return null;
       try {
-        const raw = await fs.readFile(target, 'utf8');
+        const res = await safeReadRepoFile(repoPath, relPath, {
+          userHome,
+          extraRoots,
+          maxBytes: DEFAULT_SAFE_FILE_MAX_BYTES,
+        });
+        const raw = res.bytes.toString('utf8');
         const lines = raw.split(/\r?\n/);
         const s = Math.max(1, startLine);
         const e = Math.min(lines.length, Math.max(s, endLine));
         return {
-          repoPath: root,
-          relPath: path.relative(root, target),
+          repoPath: res.repoRoot,
+          relPath: res.relPath,
           startLine: s,
           endLine: e,
           totalLines: lines.length,

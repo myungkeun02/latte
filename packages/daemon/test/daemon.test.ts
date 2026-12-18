@@ -9,13 +9,20 @@ import {
   AppDeviceStore,
   buildPairUrl,
   createDaemonServer,
+  createHubLatteBridge,
   DevAlertMonitor,
   DevOrgStore,
+  generateDefaultMachineId,
   LiveActivityMonitor,
+  loadRelayCredentials,
   LocalTelemetryStore,
+  parseWorkspaceRoots,
+  registerMachine,
   RelayPushClient,
   RelayTunnelClient,
   runDoctor,
+  safeReadRepoFile,
+  saveRelayCredentials,
   type DaemonServer,
 } from '../src/index.js';
 
@@ -37,6 +44,9 @@ afterEach(async () => {
 async function startTestDaemon(opts: {
   latteRouter?: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<boolean>;
   publicUrl?: string;
+  extraRoots?: string[];
+  getLastSeq?: () => number;
+  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
 } = {}): Promise<{
   daemon: DaemonServer;
   baseUrl: string;
@@ -69,7 +79,10 @@ async function startTestDaemon(opts: {
     localToken,
     publicUrl: opts.publicUrl,
     userHome,
+    extraRoots: opts.extraRoots,
     latteRouter: opts.latteRouter,
+    getLastSeq: opts.getLastSeq,
+    getRelayStatus: opts.getRelayStatus,
   });
   const addr = await daemon.listen(0, '127.0.0.1');
   cleanups.push(async () => {
@@ -153,8 +166,9 @@ describe('@ax-devstudio/daemon', () => {
     const me = await fetch(`${baseUrl}/m/v1/app/me`, { headers: authHeaders }).then((r) => r.json() as Promise<Record<string, unknown>>);
     expect(me.deviceId).toBe(paired.deviceId);
 
-    const devList = await fetch(`${baseUrl}/m/v1/app/views/devices`, { headers: authHeaders }).then((r) => r.json() as Promise<{ devices: Array<{ id: string; current: boolean }> }>);
-    expect(devList.devices.some((d) => d.id === paired.deviceId && d.current)).toBe(true);
+    const devList = await fetch(`${baseUrl}/m/v1/app/views/devices`, { headers: authHeaders }).then((r) => r.json() as Promise<{ ok: boolean; data: { devices: Array<{ id: string; current: boolean }> } }>);
+    expect(devList.ok).toBe(true);
+    expect(devList.data.devices.some((d) => d.id === paired.deviceId && d.current)).toBe(true);
 
     // Token rotation: both old (7-day grace) and new tokens work
     const rotated = await fetch(`${baseUrl}/m/v1/app/rotate`, { method: 'POST', headers: authHeaders }).then((r) => r.json() as Promise<{ ok: boolean; token: string }>);
@@ -186,26 +200,26 @@ describe('@ax-devstudio/daemon', () => {
     });
     const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
 
-    const studio = await fetch(`${baseUrl}/m/v1/app/views/devstudio`, { headers }).then((r) => r.json() as Promise<Record<string, unknown>>);
+    const studio = await fetch(`${baseUrl}/m/v1/app/views/devstudio`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; data: { sessions: unknown[] } }>);
     expect(studio.ok).toBe(true);
-    expect(Array.isArray(studio.sessions)).toBe(true);
+    expect(Array.isArray(studio.data.sessions)).toBe(true);
 
-    // DevOrg createFolder + read
+    // DevOrg createFolder + read (both wrapped in { ok: true, data })
     const orgSet = await fetch(`${baseUrl}/m/v1/app/views/devorg/set`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ op: 'createFolder', name: 'Frontend' }),
-    }).then((r) => r.json() as Promise<{ ok: boolean; folderId: string; folders: Array<{ id: string; name: string }> }>);
+    }).then((r) => r.json() as Promise<{ ok: boolean; data: { folderId: string; folders: Array<{ id: string; name: string }> } }>);
     expect(orgSet.ok).toBe(true);
-    expect(orgSet.folders[0]?.name).toBe('Frontend');
+    expect(orgSet.data.folders[0]?.name).toBe('Frontend');
 
-    const usage = await fetch(`${baseUrl}/m/v1/app/views/usage?period=7d`, { headers }).then((r) => r.json() as Promise<Record<string, unknown>>);
+    const usage = await fetch(`${baseUrl}/m/v1/app/views/usage?period=7d`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; data: { period: string } }>);
     expect(usage.ok).toBe(true);
-    expect(usage.period).toBe('7d');
+    expect(usage.data.period).toBe('7d');
 
-    const models = await fetch(`${baseUrl}/m/v1/app/views/models`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; models: unknown[] }>);
+    const models = await fetch(`${baseUrl}/m/v1/app/views/models`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; data: { models: unknown[] } }>);
     expect(models.ok).toBe(true);
-    expect(models.models.length).toBeGreaterThan(0);
+    expect(models.data.models.length).toBeGreaterThan(0);
 
     // Mounted Latte router hook
     const latte = await fetch(`${baseUrl}/m/v1/app/latte/ask`, {
@@ -513,5 +527,410 @@ describe('@ax-devstudio/daemon', () => {
     expect(report.tools.map((t) => t.name)).toEqual(['claude', 'codex', 'agy', 'opencode', 'gemini', 'gh', 'git']);
     expect(report.tools.find((t) => t.name === 'git')?.installed).toBe(true);
     expect(report.studioHome).toBe(dir);
+  });
+
+  it('preserves pairing baseUrl from pairing/create through exchange', async () => {
+    const { baseUrl, localToken } = await startTestDaemon({ publicUrl: 'https://default.relay.example.com' });
+    const created = (await fetch(`${baseUrl}/m/v1/app/pairing/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'LAN iPhone', platform: 'ios', baseUrl: 'http://192.168.1.50:47620/' }),
+    }).then((r) => r.json())) as { ok: boolean; nonce: string; code: string; baseUrl: string };
+    expect(created.ok).toBe(true);
+    expect(created.baseUrl).toBe('http://192.168.1.50:47620');
+
+    const exchanged = (await fetch(`${baseUrl}/m/p/${created.nonce}/app`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: created.code }),
+    }).then((r) => r.json())) as { ok: boolean; baseUrl: string };
+    expect(exchanged.ok).toBe(true);
+    expect(exchanged.baseUrl).toBe('http://192.168.1.50:47620');
+  });
+
+  it('parses AX_WORKSPACE_ROOTS (colon & JSON with ~) and enforces symlink/secret/size confinement in files API', async () => {
+    const extraDir = await makeTempDir('ax-extra-root-');
+    const outsideDir = await makeTempDir('ax-outside-');
+    const { baseUrl, localToken, hub, telemetry, userHome } = await startTestDaemon({ extraRoots: [extraDir] });
+
+    // parseWorkspaceRoots handles colon-separated, JSON array, and ~ expansion
+    expect(parseWorkspaceRoots('~/work:/opt/repos:~/work', '/Users/alice')).toEqual([
+      path.resolve('/Users/alice/work'),
+      path.resolve('/opt/repos'),
+    ]);
+    expect(parseWorkspaceRoots(JSON.stringify(['~/custom', '/tmp/proj']), '/Users/alice')).toEqual([
+      path.resolve('/Users/alice/custom'),
+      path.resolve('/tmp/proj'),
+    ]);
+
+    // Prepare files inside extraDir and outsideDir
+    const repo = path.join(extraDir, 'demo-repo');
+    await fs.mkdir(path.join(repo, '.git'), { recursive: true });
+    await fs.mkdir(path.join(repo, '.aws'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'hello.ts'), 'export const answer = 42;\n');
+    await fs.writeFile(path.join(repo, '.env'), 'SECRET_KEY=topsecret\n');
+    await fs.writeFile(path.join(repo, '.env.local'), 'TOKEN=abc\n');
+    await fs.writeFile(path.join(repo, 'private.key'), 'PRIVATE KEY\n');
+    await fs.writeFile(path.join(repo, '.git', 'config'), '[core]\n');
+    await fs.writeFile(path.join(repo, '.aws', 'credentials'), 'aws_secret\n');
+    await fs.writeFile(path.join(repo, 'huge.bin'), Buffer.alloc(300 * 1024, 0x41));
+    await fs.writeFile(path.join(outsideDir, 'escape.txt'), 'OUTSIDE_SECRET');
+    await fs.symlink(path.join(outsideDir, 'escape.txt'), path.join(repo, 'link-escape.txt'));
+
+    // safeReadRepoFile allows normal file & blocks secrets, symlink escapes, and oversized files
+    const okFile = await safeReadRepoFile(repo, 'hello.ts', { userHome, extraRoots: [extraDir] });
+    expect(okFile.bytes.toString('utf8')).toContain('answer = 42');
+    await expect(safeReadRepoFile(repo, '.env', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, '.env.local', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, 'private.key', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, '.git/config', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, '.aws/credentials', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, 'link-escape.txt', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+    await expect(safeReadRepoFile(repo, 'huge.bin', { userHome, extraRoots: [extraDir] })).rejects.toThrow();
+
+    // Latte bridge readFileSnippet uses safeReadRepoFile
+    const bridge = createHubLatteBridge({ hub, telemetry, userHome, extraRoots: [extraDir] });
+    expect((await bridge.readFileSnippet(repo, 'hello.ts'))?.content).toContain('answer = 42');
+    expect(await bridge.readFileSnippet(repo, '.env')).toBeNull();
+    expect(await bridge.readFileSnippet(repo, 'link-escape.txt')).toBeNull();
+
+    // HTTP views/files/open + GET /files/<token>
+    const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
+    const openOk = await fetch(`${baseUrl}/m/v1/app/views/files/open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path: path.join(repo, 'hello.ts') }),
+    });
+    expect(openOk.status).toBe(200);
+    const opened = (await openOk.json()) as { ok: boolean; data: { url: string; name: string; size: number } };
+    expect(opened.ok).toBe(true);
+    expect(opened.data.url).toMatch(/^files\/mac_/);
+    expect(opened.data.name).toBe('hello.ts');
+
+    const downloaded = await fetch(`${baseUrl}/m/v1/app/${opened.data.url}`, { headers });
+    expect(downloaded.status).toBe(200);
+    expect(await downloaded.text()).toContain('answer = 42');
+
+    // Blocked symlink & .env via views/files/open return 403
+    const openEnv = await fetch(`${baseUrl}/m/v1/app/views/files/open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path: path.join(repo, '.env') }),
+    });
+    expect(openEnv.status).toBe(403);
+
+    const openSym = await fetch(`${baseUrl}/m/v1/app/views/files/open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path: path.join(repo, 'link-escape.txt') }),
+    });
+    expect(openSym.status).toBe(403);
+
+    // views/files/open allows binary/media up to 20MB (300KB huge.bin succeeds), but rejects >20MB with 413
+    const openMedium = await fetch(`${baseUrl}/m/v1/app/views/files/open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path: path.join(repo, 'huge.bin') }),
+    });
+    expect(openMedium.status).toBe(200);
+
+    // Create a >20MB sparse/filled file and verify 413 file_too_large
+    const tooLargePath = path.join(repo, 'over20mb.bin');
+    const fhLarge = await fs.open(tooLargePath, 'w');
+    try {
+      await fhLarge.truncate(20 * 1024 * 1024 + 1);
+    } finally {
+      await fhLarge.close();
+    }
+    const openHuge = await fetch(`${baseUrl}/m/v1/app/views/files/open`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ path: tooLargePath }),
+    });
+    expect(openHuge.status).toBe(413);
+
+    // Bounded FileHandle read enforces maxBytes + 1 strictly
+    const exactPlusOne = path.join(repo, 'exact-plus-one.txt');
+    await fs.writeFile(exactPlusOne, Buffer.alloc(1025, 0x61));
+    await expect(
+      safeReadRepoFile(repo, 'exact-plus-one.txt', { userHome, extraRoots: [extraDir], maxBytes: 1024 }),
+    ).rejects.toThrow();
+  });
+
+  it('honors validated X-Forwarded-Prefix for /r/<id> browser preview cookies & HTML rewrites and ignores forged prefixes', async () => {
+    const htmlApp = http.createServer((req, res) => {
+      if (req.url === '/app.js') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript' });
+        res.end('console.log("ok");');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>App</title></head><body><script src="/app.js"></script></body></html>');
+    });
+    const previewPort = 4100 + Math.floor(Math.random() * 4000);
+    await new Promise<void>((resolve) => htmlApp.listen(previewPort, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => htmlApp.close(() => resolve())));
+
+    const { baseUrl, localToken } = await startTestDaemon();
+
+    // Valid X-Forwarded-Prefix: /r/mac-1
+    const res1 = await fetch(`${baseUrl}/m/v1/app/dev/web/local/${previewPort}/`, {
+      headers: {
+        Authorization: `Bearer ${localToken}`,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Prefix': '/r/mac-1',
+      },
+    });
+    expect(res1.status).toBe(200);
+    const html = await res1.text();
+    expect(html).toContain(`<base href="/r/mac-1/m/v1/app/dev/web/local/${previewPort}/">`);
+    expect(html).toContain(`src="/r/mac-1/m/v1/app/dev/web/local/${previewPort}/app.js"`);
+    const setCookie = res1.headers.get('set-cookie') ?? '';
+    expect(setCookie).toContain(`Path=/r/mac-1/m/v1/app/dev/web/local/${previewPort}/`);
+    expect(setCookie).toContain('Secure');
+
+    // Cookie works with matching X-Forwarded-Prefix
+    const cookiePair = setCookie.split(';')[0]!;
+    const res2 = await fetch(`${baseUrl}/m/v1/app/dev/web/local/${previewPort}/app.js`, {
+      headers: { Cookie: cookiePair, 'X-Forwarded-Prefix': '/r/mac-1' },
+    });
+    expect(res2.status).toBe(200);
+    expect(await res2.text()).toContain('console.log("ok")');
+
+    // Invalid/forged X-Forwarded-Prefix is ignored
+    const resForged = await fetch(`${baseUrl}/m/v1/app/dev/web/local/${previewPort}/`, {
+      headers: {
+        Authorization: `Bearer ${localToken}`,
+        'X-Forwarded-Prefix': '/../../evil',
+      },
+    });
+    expect(resForged.status).toBe(200);
+    const forgedCookie = resForged.headers.get('set-cookie') ?? '';
+    expect(forgedCookie).toContain(`Path=/m/v1/app/dev/web/local/${previewPort}/`);
+    expect(forgedCookie).not.toContain('evil');
+  });
+
+  it('enforces 8-per-device SSE slot limit (429 too_many_streams) on Latte /stream', async () => {
+    const openResponses: http.ServerResponse[] = [];
+    const { baseUrl, localToken } = await startTestDaemon({
+      latteRouter: async (req, res) => {
+        if (req.url === '/m/v1/app/stream') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          res.write(': open\n\n');
+          openResponses.push(res);
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const controllers: AbortController[] = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        const ac = new AbortController();
+        controllers.push(ac);
+        const r = await fetch(`${baseUrl}/m/v1/app/stream`, {
+          headers: { Authorization: `Bearer ${localToken}` },
+          signal: ac.signal,
+        });
+        expect(r.status).toBe(200);
+        const reader = r.body!.getReader();
+        await reader.read();
+      }
+      // 9th concurrent stream for the same device MUST fail with 429
+      const ninth = await fetch(`${baseUrl}/m/v1/app/stream`, {
+        headers: { Authorization: `Bearer ${localToken}` },
+      });
+      expect(ninth.status).toBe(429);
+      const body = (await ninth.json()) as { ok: boolean; error: string };
+      expect(body).toEqual({ ok: false, error: 'too_many_streams' });
+    } finally {
+      for (const ac of controllers) ac.abort();
+      for (const r of openResponses) r.end();
+    }
+  });
+
+  it('registers machine with relay, saves 0600 relay.json, generates random machineId, and stops on 401', async () => {
+    const id1 = generateDefaultMachineId('My MacBook.local');
+    const id2 = generateDefaultMachineId('My MacBook.local');
+    expect(id1).toMatch(/^my-macbook-[0-9a-f]{4}$/);
+    expect(id2).toMatch(/^my-macbook-[0-9a-f]{4}$/);
+
+    // Mock relay registration endpoint + 401 tunnel endpoint
+    let connectAttempts = 0;
+    const mockRelay = http.createServer((req, res) => {
+      if (req.url === '/v1/machines/register' && req.method === 'POST') {
+        expect(req.headers['x-registration-token']).toBe('reg-tok-123');
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            machineId: 'my-mac-a1b2',
+            machineSecret: 'sec_super_secret_value_1234',
+            relayUrl: 'https://my-mac-a1b2.relay.example.com',
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    mockRelay.on('upgrade', (_req, socket) => {
+      connectAttempts += 1;
+      socket.write('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+    });
+    await new Promise<void>((resolve) => mockRelay.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => mockRelay.close(() => resolve())));
+    const relayPort = (mockRelay.address() as { port: number }).port;
+    const relayUrl = `http://127.0.0.1:${relayPort}`;
+
+    const reg = await registerMachine({
+      relayUrl,
+      machineId: 'my-mac-a1b2',
+      registrationToken: 'reg-tok-123',
+      label: 'My Mac',
+    });
+    expect(reg.machineId).toBe('my-mac-a1b2');
+    expect(reg.machineSecret).toBe('sec_super_secret_value_1234');
+
+    // Save & reload relay.json with mode 0600
+    const home = await makeTempDir('ax-relay-creds-');
+    const savedPath = await saveRelayCredentials(home, {
+      relayUrl,
+      machineId: reg.machineId,
+      machineSecret: reg.machineSecret,
+      registeredAt: new Date().toISOString(),
+    });
+    const st = await fs.stat(savedPath);
+    expect(st.mode & 0o777).toBe(0o600);
+    const loaded = await loadRelayCredentials(home);
+    expect(loaded?.machineId).toBe('my-mac-a1b2');
+    expect(loaded?.machineSecret).toBe('sec_super_secret_value_1234');
+
+    // RelayTunnelClient stops infinite reconnect loop after 1 attempt on 401
+    const logs: string[] = [];
+    let authCode: number | undefined;
+    const client = new RelayTunnelClient({
+      relayUrl,
+      machineId: 'my-mac-a1b2',
+      machineSecret: 'wrong-secret',
+      localPort: 47620,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 40,
+      onAuthError: (code) => {
+        authCode = code;
+      },
+      onLog: (line) => logs.push(line),
+    });
+    client.start();
+    cleanups.push(() => client.stop());
+
+    await new Promise((r) => setTimeout(r, 150));
+    expect(authCode).toBe(401);
+    expect(client.authRejected).toBe(true);
+    expect(client.isConnected).toBe(false);
+    expect(connectAttempts).toBe(1);
+    expect(logs.some((l) => l.includes('Relay rejected machine credentials (401)') && l.includes('ax-devstudio relay register'))).toBe(true);
+  });
+
+  it('uses AX_OPEN category for proposal alerts and preserves corrupted devices.json backup instead of wiping', async () => {
+    const dir = await makeTempDir('ax-p2-');
+    const devFile = path.join(dir, 'devices.json');
+    await fs.writeFile(devFile, '{ not valid json !!!', 'utf8');
+    const corruptStore = new AppDeviceStore({ file: devFile });
+    await expect(corruptStore.listActive()).rejects.toThrow(/Corrupted devices store/);
+    const entries = await fs.readdir(dir);
+    const corruptCountAfterFirst = entries.filter((name) => name.startsWith('devices.json.corrupt.')).length;
+    expect(corruptCountAfterFirst).toBe(1);
+    // Repeated load fails closed without creating additional backup files
+    await expect(corruptStore.listActive()).rejects.toThrow(/Corrupted devices store/);
+    const entries2 = await fs.readdir(dir);
+    expect(entries2.filter((name) => name.startsWith('devices.json.corrupt.')).length).toBe(1);
+
+    // Structural corruption (valid JSON, wrong shape) also fails closed & backs up once
+    const dir2 = await makeTempDir('ax-struct-corrupt-');
+    const devFile2 = path.join(dir2, 'devices.json');
+    await fs.writeFile(devFile2, JSON.stringify({ v: 1, devices: {}, pairings: [] }), 'utf8');
+    const structStore = new AppDeviceStore({ file: devFile2 });
+    await expect(structStore.listActive()).rejects.toThrow(/Corrupted devices store/);
+    await expect(structStore.listActive()).rejects.toThrow(/Corrupted devices store/);
+    const entries3 = await fs.readdir(dir2);
+    expect(entries3.filter((name) => name.startsWith('devices.json.corrupt.')).length).toBe(1);
+
+    // Proposal waiting kind uses category AX_OPEN (not DEV_PERM)
+    const { devices, hub } = await startTestDaemon();
+    const p = await devices.createPairing({ name: 'Alert Phone', platform: 'ios' });
+    const ex = await devices.exchange(p.nonce, p.code);
+    if (ex.status !== 'ok') throw new Error('pair failed');
+    await devices.registerPush(ex.device.id, { token: 'c'.repeat(64), environment: 'development', topic: 'dev.axstudio.app' });
+    const sent: Array<{ category?: string }> = [];
+    const push = new RelayPushClient({
+      relayUrl: 'https://relay.example.com',
+      machineId: 'm1',
+      machineSecret: 'sec',
+      devices,
+      fetchImpl: (async (_u, init) => {
+        sent.push(JSON.parse(String(init?.body ?? '{}')) as { category?: string });
+        return new Response(JSON.stringify({ ok: true, status: 200, shouldClearToken: false }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const alerts = new DevAlertMonitor({ hub, devices, push, hasActiveStream: () => false });
+    await alerts.onSummary({
+      id: 's_prop',
+      host: 'local',
+      title: 'Refactor auth',
+      model: 'claude:opus',
+      status: 'running',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      waiting: { id: 'prop_1', kind: 'proposal', title: 'Spawn worker for tests', count: 1 },
+    } as never);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.category).toBe('AX_OPEN');
+  });
+
+  it('propagates HTTP 401 httpStatus on ws_close when PTY upgrade fails auth through RelayTunnelClient', async () => {
+    const { baseUrl } = await startTestDaemon();
+    const daemonPort = Number(new URL(baseUrl).port);
+
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    const relayServer = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    relayServer.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('message', (data, isBinary) => {
+          if (!isBinary) {
+            receivedFrames.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+          }
+        });
+        // Ask daemon to open an unauthenticated PTY WebSocket -> daemon responds HTTP 401
+        ws.send(
+          JSON.stringify({
+            type: 'ws_open',
+            streamId: 'pty-unauth-1',
+            path: '/m/v1/app/dev/pty',
+            headers: {},
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => relayServer.listen(0, '127.0.0.1', resolve));
+    const relayPort = (relayServer.address() as AddressInfo).port;
+    cleanups.push(() => new Promise<void>((resolve) => { wss.close(); relayServer.close(() => resolve()); }));
+
+    const client = new RelayTunnelClient({
+      relayUrl: `http://127.0.0.1:${relayPort}`,
+      machineId: 'pty-test-mac',
+      machineSecret: 'secret-1234567890',
+      localPort: daemonPort,
+    });
+    client.start();
+    cleanups.push(() => client.stop());
+
+    await new Promise((r) => setTimeout(r, 250));
+    const closeFrame = receivedFrames.find((f) => f.type === 'ws_close' && f.streamId === 'pty-unauth-1');
+    expect(closeFrame).toBeDefined();
+    expect(closeFrame?.httpStatus).toBe(401);
   });
 });

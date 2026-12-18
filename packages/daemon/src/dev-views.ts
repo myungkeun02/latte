@@ -8,16 +8,26 @@
  * - `views/models`
  * - `views/devices`
  */
+import { randomBytes } from 'node:crypto';
+import { promises as fs } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
   DEV_ACTIONS,
   defaultReviewerFor,
   devModels,
+  isAllowedRepoPath,
   MODEL_ACCOUNTS,
   type DevHub,
   type DevSessionDetail,
   type DevTool,
 } from '@ax-devstudio/core';
+import {
+  DEFAULT_SAFE_FILE_MAX_BYTES,
+  FILE_VIEWER_MAX_BYTES,
+  isBlockedSecretPath,
+  safeReadRepoFile,
+} from './latte-bridge.js';
 import { DaemonHttpError, type AppDeviceStore, type DevOrgStore, type LocalTelemetryStore } from './storage.js';
 
 export interface DaemonCaller {
@@ -362,6 +372,244 @@ export function createModelsView(hub: DevHub, userHome = os.homedir()): DaemonVi
         accounts: MODEL_ACCOUNTS,
         purposeLabels: {},
         generatedAt: new Date().toISOString(),
+      };
+    },
+  };
+}
+
+export interface OpenedFileHandle {
+  repoRoot: string;
+  relPath: string;
+  name: string;
+  size: number;
+  contentType: string;
+  deviceId: string;
+  local: boolean;
+  expiresAt: number;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.ts': 'text/plain; charset=utf-8',
+  '.tsx': 'text/plain; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.swift': 'text/plain; charset=utf-8',
+  '.py': 'text/plain; charset=utf-8',
+  '.go': 'text/plain; charset=utf-8',
+  '.rs': 'text/plain; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+};
+
+function guessContentType(name: string): string {
+  const ext = path.extname(name).toLowerCase();
+  return MIME_BY_EXT[ext] ?? 'application/octet-stream';
+}
+
+function allowedWorkspaceRoots(userHome: string, extraRoots: string[] = []): string[] {
+  const raw = [
+    ...(userHome ? [path.resolve(userHome, 'dev'), path.resolve(userHome, 'projects')] : []),
+    ...extraRoots.filter(Boolean).map((r) => path.resolve(r)),
+  ];
+  return [...new Set(raw)];
+}
+
+async function resolveRootForPath(
+  absPath: string,
+  userHome: string,
+  extraRoots: string[] = [],
+): Promise<{ root: string; relPath: string } | null> {
+  const resolved = path.resolve(absPath);
+  const roots = allowedWorkspaceRoots(userHome, extraRoots);
+  for (const r of roots) {
+    if (resolved === r || resolved.startsWith(`${r}${path.sep}`)) {
+      return { root: r, relPath: path.relative(r, resolved) };
+    }
+  }
+  // Fallback comparing realpaths (handles macOS /var -> /private/var)
+  let realTarget: string;
+  try {
+    realTarget = await fs.realpath(resolved);
+  } catch {
+    return null;
+  }
+  for (const r of roots) {
+    try {
+      const realRoot = await fs.realpath(r);
+      if (realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`)) {
+        return { root: realRoot, relPath: path.relative(realRoot, realTarget) };
+      }
+    } catch {
+      /* ignore missing root */
+    }
+  }
+  return null;
+}
+
+const OPEN_FILE_TTL_MS = 15 * 60_000;
+const MAX_OPEN_FILES = 200;
+
+export function createFilesView(opts: {
+  userHome: string;
+  extraRoots?: string[];
+  maxBytes?: number;
+  openMaxBytes?: number;
+  openTokens: Map<string, OpenedFileHandle>;
+}): DaemonView {
+  const maxBytes = opts.maxBytes ?? DEFAULT_SAFE_FILE_MAX_BYTES;
+  const openMaxBytes = opts.openMaxBytes ?? FILE_VIEWER_MAX_BYTES;
+  const extraRoots = opts.extraRoots ?? [];
+
+  return {
+    name: 'files',
+    version: 1,
+    actions: ['open'],
+    async read(q) {
+      const repoParam = q.get('repo')?.trim();
+      const pathParam = q.get('path')?.trim();
+
+      // Single file preview when both repo & path are provided
+      if (repoParam && pathParam) {
+        const res = await safeReadRepoFile(repoParam, pathParam, {
+          userHome: opts.userHome,
+          extraRoots,
+          maxBytes,
+        });
+        return {
+          path: res.realTarget,
+          relPath: res.relPath,
+          name: res.name,
+          size: res.size,
+          contentType: guessContentType(res.name),
+          content: res.bytes.toString('utf8'),
+        };
+      }
+
+      // Directory listing when ?path=<dir> is provided
+      if (pathParam) {
+        const absDir = path.resolve(pathParam);
+        if (!isAllowedRepoPath(absDir, opts.userHome, extraRoots)) {
+          throw new DaemonHttpError(403, 'forbidden_root', '허용된 작업 공간 밖의 폴더에는 접근할 수 없어요.');
+        }
+        let realDir: string;
+        try {
+          realDir = await fs.realpath(absDir);
+        } catch {
+          throw new DaemonHttpError(404, 'not_found', '폴더를 찾지 못했어요.');
+        }
+        if (!isAllowedRepoPath(realDir, opts.userHome, extraRoots)) {
+          throw new DaemonHttpError(403, 'forbidden_root', '허용된 작업 공간 밖의 폴더에는 접근할 수 없어요.');
+        }
+        const entries = await fs.readdir(realDir, { withFileTypes: true });
+        const items: Array<{ name: string; path: string; isDir: boolean; size?: number }> = [];
+        for (const entry of entries) {
+          if (items.length >= 200) break;
+          if (entry.name === '.git' || entry.name === 'node_modules') continue;
+          const full = path.join(realDir, entry.name);
+          if (isBlockedSecretPath(entry.name, full)) continue;
+          if (entry.isSymbolicLink()) {
+            try {
+              const target = await fs.realpath(full);
+              if (!target.startsWith(`${realDir}${path.sep}`) || isBlockedSecretPath(entry.name, target)) continue;
+              const st = await fs.stat(target);
+              items.push({ name: entry.name, path: full, isDir: st.isDirectory(), ...(st.isFile() ? { size: st.size } : {}) });
+            } catch {
+              continue;
+            }
+          } else if (entry.isDirectory()) {
+            items.push({ name: entry.name, path: full, isDir: true });
+          } else if (entry.isFile()) {
+            const st = await fs.stat(full).catch(() => null);
+            items.push({ name: entry.name, path: full, isDir: false, ...(st ? { size: st.size } : {}) });
+          }
+        }
+        return { path: realDir, items };
+      }
+
+      // Default: return existing allowed workspace roots
+      const roots = allowedWorkspaceRoots(opts.userHome, extraRoots);
+      const existing: Array<{ name: string; path: string; isDir: boolean }> = [];
+      for (const r of roots) {
+        try {
+          const st = await fs.stat(r);
+          if (st.isDirectory()) existing.push({ name: path.basename(r), path: r, isDir: true });
+        } catch {
+          /* ignore non-existent root */
+        }
+      }
+      return { roots: existing.map((x) => x.path), items: existing };
+    },
+
+    async act(action, body, caller) {
+      if (action !== 'open') {
+        throw new DaemonHttpError(404, 'not_found', '알 수 없는 파일 동작이에요.');
+      }
+      const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
+      const rawRepo = typeof body.repo === 'string' ? body.repo.trim() : '';
+      if (!rawPath) {
+        throw new DaemonHttpError(400, 'invalid_path', '열 파일 경로를 알려 주세요.');
+      }
+
+      let repoRoot: string;
+      let relPath: string;
+      if (rawRepo) {
+        repoRoot = rawRepo;
+        relPath = rawPath;
+      } else {
+        const resolved = await resolveRootForPath(rawPath, opts.userHome, extraRoots);
+        if (!resolved || !resolved.relPath) {
+          throw new DaemonHttpError(403, 'forbidden_root', '허용된 작업 공간 밖의 파일은 열 수 없어요.');
+        }
+        repoRoot = resolved.root;
+        relPath = resolved.relPath;
+      }
+
+      const file = await safeReadRepoFile(repoRoot, relPath, {
+        userHome: opts.userHome,
+        extraRoots,
+        maxBytes: openMaxBytes,
+      });
+
+      const now = Date.now();
+      for (const [k, v] of opts.openTokens) {
+        if (v.expiresAt <= now) opts.openTokens.delete(k);
+      }
+      while (opts.openTokens.size >= MAX_OPEN_FILES) {
+        const oldest = opts.openTokens.keys().next().value;
+        if (oldest) opts.openTokens.delete(oldest);
+      }
+
+      const token = `mac_${randomBytes(18).toString('base64url')}`;
+      const contentType = guessContentType(file.name);
+      opts.openTokens.set(token, {
+        repoRoot: file.realRoot,
+        relPath: file.relPath,
+        name: file.name,
+        size: file.size,
+        contentType,
+        deviceId: caller.deviceId,
+        local: caller.local,
+        expiresAt: now + OPEN_FILE_TTL_MS,
+      });
+
+      return {
+        url: `files/${token}`,
+        name: file.name,
+        size: file.size,
+        contentType,
       };
     },
   };

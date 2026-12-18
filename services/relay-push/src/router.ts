@@ -6,9 +6,11 @@ import type { RelayPushConfig } from './config.js';
 import { handlePushSendHttp } from './push-routes.js';
 import { isValidMachineId, type RelayMachineRegistry } from './registry.js';
 import {
+  constantTimeStringEqual,
   extractBearerToken,
   extractClientIp,
   isPairingEndpoint,
+  isRequestFromTrustedProxy,
   type RelayLogger,
   type RelaySecurityGuards,
 } from './security.js';
@@ -63,13 +65,25 @@ function sendJson(
   res.end(payload);
 }
 
-function writeUpgradeError(socket: Duplex, status: number, text: string, body: unknown): void {
+function writeUpgradeError(
+  socket: Duplex,
+  status: number,
+  text: string,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   if (socket.destroyed) return;
   const payload = JSON.stringify(body);
+  const extra = extraHeaders
+    ? Object.entries(extraHeaders)
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join('')
+    : '';
   socket.write(
     `HTTP/1.1 ${status} ${text}\r\n` +
       `Content-Type: application/json; charset=utf-8\r\n` +
       `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
+      extra +
       `Connection: close\r\n\r\n` +
       payload,
   );
@@ -106,7 +120,7 @@ export function extractSubdomainMachineId(hostHeader: string | undefined, relayB
 
 export function resolveRequestProto(req: http.IncomingMessage, config: RelayPushConfig): 'http' | 'https' {
   if (config.forceHttpsProto) return 'https';
-  if (config.trustProxy) {
+  if (isRequestFromTrustedProxy(req, config.trustProxy, config.trustedProxies)) {
     const xfp = singleHeader(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
     if (xfp === 'https') return 'https';
     if (xfp === 'http') return 'http';
@@ -117,8 +131,12 @@ export function resolveRequestProto(req: http.IncomingMessage, config: RelayPush
   return 'http';
 }
 
-export function resolveEffectiveHost(req: http.IncomingMessage, trustProxy: boolean): string | undefined {
-  if (trustProxy) {
+export function resolveEffectiveHost(
+  req: http.IncomingMessage,
+  trustProxy: boolean,
+  trustedProxies: readonly string[] = [],
+): string | undefined {
+  if (isRequestFromTrustedProxy(req, trustProxy, trustedProxies)) {
     const xfh = singleHeader(req.headers['x-forwarded-host'])?.split(',')[0]?.trim();
     if (xfh) return xfh;
   }
@@ -135,7 +153,7 @@ export function resolveRoute(req: http.IncomingMessage, config: RelayPushConfig)
   const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
   const query = qIdx === -1 ? '' : rawUrl.slice(qIdx);
 
-  const effectiveHost = resolveEffectiveHost(req, config.trustProxy);
+  const effectiveHost = resolveEffectiveHost(req, config.trustProxy, config.trustedProxies);
   const subdomainMachineId = extractSubdomainMachineId(effectiveHost, config.relayBaseDomain);
 
   // Per-machine subdomain mode: https://<machineId>.<relayBaseDomain>/m/v1/app/...
@@ -233,6 +251,7 @@ async function readSmallJsonBody(req: http.IncomingMessage, maxBytes = 16 * 1024
 async function handleMachineRegister(
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  clientIp: string,
   deps: RouterDeps,
 ): Promise<void> {
   if (req.method !== 'POST') {
@@ -245,11 +264,27 @@ async function handleMachineRegister(
     return;
   }
 
+  const regRate = deps.security.registration.consume(clientIp);
+  if (!regRate.allowed) {
+    deps.log({
+      level: 'warn',
+      event: 'machine_register_rate_limited',
+      status: 429,
+    });
+    sendJson(
+      res,
+      429,
+      { ok: false, error: 'registration_rate_limited', retryAfterSec: regRate.retryAfterSec },
+      { 'retry-after': String(regRate.retryAfterSec) },
+    );
+    return;
+  }
+
   if (deps.config.registrationToken) {
     const provided =
       singleHeader(req.headers['x-registration-token']) ??
       extractBearerToken(req.headers.authorization);
-    if (provided !== deps.config.registrationToken) {
+    if (!constantTimeStringEqual(provided, deps.config.registrationToken)) {
       sendJson(res, 401, { ok: false, error: 'invalid_registration_token' });
       return;
     }
@@ -338,7 +373,7 @@ function handleFederationRequest(
   delete req.headers['x-relay-machine-secret'];
 
   const forwardedProto = resolveRequestProto(req, deps.config);
-  const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy);
+  const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
 
   deps.log({
     level: 'info',
@@ -361,7 +396,7 @@ export async function routeHttpRequest(
   res: http.ServerResponse,
   deps: RouterDeps,
 ): Promise<void> {
-  const clientIp = extractClientIp(req, deps.config.trustProxy);
+  const clientIp = extractClientIp(req, deps.config.trustProxy, deps.config.trustedProxies);
   const route = resolveRoute(req, deps.config);
 
   if (route.kind === 'health') {
@@ -391,7 +426,7 @@ export async function routeHttpRequest(
 
   switch (route.kind) {
     case 'machine_register':
-      await handleMachineRegister(req, res, deps);
+      await handleMachineRegister(req, res, clientIp, deps);
       return;
 
     case 'push_send':
@@ -467,7 +502,7 @@ export async function routeHttpRequest(
       }
 
       const forwardedProto = resolveRequestProto(req, deps.config);
-      const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy);
+      const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
 
       deps.log({
         level: 'info',
@@ -508,7 +543,46 @@ export function routeUpgradeRequest(
   deps: RouterDeps,
 ): void {
   const route = resolveRoute(req, deps.config);
-  const clientIp = extractClientIp(req, deps.config.trustProxy);
+  const clientIp = extractClientIp(req, deps.config.trustProxy, deps.config.trustedProxies);
+
+  // Per-IP rate limiting across all WebSocket upgrade routes (/tunnel/connect and proxied WS)
+  const wsRate = deps.security.wsUpgrade.consume(clientIp);
+  if (!wsRate.allowed) {
+    deps.log({
+      level: 'warn',
+      event: 'ws_upgrade_rate_limited',
+      status: 429,
+      path: req.url,
+    });
+    writeUpgradeError(
+      socket,
+      429,
+      'Too Many Requests',
+      {
+        ok: false,
+        error: 'ws_upgrade_rate_limited',
+        retryAfterSec: wsRate.retryAfterSec,
+      },
+      { 'Retry-After': String(wsRate.retryAfterSec) },
+    );
+    return;
+  }
+
+  const ipRate = deps.security.perIp.consume(clientIp);
+  if (!ipRate.allowed) {
+    writeUpgradeError(
+      socket,
+      429,
+      'Too Many Requests',
+      {
+        ok: false,
+        error: 'rate_limited',
+        retryAfterSec: ipRate.retryAfterSec,
+      },
+      { 'Retry-After': String(ipRate.retryAfterSec) },
+    );
+    return;
+  }
 
   if (route.kind === 'tunnel_connect') {
     deps.tunnelManager.handleDaemonUpgrade(req, socket, head);
@@ -516,18 +590,24 @@ export function routeUpgradeRequest(
   }
 
   if (route.kind === 'machine_proxy') {
-    const ipRate = deps.security.perIp.consume(clientIp);
-    if (!ipRate.allowed) {
-      writeUpgradeError(socket, 429, 'Too Many Requests', {
-        ok: false,
-        error: 'rate_limited',
-        retryAfterSec: ipRate.retryAfterSec,
-      });
+    const machineRate = deps.security.perMachine.consume(route.machineId);
+    if (!machineRate.allowed) {
+      writeUpgradeError(
+        socket,
+        429,
+        'Too Many Requests',
+        {
+          ok: false,
+          error: 'machine_rate_limited',
+          retryAfterSec: machineRate.retryAfterSec,
+        },
+        { 'Retry-After': String(machineRate.retryAfterSec) },
+      );
       return;
     }
 
     const forwardedProto = resolveRequestProto(req, deps.config);
-    const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy);
+    const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
 
     deps.log({
       level: 'info',

@@ -35,6 +35,112 @@ export function resolveDefaultHostLabel(explicit?: string): string {
   return os.hostname().replace(/\.local$/i, '') || 'Local Machine';
 }
 
+export function generateDefaultMachineId(hostname?: string, randHex?: string): string {
+  const base = (hostname ?? os.hostname())
+    .toLowerCase()
+    .replace(/\.local$/i, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 26);
+  const prefix = base && /^[a-z0-9]/.test(base) ? base : 'mac';
+  const suffix = (randHex ?? randomBytes(2).toString('hex')).toLowerCase().replace(/[^0-9a-f]/g, '').slice(0, 4).padEnd(4, '0');
+  return `${prefix}-${suffix}`;
+}
+
+export function parseWorkspaceRoots(raw?: string, userHome = os.homedir()): string[] {
+  const trimmed = raw?.trim();
+  if (!trimmed) return [];
+  let items: string[] = [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        items = parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {
+      items = trimmed.split(':');
+    }
+  } else {
+    items = trimmed.split(':');
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    const s = item.trim();
+    if (!s) continue;
+    const expanded = s === '~' ? userHome : s.startsWith('~/') ? path.join(userHome, s.slice(2)) : s;
+    const resolved = path.resolve(expanded);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export interface SavedRelayCredentials {
+  relayUrl: string;
+  machineId: string;
+  machineSecret: string;
+  registeredAt: string;
+}
+
+export function normalizeRelayUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export async function loadRelayCredentials(axHome: string): Promise<SavedRelayCredentials | undefined> {
+  const file = path.join(axHome, 'relay.json');
+  try {
+    const raw = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<SavedRelayCredentials>;
+    if (
+      typeof raw.relayUrl === 'string' &&
+      raw.relayUrl.trim() &&
+      typeof raw.machineId === 'string' &&
+      raw.machineId.trim() &&
+      typeof raw.machineSecret === 'string' &&
+      raw.machineSecret.trim()
+    ) {
+      return {
+        relayUrl: normalizeRelayUrl(raw.relayUrl),
+        machineId: raw.machineId.trim(),
+        machineSecret: raw.machineSecret.trim(),
+        registeredAt: typeof raw.registeredAt === 'string' ? raw.registeredAt : new Date(0).toISOString(),
+      };
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveRelayCredentials(axHome: string, creds: SavedRelayCredentials): Promise<string> {
+  const file = path.join(axHome, 'relay.json');
+  await fs.mkdir(axHome, { recursive: true, mode: 0o700 });
+  const payload: SavedRelayCredentials = {
+    relayUrl: normalizeRelayUrl(creds.relayUrl),
+    machineId: creds.machineId.trim(),
+    machineSecret: creds.machineSecret.trim(),
+    registeredAt: creds.registeredAt || new Date().toISOString(),
+  };
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  await fs.rename(tmp, file);
+  return file;
+}
+
+export function validatePairingBaseUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return undefined;
+  }
+}
+
 export class DaemonHttpError extends Error {
   constructor(
     readonly status: number,
@@ -83,10 +189,13 @@ export interface PendingPairing {
   codeHash: string;
   name: string;
   platform: DevicePlatform;
+  baseUrl?: string;
   expiresAt: string;
   attempts: number;
   usedAt?: string;
 }
+
+export type PairingRecord = PendingPairing;
 
 export interface DeviceFile {
   v: 1;
@@ -95,7 +204,7 @@ export interface DeviceFile {
 }
 
 export type PairingExchange =
-  | { status: 'ok'; device: AppDevice; token: string }
+  | { status: 'ok'; device: AppDevice; token: string; pairingBaseUrl?: string }
   | { status: 'wrong'; attemptsLeft: number }
   | { status: 'expired' }
   | { status: 'burned' };
@@ -159,6 +268,7 @@ export class AppDeviceStore {
   private readonly random: (n: number) => Buffer;
   private chain: Promise<unknown> = Promise.resolve();
   private tmpSeq = 0;
+  private corruptBackedUp = false;
 
   constructor(opts: { file: string; now?: () => Date; random?: (n: number) => Buffer }) {
     this.file = opts.file;
@@ -170,16 +280,22 @@ export class AppDeviceStore {
     return this.load();
   }
 
-  async createPairing(input: { name: string; platform: DevicePlatform }): Promise<{ nonce: string; code: string; expiresAt: string }> {
+  async createPairing(input: {
+    name: string;
+    platform: DevicePlatform;
+    baseUrl?: string;
+  }): Promise<{ nonce: string; code: string; expiresAt: string; baseUrl?: string }> {
     return this.mutate((file) => {
       const now = this.now();
       const nonce = this.random(16).toString('base64url');
       const code = sixDigitCode(this.random(4));
+      const baseUrl = validatePairingBaseUrl(input.baseUrl);
       const pairing: PendingPairing = {
         nonce,
         codeHash: hashToken(code),
         name: input.name.trim() || 'Device',
         platform: input.platform,
+        ...(baseUrl ? { baseUrl } : {}),
         expiresAt: new Date(now.getTime() + PAIRING_TTL_MS).toISOString(),
         attempts: 0,
       };
@@ -187,7 +303,7 @@ export class AppDeviceStore {
       const cutoff = now.getTime() - PRUNE_PAIRINGS_AFTER_MS;
       file.pairings = file.pairings.filter((p) => Date.parse(p.expiresAt) > cutoff);
       file.pairings.push(pairing);
-      return { value: { nonce, code, expiresAt: pairing.expiresAt }, changed: true };
+      return { value: { nonce, code, expiresAt: pairing.expiresAt, ...(baseUrl ? { baseUrl } : {}) }, changed: true };
     });
   }
 
@@ -226,7 +342,11 @@ export class AppDeviceStore {
       };
       makeRoom(file.devices);
       file.devices.push(device);
-      return { value: { status: 'ok', device, token }, changed: true };
+      const pairingBaseUrl = validatePairingBaseUrl(pairing.baseUrl);
+      return {
+        value: { status: 'ok', device, token, ...(pairingBaseUrl ? { pairingBaseUrl } : {}) },
+        changed: true,
+      };
     });
   }
 
@@ -351,15 +471,43 @@ export class AppDeviceStore {
   }
 
   private async load(): Promise<DeviceFile> {
+    let text: string;
     try {
-      const raw = JSON.parse(await fs.readFile(this.file, 'utf8')) as Partial<DeviceFile>;
+      text = await fs.readFile(this.file, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { v: 1, devices: [], pairings: [] };
+      }
+      throw err;
+    }
+    try {
+      const raw: unknown = JSON.parse(text);
+      if (
+        typeof raw !== 'object' ||
+        raw === null ||
+        Array.isArray(raw) ||
+        (raw as Record<string, unknown>).v !== 1 ||
+        !Array.isArray((raw as Record<string, unknown>).devices) ||
+        !Array.isArray((raw as Record<string, unknown>).pairings)
+      ) {
+        throw new Error('devices.json must have { v: 1, devices: [], pairings: [] }');
+      }
+      const valid = raw as DeviceFile;
+      this.corruptBackedUp = false;
       return {
         v: 1,
-        devices: Array.isArray(raw.devices) ? raw.devices : [],
-        pairings: Array.isArray(raw.pairings) ? raw.pairings : [],
+        devices: valid.devices,
+        pairings: valid.pairings,
       };
-    } catch {
-      return { v: 1, devices: [], pairings: [] };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!this.corruptBackedUp) {
+        this.corruptBackedUp = true;
+        const backup = `${this.file}.corrupt.${Date.now()}`;
+        await fs.copyFile(this.file, backup).catch(() => undefined);
+        throw new Error(`Corrupted devices store at ${this.file} (backed up to ${backup}): ${reason}`);
+      }
+      throw new Error(`Corrupted devices store at ${this.file}: ${reason}`);
     }
   }
 
@@ -523,6 +671,7 @@ export function applyDevOrg(
 export class DevOrgStore {
   private chain: Promise<unknown> = Promise.resolve();
   private tmpSeq = 0;
+  private corruptBackedUp = false;
 
   constructor(readonly file: string) {}
 

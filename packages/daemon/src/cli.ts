@@ -25,15 +25,20 @@ import {
 import { runDoctor } from './doctor.js';
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
-import { RelayTunnelClient } from './relay-client.js';
+import { registerMachine, RelayTunnelClient } from './relay-client.js';
 import { createDaemonServer, DEFAULT_DAEMON_PORT } from './server.js';
 import {
   AppDeviceStore,
   DevOrgStore,
+  generateDefaultMachineId,
+  loadRelayCredentials,
   LocalTelemetryStore,
+  normalizeRelayUrl,
+  parseWorkspaceRoots,
   resolveDefaultHostId,
   resolveDefaultHostLabel,
   resolveStudioHome,
+  saveRelayCredentials,
   type DevicePlatform,
 } from './storage.js';
 
@@ -74,6 +79,110 @@ export function buildRelayPublicUrl(relayUrl: string, machineId: string): string
   return `${parsed.protocol}//${safeId}.${host}${portSuffix}`;
 }
 
+export interface ResolveRelayServeCredentialsInput {
+  axHome: string;
+  relayUrl?: string;
+  explicitMachineId?: string;
+  explicitSecret?: string;
+  registrationToken?: string;
+  hostLabel?: string;
+  registerFn?: typeof registerMachine;
+  onLog?: (line: string) => void;
+  onError?: (line: string) => void;
+}
+
+export interface ResolveRelayServeCredentialsResult {
+  machineId: string;
+  machineSecret?: string;
+}
+
+export async function resolveRelayServeCredentials(
+  input: ResolveRelayServeCredentialsInput,
+): Promise<ResolveRelayServeCredentialsResult> {
+  const explicitMachineId = input.explicitMachineId?.trim() || undefined;
+  const explicitSecret = input.explicitSecret?.trim() || undefined;
+
+  if (!input.relayUrl) {
+    return {
+      machineId: explicitMachineId || generateDefaultMachineId(),
+      machineSecret: explicitSecret,
+    };
+  }
+
+  const relayUrl = normalizeRelayUrl(input.relayUrl);
+  // Always load saved relay.json FIRST when relayUrl is configured
+  const saved = await loadRelayCredentials(input.axHome);
+  const savedForRelay = saved && saved.relayUrl === relayUrl ? saved : undefined;
+
+  if (explicitSecret) {
+    if (explicitMachineId) {
+      return { machineId: explicitMachineId, machineSecret: explicitSecret };
+    }
+    if (savedForRelay) {
+      return { machineId: savedForRelay.machineId, machineSecret: explicitSecret };
+    }
+    throw new Error('Error: --machine-secret requires --machine-id (or an existing relay.json registration)');
+  }
+
+  if (savedForRelay && (!explicitMachineId || savedForRelay.machineId === explicitMachineId)) {
+    return {
+      machineId: savedForRelay.machineId,
+      machineSecret: savedForRelay.machineSecret,
+    };
+  }
+
+  const candidateId = explicitMachineId || generateDefaultMachineId();
+  try {
+    const regFn = input.registerFn ?? registerMachine;
+    const reg = await regFn({
+      relayUrl,
+      machineId: candidateId,
+      registrationToken: input.registrationToken?.trim() || undefined,
+      label: input.hostLabel,
+    });
+    await saveRelayCredentials(input.axHome, {
+      relayUrl,
+      machineId: reg.machineId,
+      machineSecret: reg.machineSecret,
+      registeredAt: new Date().toISOString(),
+    });
+    input.onLog?.(
+      `[relay] registered machine ${reg.machineId} with ${relayUrl} (saved to ${path.join(input.axHome, 'relay.json')})`,
+    );
+    return { machineId: reg.machineId, machineSecret: reg.machineSecret };
+  } catch (err) {
+    input.onError?.(
+      `[relay] automatic registration failed: ${err instanceof Error ? err.message : String(err)}. ` +
+        `Run 'ax-devstudio relay register --relay ${relayUrl}' to register this machine.`,
+    );
+    return { machineId: candidateId, machineSecret: undefined };
+  }
+}
+
+export async function resolvePairBaseUrl(input: {
+  axHome: string;
+  relay?: string;
+  machineId?: string;
+  port?: number;
+  env?: NodeJS.ProcessEnv;
+}): Promise<string> {
+  const port = input.port || DEFAULT_DAEMON_PORT;
+  const rawRelay = input.relay?.trim();
+  if (!rawRelay) {
+    return `http://127.0.0.1:${port}`;
+  }
+  const relayUrl = normalizeRelayUrl(rawRelay);
+  const env = input.env ?? process.env;
+  const explicitMachineId = input.machineId?.trim() || env.AX_MACHINE_ID?.trim() || undefined;
+  const saved = await loadRelayCredentials(input.axHome);
+  const savedMachineId = saved && saved.relayUrl === relayUrl ? saved.machineId : undefined;
+  const effectiveMachineId = explicitMachineId || savedMachineId;
+  if (effectiveMachineId) {
+    return buildRelayPublicUrl(relayUrl, effectiveMachineId).replace(/\/+$/, '');
+  }
+  return relayUrl;
+}
+
 export function createCli(): Command {
   const program = new Command();
   program
@@ -89,7 +198,7 @@ export function createCli(): Command {
     .option('--host <ip>', 'Bind address', '127.0.0.1')
     .option('--relay <url>', 'Optional Cloud Relay URL (e.g. https://relay.example.com)')
     .option('--machine-id <id>', 'Machine ID for Cloud Relay tunnel')
-    .option('--machine-secret <secret>', 'Machine secret for Cloud Relay tunnel (defaults to AX_RELAY_SECRET or ~/.ax-devstudio/relay.secret)')
+    .option('--machine-secret <secret>', 'Machine secret for Cloud Relay tunnel (defaults to AX_RELAY_SECRET or ~/.ax-devstudio/relay.json)')
     .option('--public-url <url>', 'Public base URL returned during pairing')
     .option('--host-id <id>', 'Local host identifier (defaults to sanitized hostname)')
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
@@ -108,6 +217,23 @@ export function createCli(): Command {
       const userHome = os.homedir();
       const hostId = resolveDefaultHostId(opts.hostId);
       const hostLabel = resolveDefaultHostLabel();
+      const extraRoots = parseWorkspaceRoots(process.env.AX_WORKSPACE_ROOTS, userHome);
+
+      const rawRelayUrl = opts.relay?.trim() || process.env.AX_RELAY_URL?.trim();
+      const relayUrl = rawRelayUrl ? normalizeRelayUrl(rawRelayUrl) : undefined;
+      const explicitMachineId = opts.machineId?.trim() || process.env.AX_MACHINE_ID?.trim();
+      const explicitSecret = opts.machineSecret?.trim() || process.env.AX_RELAY_SECRET?.trim();
+
+      const { machineId, machineSecret } = await resolveRelayServeCredentials({
+        axHome,
+        relayUrl,
+        explicitMachineId,
+        explicitSecret,
+        registrationToken: process.env.AX_RELAY_REG_TOKEN?.trim(),
+        hostLabel,
+        onLog: (line) => console.log(line),
+        onError: (line) => console.error(line),
+      });
 
       const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
       const devOrg = new DevOrgStore(path.join(axHome, 'dev-studio', 'organize.json'));
@@ -120,6 +246,7 @@ export function createCli(): Command {
         axHome,
         userHome,
         hostId,
+        extraRoots,
         projectStore,
         onRateLimit: (r) => telemetry.recordRateLimit(r),
         onTurnUsage: (ev) => telemetry.recordLlmCall(ev),
@@ -138,12 +265,6 @@ export function createCli(): Command {
         },
       });
 
-      const relayUrl = opts.relay?.trim() || process.env.AX_RELAY_URL?.trim();
-      const machineId = opts.machineId?.trim() || process.env.AX_MACHINE_ID?.trim() || hostId;
-      const machineSecret = relayUrl
-        ? (opts.machineSecret?.trim() || process.env.AX_RELAY_SECRET?.trim() || (await loadOrCreateSecret(path.join(axHome, 'relay.secret'))))
-        : undefined;
-
       let tunnel: RelayTunnelClient | undefined;
       const publicUrl =
         opts.publicUrl?.trim() ||
@@ -155,11 +276,14 @@ export function createCli(): Command {
         projectStore,
         localHostId: hostId,
         userHome,
+        extraRoots,
       });
       const latteService = new LatteService({
         dataDir: axHome,
         bridge: latteBridge,
-        llm: new LocalCliLlmExecutor(),
+        llm: new LocalCliLlmExecutor({
+          resolveCwd: async () => (await projectStore.read())[0]?.primaryRepo,
+        }),
       });
       latteService.start();
       const latteRouter = createLatteHttpHandler(latteService);
@@ -189,9 +313,16 @@ export function createCli(): Command {
         localToken,
         publicUrl,
         userHome,
+        extraRoots,
         push,
         activity,
         latteRouter,
+        getLastSeq: () => latteService.store.getLatestSeq(),
+        getRelayStatus: () => ({
+          ...(relayUrl ? { relayUrl } : {}),
+          publicUrl,
+          connected: Boolean(tunnel?.isConnected),
+        }),
         onLog: (line) => console.log(line),
       });
 
@@ -237,7 +368,8 @@ export function createCli(): Command {
   program
     .command('pair')
     .description('Generate a single-use 6-digit pairing link & QR code for iPhone / iPad / Mac app')
-    .option('--relay <url>', 'Public or Cloud Relay base URL (e.g. https://m.relay.example.com)')
+    .option('--relay <url>', 'Public or Cloud Relay base URL (e.g. https://relay.example.com)')
+    .option('--machine-id <id>', 'Machine ID for Cloud Relay URL (defaults to AX_MACHINE_ID or saved ~/.ax-devstudio/relay.json)')
     .option('--port <number>', 'Local daemon port when not using a relay', String(DEFAULT_DAEMON_PORT))
     .option('--name <deviceName>', 'Device display name', 'Apple Device')
     .option('--platform <platform>', 'Device platform (ios | macos | android)', 'ios')
@@ -245,6 +377,7 @@ export function createCli(): Command {
     .option('--json', 'Output pairing details as JSON')
     .action(async (opts: {
       relay?: string;
+      machineId?: string;
       port: string;
       name: string;
       platform: string;
@@ -255,9 +388,14 @@ export function createCli(): Command {
       const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
       const platform: DevicePlatform =
         opts.platform === 'macos' || opts.platform === 'android' ? opts.platform : 'ios';
-      const pairing = await devices.createPairing({ name: opts.name, platform });
       const port = Number(opts.port) || DEFAULT_DAEMON_PORT;
-      const baseUrl = opts.relay?.trim() || `http://127.0.0.1:${port}`;
+      const baseUrl = await resolvePairBaseUrl({
+        axHome,
+        relay: opts.relay,
+        machineId: opts.machineId,
+        port,
+      });
+      const pairing = await devices.createPairing({ name: opts.name, platform, baseUrl });
       const pairUrl = buildPairUrl(baseUrl, pairing.nonce, pairing.code);
 
       if (opts.json) {
@@ -270,6 +408,55 @@ export function createCli(): Command {
       console.log(`Pairing URL : ${pairUrl}`);
       console.log(`6-Digit Code: ${pairing.code}`);
       console.log(`Expires At  : ${pairing.expiresAt}`);
+    });
+
+  /* ------------------------------ relay --------------------------------- */
+  const relay = program.command('relay').description('Manage Cloud Relay machine registration & credentials');
+
+  relay
+    .command('register')
+    .description('Register this machine with a Cloud Relay server and save credentials to ~/.ax-devstudio/relay.json')
+    .requiredOption('--relay <url>', 'Cloud Relay URL (e.g. https://relay.example.com)')
+    .option('--machine-id <id>', 'Preferred machine ID (defaults to <hostname>-<random4>)')
+    .option('--token <regToken>', 'Relay registration token (defaults to AX_RELAY_REG_TOKEN)')
+    .option('--label <label>', 'Human-friendly machine label')
+    .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
+    .option('--json', 'Output registration details as JSON')
+    .action(async (opts: {
+      relay: string;
+      machineId?: string;
+      token?: string;
+      label?: string;
+      home?: string;
+      json?: boolean;
+    }) => {
+      const axHome = resolveStudioHome(opts.home);
+      const relayUrl = normalizeRelayUrl(opts.relay);
+      const machineId = opts.machineId?.trim() || generateDefaultMachineId();
+      const registrationToken = opts.token?.trim() || process.env.AX_RELAY_REG_TOKEN?.trim();
+      const label = opts.label?.trim() || resolveDefaultHostLabel();
+      const reg = await registerMachine({ relayUrl, machineId, registrationToken, label });
+      const savedFile = await saveRelayCredentials(axHome, {
+        relayUrl,
+        machineId: reg.machineId,
+        machineSecret: reg.machineSecret,
+        registeredAt: new Date().toISOString(),
+      });
+      const publicUrl = reg.relayUrl ?? buildRelayPublicUrl(relayUrl, reg.machineId);
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            { ok: true, relayUrl, machineId: reg.machineId, publicUrl, credentialsFile: savedFile },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      console.log(`Registered machine "${reg.machineId}" with ${relayUrl}`);
+      console.log(`Public URL  : ${publicUrl}`);
+      console.log(`Credentials : ${savedFile} (mode 0600)`);
+      console.log(`Next step   : ax-devstudio serve --relay ${relayUrl}`);
     });
 
   /* ---------------------------- devnode --------------------------------- */
@@ -285,8 +472,9 @@ export function createCli(): Command {
       const axHome = resolveStudioHome(opts.home);
       const userHome = os.homedir();
       const hostId = resolveDefaultHostId(opts.hostId);
+      const extraRoots = parseWorkspaceRoots(process.env.AX_WORKSPACE_ROOTS, userHome);
       const port = Number(opts.port) || DEVNODE_PORT;
-      const service = new LocalDevService({ axHome, userHome, hostId });
+      const service = new LocalDevService({ axHome, userHome, hostId, extraRoots });
       const started = await startDevNodeServer({ backend: service, axHome, port });
       console.log(`[ax-devstudio devnode] listening on port ${started.port} (hostId=${hostId})`);
       const shutdown = async () => {

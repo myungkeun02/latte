@@ -41,6 +41,8 @@ iPhone / iPad App (WKWebView + SSE + SwiftTerm WS)
   - **WebSocket PTY passthrough**: `ws_open` / `ws_opened` / `ws_data` / `ws_close` frames carry remote `/m/v1/app/dev/pty` (`SwiftTerm`) sessions seamlessly.
   - **25s heartbeat**: detects dead NAT connections quickly and returns `503 { ok: false, error: "machine_offline" }`.
 - **Edge Protection & Multi-Mac Federation (`security.ts`, `router.ts`)**:
+  - **Safe-by-default proxy handling**: `RELAY_TRUST_PROXY` defaults to `false` so spoofed `X-Forwarded-For` / `CF-Connecting-IP` / `X-Forwarded-Host` headers are ignored unless explicitly enabled. When running behind a reverse proxy, set `RELAY_TRUST_PROXY=true` and `RELAY_TRUSTED_PROXIES` (comma-separated IPs or IPv4/IPv6 CIDRs); the relay selects the rightmost untrusted hop from `X-Forwarded-For`.
+  - **Registration & WebSocket upgrade rate limits**: `POST /v1/machines/register` rejects reserved subdomain names (`www`, `api`, `relay`, `admin`, `root`, `auth`, `push`, `tunnel`, `status`, `health`, `localhost`, `mail`, `static`, `assets`), enforces per-IP registration limits (default `10 / hour`), and validates `RELAY_REGISTRATION_TOKEN` in constant time. WebSocket upgrades (`/tunnel/connect` and proxied `/m/v1/app/dev/pty`) are rate-limited per IP (`RELAY_WS_UPGRADE_RPM`, default `60 / min`).
   - Pairing endpoint (`POST /m/p/<nonce>/app`): 20 req / 10 min sliding rate limit + 10 consecutive `401`/`403` lockout → `423 Locked` for 15 min with `retryAfterSec`.
   - Multi-Mac Federation (`/v1/federation/<targetMachineId>/dev/v1/...`): allows sibling Macs in the same `accountId` group to communicate directly through the relay.
   - **Privacy-by-design**: never logs request/response bodies, `Authorization`, `Cookie`, `Set-Cookie`, or device push tokens.
@@ -59,6 +61,17 @@ pnpm --filter @ax-devstudio/relay-push dev
 ```
 
 Copy `.env.example` to `.env` and adjust as needed. When no APNs key is set, the server starts in `apns=dry-run` mode on `http://0.0.0.0:8787`.
+
+## Production Security Checklist
+
+Before exposing `@ax-devstudio/relay-push` to the public internet:
+
+1. **Reverse proxy trust (`RELAY_TRUST_PROXY` & `RELAY_TRUSTED_PROXIES`)**:
+   - `RELAY_TRUST_PROXY` defaults to `false`. Leave it `false` if clients connect directly to the relay.
+   - Behind Caddy, Nginx, Cloudflare, or Fly.io, set `RELAY_TRUST_PROXY=true` **and** restrict `RELAY_TRUSTED_PROXIES` to your proxy's exact IPs or IPv4/IPv6 CIDRs (e.g. `RELAY_TRUSTED_PROXIES=127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12`) so untrusted clients cannot spoof `X-Forwarded-For`, `CF-Connecting-IP`, or `X-Forwarded-Host`.
+2. **Protect machine registration (`RELAY_REGISTRATION_TOKEN`)**:
+   - Set a high-entropy `RELAY_REGISTRATION_TOKEN` (clients pass `Authorization: Bearer <token>` or `X-Registration-Token: <token>`, verified in constant time), **or** disable open registration with `RELAY_ALLOW_OPEN_REGISTRATION=false` and pre-seed `RELAY_MACHINES_JSON`.
+   - Running with `NODE_ENV=production`, `RELAY_ALLOW_OPEN_REGISTRATION=true`, and no `RELAY_REGISTRATION_TOKEN` emits a startup warning (`open_registration_enabled_without_token`).
 
 ## Self-Hosting
 

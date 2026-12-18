@@ -5,6 +5,24 @@ import path from 'node:path';
 /** DNS-safe machine ID label (e.g. "mac-a1b2c3"), 2..63 lowercase alphanumeric + hyphens. */
 export const MACHINE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])$/;
 
+/** Reserved infrastructure/subdomain names that cannot be registered as machine IDs. */
+export const RESERVED_MACHINE_IDS: ReadonlySet<string> = new Set([
+  'www',
+  'api',
+  'relay',
+  'admin',
+  'root',
+  'auth',
+  'push',
+  'tunnel',
+  'status',
+  'health',
+  'localhost',
+  'mail',
+  'static',
+  'assets',
+]);
+
 export interface MachineRecord {
   machineId: string;
   /** Lowercase hex SHA-256 of the machineSecret. Never stores plaintext secret. */
@@ -45,8 +63,12 @@ export interface RelayMachineRegistryOptions {
   now?: () => Date;
 }
 
+export function isReservedMachineId(machineId: string): boolean {
+  return RESERVED_MACHINE_IDS.has(machineId.toLowerCase());
+}
+
 export function isValidMachineId(machineId: string): boolean {
-  return MACHINE_ID_RE.test(machineId);
+  return MACHINE_ID_RE.test(machineId) && !RESERVED_MACHINE_IDS.has(machineId);
 }
 
 export function hashMachineSecret(secret: string): string {
@@ -114,6 +136,9 @@ export class RelayMachineRegistry {
 
   register(input: RegisterMachineInput = {}): RegisteredMachineResult {
     const machineId = (input.machineId ?? generateMachineId()).toLowerCase();
+    if (isReservedMachineId(machineId)) {
+      throw new Error(`Reserved machineId: ${machineId}`);
+    }
     if (!isValidMachineId(machineId)) {
       throw new Error('Invalid machineId: must be 2-63 lowercase alphanumeric characters or hyphens');
     }

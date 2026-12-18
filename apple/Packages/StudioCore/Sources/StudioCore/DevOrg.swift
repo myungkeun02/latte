@@ -24,7 +24,19 @@ public struct DevOrg: Codable, Sendable, Hashable {
     public func isArchived(_ id: String) -> Bool { archived.contains(id) }
 }
 
-struct DevOrgEnvelope: Decodable { var org: DevOrg }
+struct DevOrgEnvelope: Decodable {
+    var org: DevOrg
+
+    private enum CodingKeys: String, CodingKey { case org }
+
+    init(from decoder: Decoder) throws {
+        if let c = try? decoder.container(keyedBy: CodingKeys.self), c.contains(.org) {
+            self.org = try c.decode(DevOrg.self, forKey: .org)
+        } else {
+            self.org = try DevOrg(from: decoder)
+        }
+    }
+}
 
 extension DevOrg {
     public init(from decoder: Decoder) throws {
@@ -113,4 +125,19 @@ extension DevStore {
     }
 }
 
-struct DevOrgResult: Decodable { var org: DevOrg; var folderId: String? }
+struct DevOrgResult: Decodable {
+    var org: DevOrg
+    var folderId: String?
+
+    private enum CodingKeys: String, CodingKey { case org, folderId }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.folderId = try? c.decodeIfPresent(String.self, forKey: .folderId)
+        if c.contains(.org) {
+            self.org = try c.decode(DevOrg.self, forKey: .org)
+        } else {
+            self.org = try DevOrg(from: decoder)
+        }
+    }
+}

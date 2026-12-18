@@ -280,6 +280,7 @@ private struct GeneralSettingsPane: View {
                 Text("기본 \(String(DaemonManager.defaultPort))").font(.caption).foregroundStyle(.secondary)
                 Spacer()
             }
+            CloudRelaySection()
             HStack(spacing: 10) {
                 Button("시작하기 마법사 열기", systemImage: "wand.and.stars") {
                     onboarding.request(.cli)
@@ -319,6 +320,7 @@ private struct CLISettingsPane: View {
 
 private struct ConnectionSettingsPane: View {
     @Environment(AppStore.self) private var store
+    @Environment(DaemonManager.self) private var daemon
     @State private var confirmUnpair = false
 
     var body: some View {
@@ -335,6 +337,7 @@ private struct ConnectionSettingsPane: View {
             }
             .padding(16)
             .glassEffect(.regular, in: .rect(cornerRadius: 16))
+            relayRow
             if store.config != nil {
                 Button("연결 해제", systemImage: "xmark.circle", role: .destructive) { confirmUnpair = true }
                     .buttonStyle(.glass)
@@ -346,6 +349,29 @@ private struct ConnectionSettingsPane: View {
                     }
             }
         }
+        .task { await daemon.refreshStatus() }
+    }
+
+    /// The local daemon's Cloud Relay: live badge and the public address iPhones reach it through.
+    private var relayRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: daemon.relayConnected ? "cloud.fill" : "cloud")
+                .font(.title3)
+                .foregroundStyle(daemon.relayConnected ? Color.green : Color.secondary)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("클라우드 릴레이").font(.headline)
+                Text(daemon.activePublicURL ?? (daemon.isRelayPending ? "Relay 연결 대기 중…" : (daemon.state.isRunning ? "공개 주소 없음 · 같은 네트워크에서만 연결돼요" : "로컬 데몬이 꺼져 있어요")))
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+            RelayStatusBadge()
+        }
+        .padding(16)
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .help("릴레이 URL은 ‘일반’ 탭에서 바꿀 수 있어요.")
     }
 }
 

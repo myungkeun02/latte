@@ -100,6 +100,8 @@ export interface MessageEvent extends AppEventBase {
   type: 'message';
   role: 'assistant' | 'owner';
   text: string;
+  /** Optional plain-text mirror (summary + sections + structuredCard) for minimal text-only clients. */
+  fallbackText?: string;
   /** Optional analytical sections for rich structured replies. */
   sections?: RichSection[];
   /** Optional structured info card (checklist / comparison / timeline). */

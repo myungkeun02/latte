@@ -131,6 +131,8 @@ public final class AppStore {
             timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; readSeq = [:]
             channels = []; bots = nil; pending = []; seen = []; lastSeq = 0; oldestLoadedSeq = 0
             replyDraft = [:]
+            let fc = fileCache
+            Task { await fc.resetForServerSwitch() }
         }
         config = c
         client = APIClient(config: c)
@@ -139,9 +141,10 @@ public final class AppStore {
         for e in cache.load() { ingest(e, live: false) }
     }
 
-    /// One cache per server + device, so another server's lines never show up here.
+    /// One cache per server (origin + normalized path prefix) + device, so another server or relay tenant's lines never show up here.
     static func cacheScope(_ c: ServerConfig) -> String {
-        let raw = "\(c.baseURL.host() ?? "")-\(c.baseURL.port ?? 0)-\(c.deviceId)"
+        let pathPrefix = APIClient.normalizedPathPrefix(of: c.baseURL)
+        let raw = "\(c.baseURL.host() ?? "")-\(c.baseURL.port ?? 0)-\(pathPrefix)-\(c.deviceId)"
         return String(raw.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" })
     }
 
@@ -449,6 +452,34 @@ public final class AppStore {
             var body: [String: JSONValue] = ["choice": .string(choice.id)]
             if !room.isEmpty { body["channel"] = .string(room) }
             do { let _: OKResponse = try await client.post("messages", json: body) } catch { lastError = error.localizedDescription }
+        }
+    }
+
+    /// Sends a Latte `nextActions` chip tap (`next_action` + `text`) to `POST /m/v1/app/messages`.
+    public func sendNextAction(_ action: String, in room: String) {
+        let trimmed = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let client else { return }
+        let generation = lifecycle
+        let id = UUID().uuidString
+        pending.append(PendingMessage(id: id, channel: room, text: trimmed, at: .now, failed: false))
+        Task { [weak self] in
+            var body: [String: JSONValue] = [
+                "next_action": .string(trimmed),
+                "text": .string(trimmed),
+                "clientId": .string(id),
+            ]
+            if !room.isEmpty { body["channel"] = .string(room) }
+            do {
+                let r: OKResponse = try await client.post("messages", json: body)
+                guard let self, self.lifecycle == generation, self.client === client else { return }
+                if let i = self.pending.firstIndex(where: { $0.id == id }) {
+                    if let s = r.seq, self.seen.contains(s) { self.pending.remove(at: i) } else { self.pending[i].seq = r.seq }
+                }
+            } catch {
+                guard let self, self.lifecycle == generation, self.client === client else { return }
+                if let i = self.pending.firstIndex(where: { $0.id == id }) { self.pending[i].failed = true }
+                self.lastError = error.localizedDescription
+            }
         }
     }
 

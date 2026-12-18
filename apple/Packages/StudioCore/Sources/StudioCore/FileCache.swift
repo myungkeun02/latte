@@ -180,15 +180,18 @@ public actor FileCache {
         cacheDirectory(forKey: key).appendingPathComponent(Self.sanitizeFileName(fileName), isDirectory: false)
     }
 
-    /// Scopes server-backed keys by server origin (`scheme://host:port`) so switching servers never serves stale/cross-server files.
+    /// Scopes server-backed keys by server origin (`scheme://host:port`), normalized base path prefix (e.g. `/r/alice`),
+    /// and `deviceId` so switching servers or sharing a path-based Cloud Relay host never collides in disk cache or in-flight dedupe.
     public nonisolated static func scopedKey(for descriptor: FileDescriptor, client: APIClient?) -> String {
         switch descriptor.source {
         case .remote, .macFile:
-            guard let base = client?.config.baseURL else { return descriptor.id }
+            guard let config = client?.config else { return descriptor.id }
+            let base = config.baseURL
             let scheme = base.scheme?.lowercased() ?? "http"
             let host = base.host?.lowercased() ?? ""
-            let port = base.port.map(String.init) ?? ""
-            return "\(scheme)://\(host):\(port)|\(descriptor.id)"
+            let port = DevBrowserNavigationPolicy.effectivePort(for: base).map(String.init) ?? ""
+            let pathPrefix = APIClient.normalizedPathPrefix(of: base)
+            return "\(scheme)://\(host):\(port)\(pathPrefix)|\(config.deviceId)|\(descriptor.id)"
         case .local, .data:
             return descriptor.id
         }
@@ -288,6 +291,11 @@ public actor FileCache {
     /// Removes one cached entry by key.
     public func evict(key: String) {
         try? fm.removeItem(at: cacheDirectory(forKey: key))
+    }
+
+    /// Aborts in-flight downloads, clears coalesced/pinned in-memory state, and purges cached files on server switch.
+    public func resetForServerSwitch() {
+        clearAll(force: true)
     }
 
     /// Removes cached files. When `force` is false (user "캐시 비우기"), keeps pinned open files and active downloads;
@@ -463,6 +471,7 @@ public actor FileCache {
                 try await self.streamToCache(
                     request: request,
                     session: client.urlSession,
+                    baseURL: client.config.baseURL,
                     validate: { try client.validateResponse($0, data: $1) },
                     key: key,
                     fileName: descriptor.name,
@@ -502,6 +511,7 @@ public actor FileCache {
                 return try await self.streamToCache(
                     request: request,
                     session: client.urlSession,
+                    baseURL: client.config.baseURL,
                     validate: { try client.validateResponse($0, data: $1) },
                     key: key,
                     fileName: name,
@@ -633,6 +643,7 @@ public actor FileCache {
     public func streamToCache(
         request: URLRequest,
         session: URLSession,
+        baseURL: URL? = nil,
         validate: @escaping @Sendable (URLResponse, Data) throws -> Void,
         key: String,
         fileName: String,
@@ -669,6 +680,7 @@ public actor FileCache {
             configuration: cfg,
             destination: partURL,
             maxBytes: effectiveMax,
+            baseURL: baseURL,
             validate: validate,
             onProgress: onProgress
         )
@@ -733,6 +745,7 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
     private let configuration: URLSessionConfiguration
     private let destination: URL
     private let maxBytes: Int64
+    private let baseURL: URL?
     private let validate: @Sendable (URLResponse, Data) throws -> Void
     private let onProgress: (@Sendable (FileDownloadProgress) -> Void)?
 
@@ -754,12 +767,14 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         configuration: URLSessionConfiguration,
         destination: URL,
         maxBytes: Int64,
+        baseURL: URL? = nil,
         validate: @escaping @Sendable (URLResponse, Data) throws -> Void,
         onProgress: (@Sendable (FileDownloadProgress) -> Void)?
     ) {
         self.configuration = configuration
         self.destination = destination
         self.maxBytes = maxBytes
+        self.baseURL = baseURL
         self.validate = validate
         self.onProgress = onProgress
     }
@@ -776,7 +791,11 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
                 }
                 self.continuation = cont
                 if let u = request.url {
-                    self.initialOrigin = (u.scheme?.lowercased(), u.host?.lowercased(), u.port)
+                    self.initialOrigin = (
+                        u.scheme?.lowercased(),
+                        u.host?.lowercased(),
+                        DevBrowserNavigationPolicy.effectivePort(for: u)
+                    )
                 }
                 let s = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
                 let t = s.dataTask(with: request)
@@ -854,13 +873,22 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
             return
         }
 
-        // Strip sensitive credentials and Cloudflare Access headers on any cross-origin or scheme-downgrade redirect.
+        // Strip sensitive credentials and Cloudflare Access headers whenever a redirect leaves
+        // the paired server's origin + normalized path prefix (e.g. `/r/alice` -> `/r/bob`) or downgrades scheme.
         var next = request
-        if let dest = request.url, let origin {
-            let sameOrigin = dest.scheme?.lowercased() == origin.scheme
-                && dest.host?.lowercased() == origin.host
-                && dest.port == origin.port
-            if !sameOrigin {
+        if let dest = request.url {
+            let staysInBoundary: Bool
+            if let pairedBase = baseURL {
+                let downgradedFromInitial = origin?.scheme == "https" && dest.scheme?.lowercased() == "http"
+                staysInBoundary = !downgradedFromInitial && APIClient.isOwnURL(dest, baseURL: pairedBase)
+            } else if let origin {
+                staysInBoundary = dest.scheme?.lowercased() == origin.scheme
+                    && dest.host?.lowercased() == origin.host
+                    && DevBrowserNavigationPolicy.effectivePort(for: dest) == origin.port
+            } else {
+                staysInBoundary = false
+            }
+            if !staysInBoundary {
                 for header in ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret", "X-App-Version", "X-App-Platform"] {
                     next.setValue(nil, forHTTPHeaderField: header)
                 }

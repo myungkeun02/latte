@@ -150,6 +150,12 @@ export class LatteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_dev_works_phase ON dev_works(phase, updated_at);
       CREATE INDEX IF NOT EXISTS idx_dev_works_session ON dev_works(session_id);
+
+      CREATE TABLE IF NOT EXISTS read_cursors (
+        channel TEXT PRIMARY KEY,
+        read_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -215,30 +221,58 @@ export class LatteStore {
     return full;
   }
 
-  listEvents(opts: { afterSeq?: number; limit?: number; channel?: string } = {}): AppEvent[] {
+  listEvents(opts: { afterSeq?: number; beforeSeq?: number; limit?: number; channel?: string } = {}): AppEvent[] {
+    return this.listEventsPage(opts).events;
+  }
+
+  listEventsPage(
+    opts: { afterSeq?: number; beforeSeq?: number; limit?: number; channel?: string } = {},
+  ): { events: AppEvent[]; hasMore: boolean; lastSeq: number; oldestSeq: number } {
     const limit = Math.max(1, Math.min(500, opts.limit ?? 100));
-    if (opts.afterSeq !== undefined) {
-      const rows = opts.channel
-        ? (this.db
-            .prepare(
-              'SELECT payload FROM messages WHERE seq > ? AND (channel = ? OR channel IS NULL) ORDER BY seq ASC LIMIT ?',
-            )
-            .all(opts.afterSeq, opts.channel, limit) as { payload: string }[])
-        : (this.db
-            .prepare('SELECT payload FROM messages WHERE seq > ? ORDER BY seq ASC LIMIT ?')
-            .all(opts.afterSeq, limit) as { payload: string }[]);
-      return rows.map((r) => JSON.parse(r.payload) as AppEvent);
+    const fetchLimit = limit + 1;
+    const hasChannel = opts.channel !== undefined;
+    const channelFilter =
+      !hasChannel
+        ? ''
+        : opts.channel === ''
+          ? " AND (channel IS NULL OR channel = '')"
+          : ' AND channel = ?';
+    const channelParams: string[] = hasChannel && opts.channel !== '' ? [opts.channel!] : [];
+
+    let rows: { payload: string }[];
+    let reverse = false;
+
+    if (opts.afterSeq !== undefined && opts.beforeSeq !== undefined) {
+      rows = this.db
+        .prepare(`SELECT payload FROM messages WHERE seq > ? AND seq < ?${channelFilter} ORDER BY seq ASC LIMIT ?`)
+        .all(opts.afterSeq, opts.beforeSeq, ...channelParams, fetchLimit) as { payload: string }[];
+    } else if (opts.afterSeq !== undefined) {
+      rows = this.db
+        .prepare(`SELECT payload FROM messages WHERE seq > ?${channelFilter} ORDER BY seq ASC LIMIT ?`)
+        .all(opts.afterSeq, ...channelParams, fetchLimit) as { payload: string }[];
+    } else if (opts.beforeSeq !== undefined) {
+      rows = this.db
+        .prepare(`SELECT payload FROM messages WHERE seq < ?${channelFilter} ORDER BY seq DESC LIMIT ?`)
+        .all(opts.beforeSeq, ...channelParams, fetchLimit) as { payload: string }[];
+      reverse = true;
+    } else {
+      const whereClause = channelFilter ? ` WHERE ${channelFilter.slice(5)}` : '';
+      rows = this.db
+        .prepare(`SELECT payload FROM messages${whereClause} ORDER BY seq DESC LIMIT ?`)
+        .all(...channelParams, fetchLimit) as { payload: string }[];
+      reverse = true;
     }
-    const rows = opts.channel
-      ? (this.db
-          .prepare(
-            'SELECT payload FROM messages WHERE channel = ? OR channel IS NULL ORDER BY seq DESC LIMIT ?',
-          )
-          .all(opts.channel, limit) as { payload: string }[])
-      : (this.db
-          .prepare('SELECT payload FROM messages ORDER BY seq DESC LIMIT ?')
-          .all(limit) as { payload: string }[]);
-    return rows.reverse().map((r) => JSON.parse(r.payload) as AppEvent);
+
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    if (reverse) sliced.reverse();
+
+    return {
+      events: sliced.map((r) => JSON.parse(r.payload) as AppEvent),
+      hasMore,
+      lastSeq: this.getLatestSeq(),
+      oldestSeq: this.getOldestSeq(),
+    };
   }
 
   getEventBySeq(seq: number): AppEvent | null {
@@ -253,6 +287,92 @@ export class LatteStore {
       | { max_seq: number | null }
       | undefined;
     return row?.max_seq ?? 0;
+  }
+
+  getOldestSeq(): number {
+    const row = this.db.prepare('SELECT MIN(seq) AS min_seq FROM messages').get() as
+      | { min_seq: number | null }
+      | undefined;
+    return row?.min_seq ?? 0;
+  }
+
+  getReadSeq(channel = ''): number {
+    const row = this.db
+      .prepare('SELECT read_seq FROM read_cursors WHERE channel = ? LIMIT 1')
+      .get(channel) as { read_seq: number } | undefined;
+    return row?.read_seq ?? 0;
+  }
+
+  setReadSeq(channel: string, upTo: number): number {
+    const safeUpTo = Math.max(0, Math.floor(Number.isFinite(upTo) ? upTo : 0));
+    const current = this.getReadSeq(channel);
+    const next = Math.max(current, safeUpTo);
+    const nowIso = this.nowFn().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO read_cursors (channel, read_seq, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(channel) DO UPDATE SET
+           read_seq = MAX(read_cursors.read_seq, excluded.read_seq),
+           updated_at = excluded.updated_at`,
+      )
+      .run(channel, next, nowIso);
+    return next;
+  }
+
+  getChannelSummary(channel = ''): {
+    lastSeq: number;
+    count: number;
+    readSeq: number;
+    unread: number;
+    lastAt?: string;
+    preview?: string;
+    lastAuthor?: string;
+  } {
+    const isMain = channel === '';
+    const where = isMain ? "(channel IS NULL OR channel = '')" : 'channel = ?';
+    const params: string[] = isMain ? [] : [channel];
+    const stats = this.db
+      .prepare(`SELECT COUNT(*) AS cnt, MAX(seq) AS max_seq FROM messages WHERE ${where}`)
+      .get(...params) as { cnt: number; max_seq: number | null } | undefined;
+    const lastSeq = stats?.max_seq ?? 0;
+    const count = Number(stats?.cnt ?? 0);
+    const readSeq = this.getReadSeq(channel);
+    const unreadRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM messages
+         WHERE ${where} AND seq > ? AND (role IS NULL OR role != 'owner') AND type IN ('message', 'card')`,
+      )
+      .get(...params, readSeq) as { cnt: number } | undefined;
+    const lastRow = this.db
+      .prepare(
+        `SELECT payload FROM messages
+         WHERE ${where} AND type IN ('message', 'card', 'notice')
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(...params) as { payload: string } | undefined;
+    let lastAt: string | undefined;
+    let preview: string | undefined;
+    let lastAuthor: string | undefined;
+    if (lastRow) {
+      const ev = JSON.parse(lastRow.payload) as AppEvent;
+      lastAt = ev.at;
+      lastAuthor = ev.author?.name ?? (ev.type === 'message' && ev.role === 'owner' ? 'Developer' : 'Latte');
+      if (ev.type === 'message' || ev.type === 'notice') {
+        preview = ev.text.replace(/\s+/g, ' ').trim().slice(0, 140);
+      } else if (ev.type === 'card') {
+        preview = ev.summary.replace(/\s+/g, ' ').trim().slice(0, 140);
+      }
+    }
+    return {
+      lastSeq,
+      count,
+      readSeq,
+      unread: Number(unreadRow?.cnt ?? 0),
+      ...(lastAt ? { lastAt } : {}),
+      ...(preview ? { preview } : {}),
+      ...(lastAuthor ? { lastAuthor } : {}),
+    };
   }
 
   getLastOwnerMessageAt(): Date | null {
@@ -335,6 +455,14 @@ export class LatteStore {
     const rows = this.db
       .prepare("SELECT * FROM cards WHERE state = 'open' ORDER BY created_at DESC")
       .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapCardRow(r));
+  }
+
+  listClosedCards(limit = 50): StoredCard[] {
+    const safeLimit = Math.max(1, Math.min(200, limit));
+    const rows = this.db
+      .prepare("SELECT * FROM cards WHERE state != 'open' ORDER BY updated_at DESC LIMIT ?")
+      .all(safeLimit) as Record<string, unknown>[];
     return rows.map((r) => this.mapCardRow(r));
   }
 

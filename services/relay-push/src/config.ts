@@ -14,8 +14,10 @@ export interface RelayPushConfig {
   relayBaseDomain: string;
   /** Public scheme used when building URLs in registration responses ("https" or "http"). */
   publicScheme: 'http' | 'https';
-  /** Trust X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host from reverse proxy. */
+  /** Trust X-Forwarded-For / CF-Connecting-IP / X-Forwarded-Proto / X-Forwarded-Host from reverse proxy (default: false). */
   trustProxy: boolean;
+  /** Comma-separated trusted reverse proxy IPs or IPv4/IPv6 CIDRs (e.g. "127.0.0.1,::1,10.0.0.0/8"). */
+  trustedProxies: string[];
   /** Always inject X-Forwarded-Proto: https when forwarding to Mac daemons. */
   forceHttpsProto: boolean;
   /** Allow POST /v1/machines/register (set registrationToken to require an admin/onboarding token). */
@@ -43,6 +45,9 @@ export interface RelayPushConfig {
     chunkSizeBytes: number;
     ipMaxRequestsPerMinute: number;
     machineMaxRequestsPerMinute: number;
+    registrationMaxRequestsPerHour: number;
+    registrationWindowMs: number;
+    wsUpgradeMaxRequestsPerMinute: number;
     pairingMaxRequestsPerWindow: number;
     pairingWindowMs: number;
     pairingLockoutThreshold: number;
@@ -65,6 +70,14 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseCsvList(value: string | undefined): string[] {
+  if (!value) return [];
+  return value
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
 function parseSeedMachines(raw: string | undefined): SeedMachineConfig[] | undefined {
   if (!raw || !raw.trim()) return undefined;
   const parsed = JSON.parse(raw) as unknown;
@@ -83,7 +96,8 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayPu
     port: parsePositiveInt(env.RELAY_PORT ?? env.PORT, 8787),
     relayBaseDomain,
     publicScheme,
-    trustProxy: parseBool(env.RELAY_TRUST_PROXY, true),
+    trustProxy: parseBool(env.RELAY_TRUST_PROXY, false),
+    trustedProxies: parseCsvList(env.RELAY_TRUSTED_PROXIES),
     forceHttpsProto: parseBool(env.RELAY_FORCE_HTTPS_PROTO, false),
     allowOpenRegistration: parseBool(env.RELAY_ALLOW_OPEN_REGISTRATION, true),
     ...(env.RELAY_REGISTRATION_TOKEN ? { registrationToken: env.RELAY_REGISTRATION_TOKEN } : {}),
@@ -105,6 +119,9 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayPu
       chunkSizeBytes: parsePositiveInt(env.RELAY_CHUNK_SIZE_BYTES, CHUNK_SIZE_BYTES),
       ipMaxRequestsPerMinute: parsePositiveInt(env.RELAY_IP_RPM, 600),
       machineMaxRequestsPerMinute: parsePositiveInt(env.RELAY_MACHINE_RPM, 1_200),
+      registrationMaxRequestsPerHour: parsePositiveInt(env.RELAY_REGISTRATION_MAX_PER_HOUR, 10),
+      registrationWindowMs: parsePositiveInt(env.RELAY_REGISTRATION_WINDOW_MS, 60 * 60_000),
+      wsUpgradeMaxRequestsPerMinute: parsePositiveInt(env.RELAY_WS_UPGRADE_RPM, 60),
       pairingMaxRequestsPerWindow: parsePositiveInt(env.RELAY_PAIRING_MAX_REQ, 20),
       pairingWindowMs: parsePositiveInt(env.RELAY_PAIRING_WINDOW_MS, 10 * 60_000),
       pairingLockoutThreshold: parsePositiveInt(env.RELAY_PAIRING_LOCKOUT_THRESHOLD, 10),

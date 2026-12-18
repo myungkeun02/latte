@@ -36,17 +36,21 @@ import {
   createDevOrgView,
   createDevPrsView,
   createDevStudioView,
+  createFilesView,
   createModelsView,
   createUsageView,
   type DaemonCaller,
   type DaemonView,
+  type OpenedFileHandle,
 } from './dev-views.js';
 import { runDoctor } from './doctor.js';
+import { FILE_VIEWER_MAX_BYTES, safeReadRepoFile } from './latte-bridge.js';
 import { PtyWebSocketBridge } from './pty-ws.js';
 import type { LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import {
   DaemonHttpError,
   isDeviceLocked,
+  validatePairingBaseUrl,
   type AppDeviceStore,
   type DevOrgStore,
   type LocalTelemetryStore,
@@ -88,6 +92,10 @@ export interface DaemonServerOptions {
   activity?: LiveActivityMonitor;
   /** Optional `@ax-devstudio/latte` HTTP handler mounted at `/m/v1/app/*`. */
   latteRouter?: LatteRouterHook;
+  /** Returns the latest timeline sequence number (e.g. from `LatteService.store.getLatestSeq()`). */
+  getLastSeq?: () => number;
+  /** Returns current outbound Cloud Relay tunnel status for `GET /m/v1/app/status`. */
+  getRelayStatus?: () => { relayUrl?: string; publicUrl?: string; connected: boolean };
   onLog?: (line: string) => void;
 }
 
@@ -133,6 +141,14 @@ function cookieValue(req: http.IncomingMessage, name: string): string | undefine
 export function webPrefixOf(pathname: string): string | undefined {
   const m = /^\/m\/v1\/app\/dev\/web\/([a-z0-9][a-z0-9-]{0,30})\/(\d{4,5})(?:\/|$)/.exec(pathname);
   return m ? `${APP_PREFIX}dev/web/${m[1]}/${m[2]}/` : undefined;
+}
+
+const FORWARDED_PREFIX_RE = /^\/r\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function parseForwardedPrefix(req: http.IncomingMessage): string {
+  const raw = req.headers['x-forwarded-prefix'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+  return FORWARDED_PREFIX_RE.test(val) ? val : '';
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -200,6 +216,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   const activeStreams = new Set<http.ServerResponse>();
   const streamsPerDevice = new Map<string, number>();
   const webSessions = new Map<string, { caller: DaemonCaller; prefix: string; expiresAt: number }>();
+  const openFiles = new Map<string, OpenedFileHandle>();
 
   const trackStreamStart = (deviceId: string, res: http.ServerResponse): (() => void) => {
     activeStreams.add(res);
@@ -227,6 +244,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     usage: createUsageView(opts.hub, opts.telemetry),
     models: createModelsView(opts.hub, userHome),
     devices: createDevicesView(opts.devices),
+    files: createFilesView({ userHome, extraRoots: opts.extraRoots, openTokens: openFiles }),
   };
 
   const authenticateRequest = async (req: http.IncomingMessage, pathname: string): Promise<DaemonCaller | undefined> => {
@@ -247,8 +265,9 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     }
 
     // Prefix-scoped `ax_web` cookie auth for dev/web/<host>/<port>/* subresources
-    const expectedPrefix = webPrefixOf(pathname);
-    if (expectedPrefix) {
+    const internalWebPrefix = webPrefixOf(pathname);
+    if (internalWebPrefix) {
+      const expectedPrefix = `${parseForwardedPrefix(req)}${internalWebPrefix}`;
       const cid = cookieValue(req, WEB_COOKIE);
       if (cid && /^[A-Za-z0-9_-]{20,64}$/.test(cid)) {
         const session = webSessions.get(cid);
@@ -382,7 +401,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         ok: true,
         deviceId: result.device.id,
         deviceName: result.device.name,
-        baseUrl: opts.publicUrl ?? `http://${bindHost}:${boundPort}`,
+        baseUrl: result.pairingBaseUrl ?? opts.publicUrl ?? `http://${bindHost}:${boundPort}`,
         token: result.token,
       });
     }
@@ -404,26 +423,31 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const serverInfo = { version, commit: 'open-source', committedAt: startedAt };
       const v2 = typeof req.headers['x-app-platform'] === 'string';
+      const relay = opts.getRelayStatus?.();
+      const effectivePublicUrl = relay?.publicUrl ?? opts.publicUrl;
       return sendJson(res, 200, {
         ok: true,
         protocol: DAEMON_PROTOCOL_VERSION,
         assistant: { name: 'Latte', language: 'ko', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' },
         serverId,
-        lastSeq: 0,
+        lastSeq: opts.getLastSeq?.() ?? 0,
         serverTime: new Date().toISOString(),
         server: v2 ? serverInfo : 'ax-devstudio',
         serverInfo,
         local: caller.local,
         stopped: false,
+        ...(effectivePublicUrl ? { publicUrl: effectivePublicUrl } : {}),
+        ...(relay?.relayUrl ? { relayUrl: relay.relayUrl } : {}),
+        ...(relay ? { relayConnected: relay.connected } : {}),
       });
     }
 
     if (rest === 'capabilities') {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty'];
+      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files'];
       if (opts.push) features.push('push');
       if (opts.activity) features.push('liveactivity');
-      if (opts.latteRouter) features.push('latte', 'latte-ask');
+      if (opts.latteRouter) features.push('latte', 'latte-ask', 'read-sync');
       const actions: Record<string, string[]> = {};
       for (const [name, v] of Object.entries(views)) {
         if (v.actions?.length) actions[name] = v.actions;
@@ -481,16 +505,17 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const body = parsed.ok ? parsed.value : {};
       const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : 'Apple Device';
       const platform = body.platform === 'macos' || body.platform === 'android' ? body.platform : 'ios';
-      const pairing = await opts.devices.createPairing({ name, platform });
-      const baseUrl = (typeof body.baseUrl === 'string' && body.baseUrl.trim()) || opts.publicUrl || `http://${bindHost}:${boundPort}`;
+      const requestedBaseUrl = typeof body.baseUrl === 'string' ? validatePairingBaseUrl(body.baseUrl) : undefined;
+      const baseUrl = (requestedBaseUrl || opts.publicUrl || `http://${bindHost}:${boundPort}`).replace(/\/+$/, '');
+      const pairing = await opts.devices.createPairing({ name, platform, baseUrl });
       const pairUrl = new URL('axstudio://pair');
-      pairUrl.searchParams.set('u', baseUrl.replace(/\/+$/, ''));
+      pairUrl.searchParams.set('u', baseUrl);
       pairUrl.searchParams.set('n', pairing.nonce);
       pairUrl.searchParams.set('c', pairing.code);
       return sendJson(res, 200, {
         ok: true,
         pairUrl: pairUrl.toString(),
-        baseUrl: baseUrl.replace(/\/+$/, ''),
+        baseUrl,
         nonce: pairing.nonce,
         code: pairing.code,
         expiresAt: pairing.expiresAt,
@@ -692,22 +717,59 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const host = webMatch[1]!;
       const port = Number(webMatch[2]);
       if (!validProxyPort(port)) return sendJson(res, 400, { ok: false, error: 'port' });
-      const prefix = `${APP_PREFIX}dev/web/${host}/${port}/`;
+      const internalWebPrefix = `${APP_PREFIX}dev/web/${host}/${port}/`;
+      const fwdPrefix = parseForwardedPrefix(req);
+      const externalWebPrefix = `${fwdPrefix}${internalWebPrefix}`;
       const body = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req, MAX_PROXY_REQ);
       if (body === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
-      const out = await opts.hub.web(host, { method, port, path: `${webMatch[3] ?? '/'}${url.search}`, headers: req.headers, body }, prefix);
+      const out = await opts.hub.web(
+        host,
+        { method, port, path: `${webMatch[3] ?? '/'}${url.search}`, headers: req.headers, body },
+        externalWebPrefix,
+      );
       const headers: Record<string, string | string[]> = { ...out.headers, 'Content-Length': String(out.body.length) };
       if (req.headers.authorization) {
         const now = Date.now();
         for (const [k, v] of webSessions) if (v.expiresAt <= now) webSessions.delete(k);
         while (webSessions.size >= 200) webSessions.delete(webSessions.keys().next().value as string);
         const cookieId = randomBytes(24).toString('base64url');
-        webSessions.set(cookieId, { caller, prefix, expiresAt: now + WEB_COOKIE_TTL_MS });
+        webSessions.set(cookieId, { caller, prefix: externalWebPrefix, expiresAt: now + WEB_COOKIE_TTL_MS });
         const secure = isHttpsRequest(req);
-        headers['Set-Cookie'] = `${WEB_COOKIE}=${cookieId}; Path=${prefix}; HttpOnly; SameSite=Lax; Max-Age=3600${secure ? '; Secure' : ''}`;
+        headers['Set-Cookie'] = `${WEB_COOKIE}=${cookieId}; Path=${externalWebPrefix}; HttpOnly; SameSite=Lax; Max-Age=3600${secure ? '; Secure' : ''}`;
       }
       res.writeHead(out.status, headers);
       res.end(method === 'HEAD' ? undefined : out.body);
+      return;
+    }
+
+    // 9b. Opened workspace file download (`GET /m/v1/app/files/<token>`)
+    if (segs[0] === 'files' && segs.length === 2) {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const token = segs[1]!;
+      if (!/^mac_[A-Za-z0-9_-]{12,64}$/.test(token)) {
+        return sendJson(res, 404, { ok: false, error: 'not_found' });
+      }
+      const handle = openFiles.get(token);
+      if (!handle || handle.expiresAt <= Date.now()) {
+        if (handle) openFiles.delete(token);
+        return sendJson(res, 404, { ok: false, error: 'not_found' });
+      }
+      if (handle.deviceId !== caller.deviceId && !(handle.local && caller.local)) {
+        return sendJson(res, 403, { ok: false, error: 'forbidden' });
+      }
+      const file = await safeReadRepoFile(handle.repoRoot, handle.relPath, {
+        userHome,
+        extraRoots: opts.extraRoots,
+        maxBytes: FILE_VIEWER_MAX_BYTES,
+      });
+      res.writeHead(200, {
+        'Content-Type': handle.contentType,
+        'Content-Length': file.bytes.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
+      res.end(file.bytes);
       return;
     }
 
@@ -720,7 +782,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (view) {
         if (parts.length === 1 && method === 'GET') {
           const data = await view.read(url.searchParams, caller);
-          return sendJson(res, 200, { ok: true, ...data });
+          return sendJson(res, 200, { ok: true, data });
         }
         if (parts.length === 2 && method === 'POST' && view.act) {
           const action = decodeURIComponent(parts[1]!);
@@ -729,7 +791,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
           const parsed = parseJsonBody(raw);
           if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
           const data = await view.act(action, parsed.value, caller);
-          return sendJson(res, 200, { ok: true, ...data });
+          return sendJson(res, 200, { ok: true, data });
         }
         return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       }
@@ -739,6 +801,9 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (opts.latteRouter) {
       let releaseLatteStream: (() => void) | undefined;
       if (rest === 'stream' && method === 'GET') {
+        if (activeStreams.size >= MAX_DEV_STREAMS || (streamsPerDevice.get(caller.deviceId) ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
+          return sendJson(res, 429, { ok: false, error: 'too_many_streams' });
+        }
         releaseLatteStream = trackStreamStart(caller.deviceId, res);
         res.on('close', releaseLatteStream);
         res.on('error', releaseLatteStream);

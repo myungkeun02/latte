@@ -74,7 +74,7 @@ targets:
         NSMicrophoneUsageDescription: 개발 세션과 라떼 컨트롤 타워에서 음성으로 프롬프트를 입력하기 위해 마이크를 사용합니다.
         NSSpeechRecognitionUsageDescription: 음성 입력을 기기 내에서 텍스트로 변환하기 위해 음성 인식을 사용합니다.
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         NSUserActivityTypes: [dev.axstudio.dev, dev.axstudio.latte]
         CFBundleURLTypes:
           - CFBundleURLName: dev.axstudio.app
@@ -151,7 +151,7 @@ targets:
         NSMicrophoneUsageDescription: 개발 세션과 라떼 컨트롤 타워에서 음성으로 프롬프트를 입력하기 위해 마이크를 사용합니다.
         NSSpeechRecognitionUsageDescription: 음성 입력을 기기 내에서 텍스트로 변환하기 위해 음성 인식을 사용합니다.
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         NSUserActivityTypes: [dev.axstudio.dev, dev.axstudio.latte]
         CFBundleURLTypes:
           - CFBundleURLName: dev.axstudio.mac

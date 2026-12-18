@@ -64,8 +64,7 @@ final class DaemonManager {
 
         /// The pair link points at this Mac's loopback address: a phone cannot reach it without a relay or tunnel.
         var isLoopbackOnly: Bool {
-            guard let base = baseURL.flatMap(URL.init(string:)), let host = base.host()?.lowercased() else { return false }
-            return host == "127.0.0.1" || host == "localhost" || host == "::1"
+            DaemonManager.isLoopbackURL(baseURL)
         }
     }
 
@@ -76,6 +75,7 @@ final class DaemonManager {
     static let legacyPorts = [4319]
     static let portKey = "axstudio.daemonPort"
     static let workspaceFoldersKey = "axstudio.workspaceFolders"
+    static let relayURLKey = "ax.daemon.relayURL"
 
     static let knownCLIs: [(name: String, vendor: Vendor, binary: String)] = [
         ("Claude Code", .claude, "claude"),
@@ -98,7 +98,24 @@ final class DaemonManager {
     private(set) var commit: String?
     private(set) var serverId: String?
     private(set) var startedAt: Date?
+    /// Active public URL reported by authenticated `GET /m/v1/app/status` (Relay URL when connected, otherwise local URL).
+    private(set) var publicURL: String?
+    /// Active Cloud Relay URL reported by authenticated `GET /m/v1/app/status`.
     private(set) var relayURL: String?
+    /// Whether the daemon's Cloud Relay tunnel is currently connected (from `GET /m/v1/app/status`).
+    private(set) var relayConnected = false
+    /// Optional user-configured Cloud Relay URL persisted in `UserDefaults` (`ax.daemon.relayURL`), passed via `--relay`.
+    var configuredRelayURL: String {
+        didSet {
+            guard configuredRelayURL != oldValue else { return }
+            let trimmed = configuredRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.relayURLKey)
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: Self.relayURLKey)
+            }
+        }
+    }
     private(set) var connectedDeviceCount: Int?
     private(set) var lastCheckedAt: Date?
     /// Last lines the app-launched daemon printed (stdout + stderr), for diagnostics.
@@ -137,6 +154,7 @@ final class DaemonManager {
         let saved = UserDefaults.standard.integer(forKey: Self.portKey)
         port = (1...65535).contains(saved) ? saved : Self.defaultPort
         workspaceFolders = UserDefaults.standard.stringArray(forKey: Self.workspaceFoldersKey) ?? []
+        configuredRelayURL = UserDefaults.standard.string(forKey: Self.relayURLKey) ?? ""
         hasLocalToken = Self.readLocalToken() != nil
     }
 
@@ -149,8 +167,6 @@ final class DaemonManager {
         var commit: String?
         var serverId: String?
         var startedAt: String?
-        var relayUrl: String?
-        var publicUrl: String?
     }
 
     /// Polls `GET /m/health` every 10 s while the app runs (cheap, unauthenticated, loopback only).
@@ -176,6 +192,7 @@ final class DaemonManager {
         lastCheckedAt = .now
         if let h = await Self.probe(port: port) {
             apply(h)
+            await refreshAuthenticatedStatus()
             return true
         }
         if process == nil {
@@ -183,6 +200,7 @@ final class DaemonManager {
                 if let h = await Self.probe(port: alt) {
                     port = alt
                     apply(h)
+                    await refreshAuthenticatedStatus()
                     return true
                 }
             }
@@ -191,6 +209,9 @@ final class DaemonManager {
         if state == .running {
             state = .stopped
             connectedDeviceCount = nil
+            publicURL = nil
+            relayURL = nil
+            relayConnected = false
         }
         return false
     }
@@ -201,11 +222,94 @@ final class DaemonManager {
         commit = h.commit
         serverId = h.serverId
         startedAt = h.startedAt.flatMap(AXJSON.parseDate)
-        let relay = (h.relayUrl ?? h.publicUrl)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        relayURL = relay.flatMap { r in
-            guard let host = URL(string: r)?.host()?.lowercased(), host != "127.0.0.1", host != "localhost" else { return nil }
-            return r
+    }
+
+    /// Reads `publicUrl`, `relayUrl`, and `relayConnected` from authenticated `GET /m/v1/app/status` using `local.token`.
+    func refreshAuthenticatedStatus() async {
+        guard state.isRunning, let client = localClient() else { return }
+        guard let st: ServerStatus = try? await client.get("status") else { return }
+        if let sid = st.serverId, !sid.isEmpty { serverId = sid }
+        if let v = st.serverInfo?.version, !v.isEmpty { version = v }
+        if let c = st.serverInfo?.commit, !c.isEmpty { commit = c }
+        let pub = st.publicUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        publicURL = (pub?.isEmpty == false) ? pub : nil
+        let relay = st.relayUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        relayURL = (relay?.isEmpty == false) ? relay : nil
+        relayConnected = st.relayConnected ?? false
+    }
+
+    /// The active public URL for remote pairing and display.
+    /// Never advertises loopback URLs (`127.0.0.1`, `localhost`, `::1`), and never advertises a Relay URL
+    /// while `relayConnected == false` (falls back to non-loopback LAN/Tailscale URL or `nil`).
+    var activePublicURL: String? {
+        Self.resolveActivePublicURL(
+            publicURL: publicURL,
+            relayURL: relayURL ?? Self.normalizedRelayURL(configuredRelayURL),
+            relayConnected: relayConnected
+        )
+    }
+
+    /// True when the running daemon has a Cloud Relay configured but the relay tunnel is not yet connected.
+    var isRelayPending: Bool {
+        state.isRunning && !relayConnected && !relayNeedsRestart && (relayURL != nil || Self.normalizedRelayURL(configuredRelayURL) != nil)
+    }
+
+    /// Returns `true` when `raw` points to a loopback address (`127.0.0.1`, `127.x.y.z`, `localhost`, `::1`).
+    nonisolated static func isLoopbackURL(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let rawHost = url.host()?.lowercased(), !rawHost.isEmpty else { return false }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return host == "127.0.0.1" || host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
+    }
+
+    /// Returns `true` when `candidate` is hosted on `relayURL`'s host (exact host or subdomain).
+    nonisolated static func isRelayHostedURL(_ candidate: String, relayURL: String?) -> Bool {
+        guard let relayRaw = normalizedRelayURL(relayURL),
+              let relayHost = URL(string: relayRaw)?.host()?.lowercased(), !relayHost.isEmpty,
+              let candHost = URL(string: candidate)?.host()?.lowercased(), !candHost.isEmpty else {
+            return false
         }
+        return candHost == relayHost || candHost.hasSuffix("." + relayHost)
+    }
+
+    nonisolated static func resolveActivePublicURL(
+        publicURL: String?,
+        relayURL: String?,
+        relayConnected: Bool
+    ) -> String? {
+        let cleanPub = publicURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRelay = normalizedRelayURL(relayURL)
+        if let pub = cleanPub, !pub.isEmpty, !isLoopbackURL(pub) {
+            if isRelayHostedURL(pub, relayURL: cleanRelay) && !relayConnected {
+                return nil
+            }
+            return pub
+        }
+        if relayConnected, let relay = cleanRelay, !isLoopbackURL(relay) {
+            return relay
+        }
+        return nil
+    }
+
+    /// True when the user edited `configuredRelayURL` and the running daemon needs a restart to apply it.
+    var relayNeedsRestart: Bool {
+        guard state.isRunning else { return false }
+        let wanted = Self.normalizedRelayURL(configuredRelayURL)
+        let active = Self.normalizedRelayURL(relayURL)
+        // If an external daemon was launched with `--relay` while the app field is empty, don't claim it needs a restart.
+        if !isManagedByApp && wanted == nil { return false }
+        return wanted != active
+    }
+
+    nonisolated static func normalizedRelayURL(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        guard let u = URL(string: trimmed),
+              let scheme = u.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = u.host(),
+              !host.isEmpty else { return nil }
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
     }
 
     private static func probe(port: Int) async -> Health? {
@@ -283,9 +387,9 @@ final class DaemonManager {
         logLines = []
         logTail = ""
         let searchDirs = await searchDirectories()
-        guard let launch = Self.resolveLaunch(port: port, searchDirs: searchDirs) else {
+        guard let launch = Self.resolveLaunch(port: port, searchDirs: searchDirs, relayURL: configuredRelayURL) else {
             state = .error("ax-devstudio를 찾지 못했어요")
-            appendLog("ax-devstudio, npx, node 중 아무것도 찾지 못했어요. `npm i -g ax-devstudio` 후 다시 시도해 주세요.")
+            appendLog("ax-devstudio, npx, node 중 아무것도 찾지 못했어요. `npm i -g @ax-devstudio/daemon` 후 다시 시도해 주세요.")
             return
         }
         let p = Process()
@@ -332,6 +436,7 @@ final class DaemonManager {
             if let h = await Self.probe(port: port) {
                 apply(h)
                 hasLocalToken = Self.readLocalToken() != nil
+                await refreshAuthenticatedStatus()
                 return
             }
         }
@@ -354,6 +459,9 @@ final class DaemonManager {
         isManagedByApp = false
         state = .stopped
         connectedDeviceCount = nil
+        publicURL = nil
+        relayURL = nil
+        relayConnected = false
     }
 
     func restartDaemon() async {
@@ -403,8 +511,11 @@ final class DaemonManager {
         var viaNpx: Bool
     }
 
-    nonisolated static func resolveLaunch(port: Int, searchDirs: [String]) -> Launch? {
-        let serve = ["serve", "--port", String(port)]
+    nonisolated static func resolveLaunch(port: Int, searchDirs: [String], relayURL: String? = nil) -> Launch? {
+        var serve = ["serve", "--port", String(port)]
+        if let relay = normalizedRelayURL(relayURL) {
+            serve += ["--relay", relay]
+        }
         let fm = FileManager.default
         // 1) A binary bundled in the app (Contents/Resources/ax-devstudio or Contents/Resources/bin/ax-devstudio).
         if let res = Bundle.main.resourceURL {
@@ -413,11 +524,7 @@ final class DaemonManager {
                 if fm.isExecutableFile(atPath: u.path) { return Launch(executable: u, arguments: serve, viaNpx: false) }
             }
         }
-        // 2) An installed `ax-devstudio` on the usual paths.
-        if let bin = which("ax-devstudio", in: searchDirs) {
-            return Launch(executable: URL(fileURLWithPath: bin), arguments: serve, viaNpx: false)
-        }
-        // 3) A bundled JS entry run with node.
+        // 2) A bundled JS entry run with node.
         if let node = which("node", in: searchDirs), let res = Bundle.main.resourceURL {
             for rel in ["daemon/cli.js", "daemon/dist/cli.js", "ax-devstudio.mjs"] {
                 let u = res.appending(path: rel)
@@ -426,9 +533,47 @@ final class DaemonManager {
                 }
             }
         }
-        // 4) The published package through npx.
+        // 3) Local monorepo build (`packages/daemon/dist/cli.js`) run with node.
+        if let node = which("node", in: searchDirs), let monoCli = resolveMonorepoDaemonCLI(fm: fm) {
+            return Launch(executable: URL(fileURLWithPath: node), arguments: [monoCli] + serve, viaNpx: false)
+        }
+        // 4) An installed `ax-devstudio` on the usual paths.
+        if let bin = which("ax-devstudio", in: searchDirs) {
+            return Launch(executable: URL(fileURLWithPath: bin), arguments: serve, viaNpx: false)
+        }
+        // 5) The published scoped package through npx.
         if let npx = which("npx", in: searchDirs) {
-            return Launch(executable: URL(fileURLWithPath: npx), arguments: ["--yes", "ax-devstudio"] + serve, viaNpx: true)
+            return Launch(
+                executable: URL(fileURLWithPath: npx),
+                arguments: ["--yes", "--package", "@ax-devstudio/daemon@0.1.0", "ax-devstudio"] + serve,
+                viaNpx: true
+            )
+        }
+        return nil
+    }
+
+    nonisolated private static func resolveMonorepoDaemonCLI(fm: FileManager) -> String? {
+        if let envCli = ProcessInfo.processInfo.environment["AX_DAEMON_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envCli.isEmpty,
+           fm.fileExists(atPath: envCli) {
+            return envCli
+        }
+        var roots: [URL] = [
+            Bundle.main.bundleURL,
+            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true),
+        ]
+        #if DEBUG
+        roots.append(URL(fileURLWithPath: #filePath).deletingLastPathComponent())
+        #endif
+        for start in roots {
+            var dir = start
+            for _ in 0..<7 {
+                let candidate = dir.appending(path: "packages/daemon/dist/cli.js").path
+                if fm.fileExists(atPath: candidate) { return candidate }
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path { break }
+                dir = parent
+            }
         }
         return nil
     }
@@ -572,14 +717,15 @@ final class DaemonManager {
             "name": .string("iPhone"),
             "platform": .string("ios"),
         ]
-        if let relayURL { body["baseUrl"] = .string(relayURL) }
+        let effectivePublic = activePublicURL
+        if let effectivePublic { body["baseUrl"] = .string(effectivePublic) }
 
         var lastError: Error?
         for c in clients {
             for path in ["pairing/create", "pair/create"] {
                 do {
                     let reply: JSONValue = try await c.post(path, json: body)
-                    if let session = Self.parsePairing(reply, fallbackBase: relayURL ?? baseURL.absoluteString) {
+                    if let session = Self.parsePairing(reply, fallbackBase: effectivePublic ?? baseURL.absoluteString) {
                         pairing = session
                         pairingQRImage = Self.makeQRImage(from: session.url)
                         return
@@ -618,7 +764,7 @@ final class DaemonManager {
         guard let (data, response) = try? await URLSession.shared.data(for: r),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let v = try? JSONDecoder().decode(JSONValue.self, from: data) else { return nil }
-        return Self.parsePairing(v, fallbackBase: relayURL ?? baseURL.absoluteString)
+        return Self.parsePairing(v, fallbackBase: activePublicURL ?? baseURL.absoluteString)
     }
 
     /// Accepts `{ pairUrl | url, nonce, code, expiresAt, baseUrl }` (optionally inside `data`).

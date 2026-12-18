@@ -155,6 +155,8 @@ export interface WsCloseFrame {
   streamId: string;
   code?: number;
   reason?: string;
+  /** Optional upstream HTTP status code (e.g. 401, 403) when rejected prior to ws_opened. */
+  httpStatus?: number;
 }
 
 export interface PushSendFrame {
@@ -448,14 +450,24 @@ export function decodeTunnelFrame(raw: Buffer | string, isBinary: boolean): Deco
         data: Buffer.from(obj.data, 'base64'),
         isBinary: Boolean(obj.isBinary),
       };
-    case 'ws_close':
+    case 'ws_close': {
       if (!isNonEmptyString(obj.streamId)) return null;
+      const rawHttpStatus =
+        typeof obj.httpStatus === 'number' && Number.isFinite(obj.httpStatus)
+          ? Math.trunc(obj.httpStatus)
+          : undefined;
+      const httpStatus =
+        rawHttpStatus !== undefined && rawHttpStatus >= 400 && rawHttpStatus <= 599
+          ? rawHttpStatus
+          : undefined;
       return {
         type: 'ws_close',
         streamId: obj.streamId,
         ...(typeof obj.code === 'number' ? { code: Math.trunc(obj.code) } : {}),
         ...(typeof obj.reason === 'string' ? { reason: obj.reason } : {}),
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
       };
+    }
     case 'push_send': {
       if (!isNonEmptyString(obj.requestId)) return null;
       const parsedPayload = PushSendRequestSchema.safeParse(obj.payload);

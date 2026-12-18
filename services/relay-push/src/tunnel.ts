@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type http from 'node:http';
+import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { ApnsService } from './apns.js';
@@ -96,6 +96,10 @@ function sendJsonResponse(res: http.ServerResponse, status: number, body: unknow
     'cache-control': 'no-store',
   });
   res.end(payload);
+}
+
+function httpStatusText(status: number): string {
+  return http.STATUS_CODES[status] ?? 'Bad Gateway';
 }
 
 function writeRawHttpUpgradeError(socket: Duplex, status: number, text: string, body?: unknown): void {
@@ -367,7 +371,7 @@ export class TunnelManager {
         this.handleWsDataFromDaemon(tunnel, frame.streamId, frame.data, frame.isBinary);
         return;
       case 'ws_close':
-        this.handleWsCloseFromDaemon(tunnel, frame.streamId, frame.code, frame.reason);
+        this.handleWsCloseFromDaemon(tunnel, frame.streamId, frame.code, frame.reason, frame.httpStatus);
         return;
       case 'push_send':
         void this.handleTunnelPushSend(tunnel, frame.requestId, frame.payload);
@@ -697,7 +701,7 @@ export class TunnelManager {
       wsStream.closed = true;
       if (wsStream.openTimer) clearTimeout(wsStream.openTimer);
       tunnel.wsStreams.delete(streamId);
-      writeRawHttpUpgradeError(socket, status, status === 503 ? 'Service Unavailable' : 'Bad Gateway', {
+      writeRawHttpUpgradeError(socket, status, httpStatusText(status), {
         ok: false,
         error: reason,
       });
@@ -812,11 +816,20 @@ export class TunnelManager {
     streamId: string,
     code?: number,
     reason?: string,
+    httpStatus?: number,
   ): void {
     const wsStream = tunnel.wsStreams.get(streamId);
     if (!wsStream || wsStream.closed) return;
     if (!wsStream.opened) {
-      wsStream.onOpenFailed?.(502, reason ?? 'upstream_ws_rejected');
+      const status =
+        httpStatus !== undefined && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 502;
+      const defaultReason =
+        status === 401
+          ? 'unauthorized'
+          : status === 403
+            ? 'forbidden'
+            : 'upstream_ws_rejected';
+      wsStream.onOpenFailed?.(status, reason || defaultReason);
       return;
     }
     wsStream.closed = true;

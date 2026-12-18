@@ -1,14 +1,29 @@
+import type http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { loadConfigFromEnv } from '../src/config.js';
 import {
   decodeTunnelFrame,
   encodeTunnelFrame,
   RelayTunnelProtocol,
 } from '../src/protocol.js';
-import { hashMachineSecret, isValidMachineId, RelayMachineRegistry } from '../src/registry.js';
-import { PairingGuard, sanitizePathForLog, SlidingWindowLimiter } from '../src/security.js';
+import {
+  hashMachineSecret,
+  isReservedMachineId,
+  isValidMachineId,
+  RelayMachineRegistry,
+  RESERVED_MACHINE_IDS,
+} from '../src/registry.js';
+import {
+  constantTimeStringEqual,
+  extractClientIp,
+  isTrustedProxy,
+  PairingGuard,
+  sanitizePathForLog,
+  SlidingWindowLimiter,
+} from '../src/security.js';
 
 describe('RelayTunnelProtocol', () => {
   it('round-trips binary chunk frames without base64 overhead', () => {
@@ -75,6 +90,41 @@ describe('RelayTunnelProtocol', () => {
     expect(RelayTunnelProtocol.maxResponseBytes).toBe(20 * 1024 * 1024);
     expect(RelayTunnelProtocol.chunkSizeBytes).toBe(64 * 1024);
   });
+
+  it('round-trips ws_close with optional httpStatus and ignores out-of-range status', () => {
+    const with401 = encodeTunnelFrame(
+      { type: 'ws_close', streamId: 'ws-auth', code: 1008, reason: 'unauthorized', httpStatus: 401 },
+      true,
+    );
+    expect(decodeTunnelFrame(with401.payload, false)).toEqual({
+      type: 'ws_close',
+      streamId: 'ws-auth',
+      code: 1008,
+      reason: 'unauthorized',
+      httpStatus: 401,
+    });
+
+    const withoutStatus = encodeTunnelFrame(
+      { type: 'ws_close', streamId: 'ws-legacy', code: 1011, reason: 'upstream_ws_error' },
+      true,
+    );
+    expect(decodeTunnelFrame(withoutStatus.payload, false)).toEqual({
+      type: 'ws_close',
+      streamId: 'ws-legacy',
+      code: 1011,
+      reason: 'upstream_ws_error',
+    });
+
+    const invalidStatus = JSON.stringify({
+      type: 'ws_close',
+      streamId: 'ws-bad',
+      httpStatus: 200,
+    });
+    expect(decodeTunnelFrame(invalidStatus, false)).toEqual({
+      type: 'ws_close',
+      streamId: 'ws-bad',
+    });
+  });
 });
 
 describe('RelayMachineRegistry', () => {
@@ -112,6 +162,85 @@ describe('RelayMachineRegistry', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+  it('rejects all reserved machineId names', () => {
+    const reg = new RelayMachineRegistry();
+    for (const reserved of RESERVED_MACHINE_IDS) {
+      expect(isReservedMachineId(reserved)).toBe(true);
+      expect(isValidMachineId(reserved)).toBe(false);
+      expect(() => reg.register({ machineId: reserved })).toThrow(/Reserved machineId/);
+    }
+    expect(isReservedMachineId('ADMIN')).toBe(true);
+    expect(() => reg.register({ machineId: 'ADMIN' })).toThrow(/Reserved machineId/);
+  });
+});
+
+describe('Config & Proxy Trust', () => {
+  it('defaults trustProxy to false and parses RELAY_TRUST_PROXY + RELAY_TRUSTED_PROXIES', () => {
+    const defaults = loadConfigFromEnv({});
+    expect(defaults.trustProxy).toBe(false);
+    expect(defaults.trustedProxies).toEqual([]);
+
+    const enabled = loadConfigFromEnv({
+      RELAY_TRUST_PROXY: '1',
+      RELAY_TRUSTED_PROXIES: '127.0.0.1, ::1, 10.0.0.0/8, 172.16.0.0/12',
+    });
+    expect(enabled.trustProxy).toBe(true);
+    expect(enabled.trustedProxies).toEqual(['127.0.0.1', '::1', '10.0.0.0/8', '172.16.0.0/12']);
+  });
+
+  it('validates exact IPs, IPv4-mapped IPv6, and IPv4/IPv6 CIDRs in isTrustedProxy', () => {
+    const proxies = ['127.0.0.1', '::1', '10.0.0.0/8', '172.16.0.0/12', '2001:db8::/32'];
+    expect(isTrustedProxy('127.0.0.1', proxies)).toBe(true);
+    expect(isTrustedProxy('::ffff:127.0.0.1', proxies)).toBe(true);
+    expect(isTrustedProxy('::ffff:7f00:1', proxies)).toBe(true);
+    expect(isTrustedProxy('::1', proxies)).toBe(true);
+    expect(isTrustedProxy('0:0:0:0:0:0:0:1', proxies)).toBe(true);
+    expect(isTrustedProxy('10.25.30.40', proxies)).toBe(true);
+    expect(isTrustedProxy('::ffff:10.25.30.40', proxies)).toBe(true);
+    expect(isTrustedProxy('172.31.255.254', proxies)).toBe(true);
+    expect(isTrustedProxy('172.32.0.1', proxies)).toBe(false);
+    expect(isTrustedProxy('2001:db8:abcd::42', proxies)).toBe(true);
+    expect(isTrustedProxy('2001:db9::1', proxies)).toBe(false);
+    expect(isTrustedProxy('203.0.113.5', proxies)).toBe(false);
+    expect(isTrustedProxy('not-an-ip', proxies)).toBe(false);
+    expect(isTrustedProxy('127.0.0.1', ['invalid/cidr', '10.0.0.0/99'])).toBe(false);
+  });
+
+  it('ignores spoofed forwarding headers when trustProxy=false or remote IP is untrusted, and picks rightmost untrusted hop when trusted', () => {
+    const makeReq = (remoteAddress: string, headers: http.IncomingHttpHeaders): http.IncomingMessage =>
+      ({
+        socket: { remoteAddress },
+        headers,
+      }) as unknown as http.IncomingMessage;
+
+    // 1. trustProxy=false ignores X-Forwarded-For & CF-Connecting-IP
+    const spoofed = makeReq('::ffff:198.51.100.10', {
+      'x-forwarded-for': '1.2.3.4',
+      'cf-connecting-ip': '5.6.7.8',
+    });
+    expect(extractClientIp(spoofed, false, ['10.0.0.0/8'])).toBe('198.51.100.10');
+
+    // 2. trustProxy=true from untrusted remote IP ignores XFF / CF-Connecting-IP
+    expect(extractClientIp(spoofed, true, ['127.0.0.1', '10.0.0.0/8'])).toBe('198.51.100.10');
+
+    // 3. trustProxy=true from trusted CIDR picks rightmost untrusted hop (ignoring client-spoofed leftmost IP)
+    const chained = makeReq('::ffff:10.1.2.3', {
+      'x-forwarded-for': '6.6.6.6, 203.0.113.42, 172.16.0.5',
+    });
+    expect(extractClientIp(chained, true, ['10.0.0.0/8', '172.16.0.0/12'])).toBe('203.0.113.42');
+
+    // 4. trustProxy=true with CF-Connecting-IP from trusted proxy
+    const cfReq = makeReq('10.0.0.5', {
+      'cf-connecting-ip': '198.51.100.77',
+    });
+    expect(extractClientIp(cfReq, true, ['10.0.0.0/8'])).toBe('198.51.100.77');
+
+    // 5. constantTimeStringEqual check
+    expect(constantTimeStringEqual('secret-token-123', 'secret-token-123')).toBe(true);
+    expect(constantTimeStringEqual('secret-token-123', 'secret-token-124')).toBe(false);
+    expect(constantTimeStringEqual('secret-token-123', 'short')).toBe(false);
+    expect(constantTimeStringEqual(undefined, 'secret-token-123')).toBe(false);
   });
 });
 

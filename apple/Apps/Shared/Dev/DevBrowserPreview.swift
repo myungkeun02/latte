@@ -432,13 +432,9 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     /// Attaches AX Bearer/Access headers ONLY when `allowAuth` is true AND the URL matches the hub origin + validated proxy prefix.
     func load(url: URL, client: APIClient?, allowAuth: Bool, hubBaseURL: URL? = nil) {
         if let base = hubBaseURL ?? client?.config.baseURL { self.hubBaseURL = base }
-        let shouldAttachAuth: Bool = {
-            guard allowAuth, let client else { return false }
-            return url.scheme?.lowercased() == client.config.baseURL.scheme?.lowercased()
-                && url.host?.lowercased() == client.config.baseURL.host?.lowercased()
-                && DevBrowserNavigationPolicy.effectivePort(for: url) == DevBrowserNavigationPolicy.effectivePort(for: client.config.baseURL)
-                && DevBrowserNavigationPolicy.isSafeHubProxyPath(url)
-        }()
+        let shouldAttachAuth = allowAuth
+            && client != nil
+            && DevBrowserNavigationPolicy.shouldAttachAuth(url: url, hubBaseURL: client?.config.baseURL)
         let req = shouldAttachAuth ? client!.request(url) : URLRequest(url: url)
         if shouldAttachAuth, let headers = req.allHTTPHeaderFields {
             var kept: [String: String] = [:]
@@ -536,11 +532,7 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         // Track latest committed in-page URL so split tree reshapes restore the user's navigated path (e.g. /checkout).
         if let committed = webView.url, committed.scheme?.lowercased() != "about" {
             var updated = URLRequest(url: committed)
-            if let hub = hubBaseURL,
-               committed.scheme?.lowercased() == hub.scheme?.lowercased(),
-               committed.host?.lowercased() == hub.host?.lowercased(),
-               DevBrowserNavigationPolicy.effectivePort(for: committed) == DevBrowserNavigationPolicy.effectivePort(for: hub),
-               DevBrowserNavigationPolicy.isSafeHubProxyPath(committed) {
+            if DevBrowserNavigationPolicy.shouldAttachAuth(url: committed, hubBaseURL: hubBaseURL) {
                 let authSource = !hubAuthHeaders.isEmpty ? hubAuthHeaders : (lastRequest?.allHTTPHeaderFields ?? [:])
                 for key in ["Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret"] {
                     if let val = authSource[key] { updated.setValue(val, forHTTPHeaderField: key) }
@@ -1472,7 +1464,7 @@ struct DevBrowserPreviewView: View {
         activeTarget = target
         urlInput = target.displayLabel
         persistTarget(target.displayLabel, host: web.host)
-        browser.load(url: u, client: store.client, allowAuth: true)
+        browser.load(url: u, client: store.client, allowAuth: true, hubBaseURL: store.client?.config.baseURL)
     }
 
     private func navigateToInput(overrideHost: String? = nil) {
@@ -1493,7 +1485,7 @@ struct DevBrowserPreviewView: View {
             persistTarget(target.displayLabel, host: host)
             activeWeb = dev.preview?.web.first { $0.host == host && $0.port == port }
                 ?? DevPreview.Web(host: host, port: port)
-            browser.load(url: u, client: store.client, allowAuth: true)
+            browser.load(url: u, client: store.client, allowAuth: true, hubBaseURL: store.client?.config.baseURL)
         case .direct(let url):
             activeTarget = target
             urlInput = target.displayLabel

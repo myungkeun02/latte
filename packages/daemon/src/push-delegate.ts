@@ -249,6 +249,21 @@ export class DevAlertMonitor {
             data: { devSession: s.id, askId: wid, kind: 'dev_ask' },
           });
         }
+      } else if (s.waiting.kind === 'proposal') {
+        if (!entry.perms.has(wid)) {
+          entry.perms.add(wid);
+          await this.broadcastAlert({
+            category: 'AX_OPEN',
+            collapseId: devCollapseId('wait', s.id),
+            interruptionLevel: 'time-sensitive',
+            threadId: s.id,
+            alert: {
+              title: `제안 확인 · ${shortTitle(s)}`,
+              body: waitingLineOf(s.waiting),
+            },
+            data: { devSession: s.id, proposalId: wid, kind: 'dev_proposal' },
+          });
+        }
       } else if (!entry.perms.has(wid)) {
         entry.perms.add(wid);
         await this.broadcastAlert({

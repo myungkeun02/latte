@@ -45,7 +45,7 @@ type DecodedFrame =
   | { type: 'ws_open'; streamId: string; path: string; headers: HeaderMap; protocols?: string[] }
   | { type: 'ws_opened'; streamId: string; protocol?: string; headers?: HeaderMap }
   | { type: 'ws_data'; streamId: string; data: Buffer; isBinary: boolean }
-  | { type: 'ws_close'; streamId: string; code?: number; reason?: string }
+  | { type: 'ws_close'; streamId: string; code?: number; reason?: string; httpStatus?: number }
   | { type: 'push_send'; requestId: string; payload: Record<string, unknown> }
   | { type: 'push_result'; requestId: string; result: RelayPushResult }
   | { type: 'ping'; ts: number }
@@ -132,6 +132,7 @@ function decodeFrame(raw: Buffer, isBinary: boolean): DecodedFrame | null {
         streamId: String(o.streamId ?? ''),
         ...(typeof o.code === 'number' ? { code: o.code } : {}),
         ...(typeof o.reason === 'string' ? { reason: o.reason } : {}),
+        ...(typeof o.httpStatus === 'number' ? { httpStatus: o.httpStatus } : {}),
       };
     case 'push_result': {
       const res = o.result as Record<string, unknown> | undefined;
@@ -174,6 +175,59 @@ export function buildRelayWsUrl(relayUrl: string, machineId: string, preferBinar
   return u.toString();
 }
 
+export interface RegisterMachineInput {
+  relayUrl: string;
+  machineId?: string;
+  registrationToken?: string;
+  label?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface RegisterMachineResult {
+  machineId: string;
+  machineSecret: string;
+  relayUrl?: string;
+  fallbackUrl?: string;
+  tunnelUrl?: string;
+}
+
+export async function registerMachine(input: RegisterMachineInput): Promise<RegisterMachineResult> {
+  const fetchFn = input.fetchImpl ?? fetch;
+  const base = input.relayUrl.trim().replace(/\/+$/, '');
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (input.registrationToken?.trim()) {
+    headers['X-Registration-Token'] = input.registrationToken.trim();
+  }
+  const body: Record<string, string> = {};
+  if (input.machineId?.trim()) body.machineId = input.machineId.trim();
+  if (input.label?.trim()) body.label = input.label.trim();
+
+  const res = await fetchFn(`${base}/v1/machines/register`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const errCode = typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
+    throw new Error(`Relay registration failed (${res.status}): ${errCode}`);
+  }
+  const machineId = typeof parsed.machineId === 'string' ? parsed.machineId.trim() : '';
+  const machineSecret = typeof parsed.machineSecret === 'string' ? parsed.machineSecret.trim() : '';
+  if (!machineId || !machineSecret) {
+    throw new Error('Relay registration response missing machineId or machineSecret');
+  }
+  return {
+    machineId,
+    machineSecret,
+    ...(typeof parsed.relayUrl === 'string' ? { relayUrl: parsed.relayUrl } : {}),
+    ...(typeof parsed.fallbackUrl === 'string' ? { fallbackUrl: parsed.fallbackUrl } : {}),
+    ...(typeof parsed.tunnelUrl === 'string' ? { tunnelUrl: parsed.tunnelUrl } : {}),
+  };
+}
+
 export interface RelayTunnelClientOptions {
   relayUrl: string;
   machineId: string;
@@ -184,12 +238,15 @@ export interface RelayTunnelClientOptions {
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
   onStateChange?: (connected: boolean) => void;
+  onAuthError?: (statusCode: number) => void;
   onLog?: (line: string) => void;
 }
 
 export class RelayTunnelClient {
   private ws?: WebSocket;
   private stopped = false;
+  private connected = false;
+  private authRejectedCode?: number;
   private reconnectTimer?: NodeJS.Timeout;
   private reconnectAttempt = 0;
   private readonly localHost: string;
@@ -207,16 +264,23 @@ export class RelayTunnelClient {
   }
 
   get isConnected(): boolean {
-    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+    return this.connected && Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  get authRejected(): boolean {
+    return this.authRejectedCode !== undefined;
   }
 
   start(): void {
     this.stopped = false;
+    this.authRejectedCode = undefined;
+    this.reconnectAttempt = 0;
     this.connect();
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.connected = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -266,9 +330,30 @@ export class RelayTunnelClient {
     this.ws = ws;
 
     ws.on('open', () => {
+      this.connected = true;
+      this.authRejectedCode = undefined;
       this.reconnectAttempt = 0;
       this.opts.onLog?.(`[relay] connected to ${this.opts.relayUrl} as ${this.opts.machineId}`);
       this.opts.onStateChange?.(true);
+    });
+
+    ws.on('unexpected-response', (_req, res) => {
+      const code = res.statusCode ?? 0;
+      res.resume();
+      if (this.ws === ws) this.ws = undefined;
+      this.connected = false;
+      this.opts.onStateChange?.(false);
+      if (code === 401 || code === 403) {
+        this.handleAuthRejection(code);
+      } else {
+        this.opts.onLog?.(`[relay] unexpected HTTP response ${code} during tunnel handshake`);
+        if (!this.stopped) this.scheduleReconnect();
+      }
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
     });
 
     ws.on('message', (data, isBinary) => {
@@ -279,6 +364,7 @@ export class RelayTunnelClient {
 
     ws.on('close', (code, reasonBuf) => {
       if (this.ws === ws) this.ws = undefined;
+      this.connected = false;
       this.cleanupStreams('tunnel_closed');
       this.opts.onStateChange?.(false);
       const reason = reasonBuf?.toString('utf8') || '';
@@ -287,8 +373,28 @@ export class RelayTunnelClient {
     });
 
     ws.on('error', (err) => {
+      const m = /Unexpected server response:\s*(401|403)\b/.exec(err.message);
+      if (m) {
+        this.handleAuthRejection(Number(m[1]));
+        return;
+      }
       this.opts.onLog?.(`[relay] socket error: ${err.message}`);
     });
+  }
+
+  private handleAuthRejection(statusCode: number): void {
+    if (this.authRejectedCode !== undefined) return;
+    this.authRejectedCode = statusCode;
+    this.stopped = true;
+    this.connected = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.opts.onLog?.(
+      `Relay rejected machine credentials (${statusCode}). Run 'ax-devstudio relay register --relay ${this.opts.relayUrl}' to register this machine.`,
+    );
+    this.opts.onAuthError?.(statusCode);
   }
 
   private scheduleReconnect(): void {
@@ -488,7 +594,35 @@ export class RelayTunnelClient {
     const localWs = new WebSocket(targetUrl, frame.protocols, { headers, handshakeTimeout: 10_000 });
     this.wsStreams.set(frame.streamId, localWs);
 
+    let closed = false;
+    const emitWsClose = (payload: { code?: number; reason?: string; httpStatus?: number }) => {
+      if (closed) return;
+      closed = true;
+      this.wsStreams.delete(frame.streamId);
+      this.sendJson({
+        type: 'ws_close',
+        streamId: frame.streamId,
+        ...payload,
+      });
+    };
+
+    localWs.on('unexpected-response', (_req, res) => {
+      res.resume();
+      const code = res.statusCode ?? 502;
+      emitWsClose({
+        code: 1008,
+        reason: code === 401 ? 'unauthorized' : code === 403 ? 'forbidden' : `http_${code}`,
+        httpStatus: code,
+      });
+      try {
+        localWs.terminate();
+      } catch {
+        /* ignore */
+      }
+    });
+
     localWs.on('open', () => {
+      if (closed) return;
       this.sendJson({
         type: 'ws_opened',
         streamId: frame.streamId,
@@ -497,24 +631,19 @@ export class RelayTunnelClient {
     });
 
     localWs.on('message', (data, isBinary) => {
+      if (closed) return;
       this.sendWsData(frame.streamId, rawToBuffer(data), isBinary);
     });
 
     localWs.on('close', (code, reasonBuf) => {
-      this.wsStreams.delete(frame.streamId);
-      this.sendJson({
-        type: 'ws_close',
-        streamId: frame.streamId,
+      emitWsClose({
         code,
         reason: reasonBuf?.toString('utf8') || '',
       });
     });
 
     localWs.on('error', (err) => {
-      this.wsStreams.delete(frame.streamId);
-      this.sendJson({
-        type: 'ws_close',
-        streamId: frame.streamId,
+      emitWsClose({
         code: 1011,
         reason: err.message.slice(0, 120),
       });

@@ -147,14 +147,21 @@ public final class APIClient: Sendable {
         return r
     }
 
-    /// Whether `url` belongs to this server with matching host/port and non-downgraded scheme
-    /// (same scheme with matching effective port, or `http -> https` upgrade; never `https -> http` downgrade, external hosts, or hostless URLs).
+    /// Whether `url` belongs to this server with matching host/port, non-downgraded scheme
+    /// (same scheme with matching effective port, or `http -> https` upgrade; never `https -> http` downgrade,
+    /// external hosts, or hostless URLs), and matching base path prefix when `baseURL` is path-scoped
+    /// (e.g. `/r/alice` on a shared Cloud Relay). Path traversal (`..`, `%2e%2e`, `%2f`) is normalized first.
     public func isOwnURL(_ url: URL) -> Bool {
+        Self.isOwnURL(url, baseURL: config.baseURL)
+    }
+
+    /// Static tenant-boundary check shared by `APIClient` and `FileCache` redirect handling.
+    public static func isOwnURL(_ url: URL, baseURL: URL) -> Bool {
         guard let host = url.host?.lowercased(),
-              let baseHost = config.baseURL.host?.lowercased(),
+              let baseHost = baseURL.host?.lowercased(),
               !host.isEmpty,
               host == baseHost else { return false }
-        let baseScheme = config.baseURL.scheme?.lowercased()
+        let baseScheme = baseURL.scheme?.lowercased()
         let targetScheme = url.scheme?.lowercased()
         let defaultPort: (String?) -> Int? = { scheme in
             switch scheme {
@@ -163,17 +170,41 @@ public final class APIClient: Sendable {
             default: nil
             }
         }
+        let originMatches: Bool
         if targetScheme == baseScheme {
-            let basePort = config.baseURL.port ?? defaultPort(baseScheme)
+            let basePort = baseURL.port ?? defaultPort(baseScheme)
             let targetPort = url.port ?? defaultPort(targetScheme)
-            return basePort == targetPort
-        }
-        if baseScheme == "http" && targetScheme == "https" {
-            let baseIsDefault = config.baseURL.port == nil || config.baseURL.port == 80
+            originMatches = basePort == targetPort
+        } else if baseScheme == "http" && targetScheme == "https" {
+            let baseIsDefault = baseURL.port == nil || baseURL.port == 80
             let targetIsDefault = url.port == nil || url.port == 443
-            return (baseIsDefault && targetIsDefault) || url.port == config.baseURL.port
+            originMatches = (baseIsDefault && targetIsDefault) || url.port == baseURL.port
+        } else {
+            originMatches = false
         }
-        return false
+        guard originMatches else { return false }
+
+        let basePrefix = normalizedPathPrefix(of: baseURL)
+        if basePrefix.isEmpty { return true }
+        let targetPath = normalizedPathPrefix(of: url)
+        return targetPath == basePrefix || targetPath.hasPrefix(basePrefix + "/")
+    }
+
+    /// Normalizes a URL's path by standardizing dot-segments (including percent-decoded `.` / `..` / `%2f`)
+    /// and stripping trailing slashes. Returns `""` for root (`/` or empty).
+    public static func normalizedPathPrefix(of url: URL) -> String {
+        let raw = url.standardized.path
+        var stack: [Substring] = []
+        for segment in raw.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == "." { continue }
+            if segment == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                continue
+            }
+            stack.append(segment)
+        }
+        guard !stack.isEmpty else { return "" }
+        return "/" + stack.joined(separator: "/")
     }
 
     public func get<T: Decodable>(_ path: String, query: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
@@ -288,6 +319,22 @@ public final class APIClient: Sendable {
 
 public struct ViewEnvelope<T: Decodable>: Decodable {
     public var data: T
+
+    private enum CodingKeys: String, CodingKey { case data }
+
+    public init(data: T) {
+        self.data = data
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let container = try? decoder.container(keyedBy: CodingKeys.self),
+           container.contains(.data),
+           (try? container.decodeNil(forKey: .data)) != true {
+            self.data = try container.decode(T.self, forKey: .data)
+        } else {
+            self.data = try T(from: decoder)
+        }
+    }
 }
 
 public struct DictationAnswer: Decodable, Sendable {

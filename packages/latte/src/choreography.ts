@@ -187,12 +187,32 @@ export function buildReplyEvents(
     });
   }
 
-  const mainText = [summary, extras].filter(Boolean).join('\n\n');
+  const mainParts = [summary];
+  if (extras) mainParts.push(extras);
+  const mainText = mainParts.filter(Boolean).join('\n\n').trim();
+
+  let fallbackText: string | undefined;
+  if (sections?.length || structuredCard) {
+    const fallbackParts = [summary];
+    if (sections?.length) {
+      fallbackParts.push(...sections.map((s) => `**${s.heading}**\n${s.body}`));
+    }
+    if (structuredCard) {
+      const itemsText = structuredCard.items
+        .map((it) => `- ${it.date ? `${it.date} ` : ''}**${it.label}**${it.detail ? `: ${it.detail}` : ''}`)
+        .join('\n');
+      fallbackParts.push(`**${structuredCard.title}**\n${itemsText}`);
+    }
+    if (extras) fallbackParts.push(extras);
+    fallbackText = fallbackParts.filter(Boolean).join('\n\n').trim();
+  }
+
   const hasFollowup = Boolean(followup);
 
   out.push({
     ...base,
     text: mainText,
+    ...(fallbackText ? { fallbackText } : {}),
     ...(sections ? { sections } : {}),
     ...(structuredCard ? { structuredCard } : {}),
     ...(!hasFollowup && choices ? { choices } : {}),

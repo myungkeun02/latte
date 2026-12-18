@@ -83,8 +83,10 @@ public enum DevPreviewTarget: Equatable, Sendable {
         }
     }
 
-    /// Parses a paired hub proxy URL (`/m/v1/app/dev/web/<host>/<port>/<path>`) back into `.proxied(host:port:path:)` without losing `host`.
-    /// When `hubBaseURL` is provided, requires the exact same origin (scheme, host, effective port) so external URLs with a matching path cannot spoof `localhost:<port>`.
+    /// Parses a paired hub proxy URL (`/m/v1/app/dev/web/<host>/<port>/<path>` or `<pairedPrefix>/m/v1/app/dev/web/<host>/<port>/<path>`)
+    /// back into `.proxied(host:port:path:)` without losing `host`.
+    /// When `hubBaseURL` is provided, requires the exact same origin (scheme, host, effective port) AND paired normalized path prefix
+    /// so external URLs or sibling relay tenants (`/r/bob/...` when paired with `/r/alice`) cannot spoof `localhost:<port>`.
     public static func parseProxiedHubURL(_ url: URL, hubBaseURL: URL? = nil) -> DevPreviewTarget? {
         if let hub = hubBaseURL {
             guard url.scheme?.lowercased() == hub.scheme?.lowercased(),
@@ -94,7 +96,10 @@ public enum DevPreviewTarget: Equatable, Sendable {
             }
         }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        guard let m = comps.percentEncodedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9][A-Za-z0-9_-]{0,30})\/(\d{4,5})(\/.*)?$/) else {
+        guard let strippedPath = DevBrowserNavigationPolicy.strippingPairedHubPrefix(from: comps.percentEncodedPath, hubBaseURL: hubBaseURL) else {
+            return nil
+        }
+        guard let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9][A-Za-z0-9_-]{0,30})\/(\d{4,5})(\/.*)?$/) else {
             return nil
         }
         guard let port = Int(m.2), (3000...9999).contains(port) else { return nil }
@@ -158,8 +163,9 @@ public enum DevDesignModeFormatter {
                 && parsed.host?.lowercased() == hub.host?.lowercased()
                 && DevBrowserNavigationPolicy.effectivePort(for: parsed) == DevBrowserNavigationPolicy.effectivePort(for: hub)
         }()
-        let path = comps.percentEncodedPath
-        if originMatchesHub, let m = path.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9_-]+)\/(\d{4,5})(\/.*)?$/) {
+        if originMatchesHub,
+           let strippedPath = DevBrowserNavigationPolicy.strippingPairedHubPrefix(from: comps.percentEncodedPath, hubBaseURL: hubBaseURL),
+           let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9_-]+)\/(\d{4,5})(\/.*)?$/) {
             let port = Int(m.2) ?? proxyPort ?? 3000
             let rest = m.3.map(String.init) ?? "/"
             var local = URLComponents()
@@ -335,14 +341,59 @@ public enum DevBrowserNavigationPolicy {
         }
     }
 
-    /// Validates that `url`'s path stays strictly inside `/m/v1/app/dev/web/` after decoding percent-encoded segments,
-    /// blocking `%2e%2e`, `..%2f`, backslashes, and dot-segment traversal bypasses.
-    public static func isSafeHubProxyPath(_ url: URL) -> Bool {
+    /// Strips ONLY the exact paired `hubBaseURL` normalized path prefix (e.g. `/r/alice`) from `percentEncodedPath`,
+    /// returning the remaining path (always starting with `/`) or `nil` if the prefix does not match or contains traversal segments.
+    /// When `hubBaseURL` is `nil` or has an empty path prefix, returns `percentEncodedPath` unchanged.
+    public static func strippingPairedHubPrefix(from percentEncodedPath: String, hubBaseURL: URL?) -> String? {
+        guard let hub = hubBaseURL else { return percentEncodedPath }
+        let prefix = APIClient.normalizedPathPrefix(of: hub)
+        guard !prefix.isEmpty else { return percentEncodedPath }
+        if percentEncodedPath.contains("\\") { return nil }
+        let rawSegments = percentEncodedPath.split(separator: "/", omittingEmptySubsequences: true)
+        let prefixSegments = prefix.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard rawSegments.count > prefixSegments.count else { return nil }
+        for (idx, expected) in prefixSegments.enumerated() {
+            guard let decoded = String(rawSegments[idx]).removingPercentEncoding,
+                  !decoded.isEmpty, decoded != ".", decoded != "..",
+                  !decoded.contains("/"), !decoded.contains("\\"),
+                  decoded == expected else {
+                return nil
+            }
+        }
+        for rawSeg in rawSegments.dropFirst(prefixSegments.count) {
+            guard let decoded = String(rawSeg).removingPercentEncoding,
+                  !decoded.isEmpty, decoded != ".", decoded != "..",
+                  !decoded.contains("/"), !decoded.contains("\\") else {
+                return nil
+            }
+        }
+        var cursor = percentEncodedPath.startIndex
+        var matched = 0
+        while cursor < percentEncodedPath.endIndex && matched < prefixSegments.count {
+            while cursor < percentEncodedPath.endIndex && percentEncodedPath[cursor] == "/" {
+                cursor = percentEncodedPath.index(after: cursor)
+            }
+            while cursor < percentEncodedPath.endIndex && percentEncodedPath[cursor] != "/" {
+                cursor = percentEncodedPath.index(after: cursor)
+            }
+            matched += 1
+        }
+        let remainder = String(percentEncodedPath[cursor...])
+        guard remainder.hasPrefix("/") else { return nil }
+        return remainder
+    }
+
+    /// Validates that `url`'s path stays strictly inside the paired `hubBaseURL` path prefix (if non-empty, e.g. `/r/alice`)
+    /// followed by `/m/v1/app/dev/web/<host>/<port>/` after decoding percent-encoded segments,
+    /// blocking `%2e%2e`, `..%2f`, backslashes, dot-segment traversal bypasses, and sibling relay tenant prefixes.
+    public static func isSafeHubProxyPath(_ url: URL, hubBaseURL: URL? = nil) -> Bool {
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        let rawPath = comps.percentEncodedPath
-        if rawPath.contains("\\") { return false }
+        guard let stripped = strippingPairedHubPrefix(from: comps.percentEncodedPath, hubBaseURL: hubBaseURL) else {
+            return false
+        }
+        if stripped.contains("\\") { return false }
         var resolved: [String] = []
-        for rawSeg in rawPath.split(separator: "/", omittingEmptySubsequences: true) {
+        for rawSeg in stripped.split(separator: "/", omittingEmptySubsequences: true) {
             let s = String(rawSeg)
             // Reject encoded slashes/backslashes or dot segments before and after percent-decoding.
             guard let decoded = s.removingPercentEncoding else { return false }
@@ -351,15 +402,27 @@ public enum DevBrowserNavigationPolicy {
             }
             resolved.append(decoded)
         }
-        guard resolved.count >= 5,
+        guard resolved.count >= 7,
               resolved[0] == "m",
               resolved[1] == "v1",
               resolved[2] == "app",
               resolved[3] == "dev",
-              resolved[4] == "web" else {
+              resolved[4] == "web",
+              resolved[5].wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/) != nil,
+              let port = Int(resolved[6]), (3000...9999).contains(port) else {
             return false
         }
         return true
+    }
+
+    /// Returns `true` only when `url` matches `hubBaseURL`'s exact origin (scheme, host, effective port)
+    /// AND stays inside the paired hub's validated `/m/v1/app/dev/web/<host>/<port>/` proxy path prefix.
+    public static func shouldAttachAuth(url: URL, hubBaseURL: URL?) -> Bool {
+        guard let hub = hubBaseURL else { return false }
+        return url.scheme?.lowercased() == hub.scheme?.lowercased()
+            && url.host?.lowercased() == hub.host?.lowercased()
+            && effectivePort(for: url) == effectivePort(for: hub)
+            && isSafeHubProxyPath(url, hubBaseURL: hub)
     }
 
     /// Direct Design Mode send is permitted only when BOTH the current preview target and the captured element's
@@ -397,9 +460,10 @@ public enum DevBrowserNavigationPolicy {
         }()
 
         if isHubOrigin {
-            // Never allow a proxied dev page to navigate or redirect into non-preview hub API endpoints (`/m/v1/app/views/...`).
+            // Never allow a proxied dev page to navigate or redirect into non-preview hub API endpoints (`/m/v1/app/views/...`)
+            // or another tenant's relay prefix (`/r/bob/...` when paired with `/r/alice`).
             guard url.scheme?.lowercased() == hubBaseURL?.scheme?.lowercased() else { return .cancel }
-            guard isSafeHubProxyPath(url) else { return .cancel }
+            guard isSafeHubProxyPath(url, hubBaseURL: hubBaseURL) else { return .cancel }
             return .allow
         }
 

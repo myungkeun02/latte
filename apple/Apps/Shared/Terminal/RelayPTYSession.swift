@@ -263,6 +263,7 @@ final class RelayPTYSession: Identifiable {
     private func didFail(generation gen: Int, status: Int?, message: String?) {
         guard gen == generation else { return }
         if case .exited = state { return }
+        if case .disconnected = state, status == nil { return }
         state = .disconnected(Self.failureMessage(status: status, message: message))
         tearDownSocket()
     }
@@ -273,10 +274,26 @@ final class RelayPTYSession: Identifiable {
             applyClose(code: task.closeCode, reason: task.closeReason.flatMap { String(data: $0, encoding: .utf8) })
             return
         }
-        let status = (task.response as? HTTPURLResponse)?.statusCode
-        if case .disconnected = state { return }
+        let status = Self.httpStatus(from: task, error: error)
+        if case .disconnected = state, status == nil { return }
         state = .disconnected(Self.failureMessage(status: status, message: (error as NSError).localizedDescription))
         tearDownSocket()
+    }
+
+    /// Extracts an HTTP status code from a failed WebSocket upgrade handshake response or NSError metadata.
+    nonisolated static func httpStatus(from task: URLSessionTask, error: Error?) -> Int? {
+        if let http = task.response as? HTTPURLResponse {
+            return http.statusCode
+        }
+        if let nsError = error as NSError? {
+            if let resp = nsError.userInfo["NSHTTPURLResponse"] as? HTTPURLResponse {
+                return resp.statusCode
+            }
+            if let code = nsError.userInfo["HTTPStatusCode"] as? Int {
+                return code
+            }
+        }
+        return nil
     }
 
     private func applyClose(code: URLSessionWebSocketTask.CloseCode, reason: String?) {
@@ -298,11 +315,10 @@ final class RelayPTYSession: Identifiable {
 
     static func failureMessage(status: Int?, message: String?) -> String {
         switch status {
-        case 401: return "인증이 만료됐어요. 다시 연결해 주세요"
-        case 403: return "이 기기에는 터미널 권한이 없어요"
+        case 401, 403: return "인증이 만료되었어요. 기기를 다시 페어링해 주세요."
         case 404: return "이 서버는 터미널을 지원하지 않아요"
         case 429: return "열린 터미널이 너무 많아요"
-        case 502, 503, 504: return "맥 데몬에 닿지 않아요"
+        case 502, 503, 504: return "맥 데몬에 닿지 않아요."
         default: return message?.isEmpty == false ? message! : "연결하지 못했어요"
         }
     }
@@ -438,7 +454,7 @@ private final class RelayPTYSocketDelegate: NSObject, URLSessionWebSocketDelegat
             onClose(ws.closeCode, ws.closeReason)
             return
         }
-        onFailure((task.response as? HTTPURLResponse)?.statusCode, error.localizedDescription)
+        onFailure(RelayPTYSession.httpStatus(from: task, error: error), error.localizedDescription)
     }
 }
 

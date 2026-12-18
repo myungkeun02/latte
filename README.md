@@ -107,10 +107,14 @@ See [`services/relay-push/README.md`](./services/relay-push/README.md) for local
 pnpm --filter @ax-devstudio/relay-push dev
 ```
 
-Then connect your Mac daemon to your relay:
+Then register your Mac and connect your daemon to your relay:
 
 ```bash
-node packages/daemon/dist/cli.js serve --relay https://relay.example.com --machine-id my-mac
+# 1. Register your machine with the Cloud Relay (saves ~/.ax-devstudio/relay.json with mode 0600)
+node packages/daemon/dist/cli.js relay register --relay https://relay.example.com --token "$AX_RELAY_REG_TOKEN"
+
+# 2. Start the daemon connected to the relay (auto-registers if open registration is enabled)
+node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 ```
 
 ### 5. Build the Apple Native App (macOS / iPadOS / iOS)

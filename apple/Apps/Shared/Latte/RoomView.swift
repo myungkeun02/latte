@@ -97,7 +97,7 @@ struct RoomView: View {
                     }
                     ForEach(built.list) { item in
                         let highlighted = activeSeq.map { itemContains($0, in: item) } ?? false
-                        row(item, openChoices: built.openChoices)
+                        row(item, openChoices: built.openChoices, nextActionsSeq: built.nextActionsSeq)
                             .id(item.id)
                             .padding(.vertical, highlighted ? 4 : 0)
                             .background(highlighted ? Color.accentColor.opacity(0.12) : Color.clear, in: .rect(cornerRadius: 14))
@@ -415,11 +415,12 @@ struct RoomView: View {
     }
 
     /// Day dividers plus the newest `window` lines; repeated notices fold into one. One pass.
-    var items: (list: [Item], openChoices: Set<Int>) {
+    var items: (list: [Item], openChoices: Set<Int>, nextActionsSeq: Int?) {
         var out: [Item] = []
         var lastDay: Date?
         let events = store.timeline(roomId).suffix(window)
         let openChoices = Self.openChoices(Array(events))
+        let nextActionsSeq = (channel?.canWrite ?? true) ? Self.nextActionsSeq(Array(events)) : nil
         // A finished delegation replaces its "started" line: the owner sees the result, not the bookkeeping.
         var finished = Set<String>()
         for e in events where e.kind == .delegation && e.state != "started" { finished.insert("\(e.botChannel ?? "")|\(e.task ?? "")") }
@@ -438,7 +439,16 @@ struct RoomView: View {
             }
             out.append(.event(e))
         }
-        return (out, openChoices)
+        return (out, openChoices, nextActionsSeq)
+    }
+
+    /// The assistant line whose `nextActions` chips stay tappable: the newest assistant message,
+    /// as long as the owner has not written anything since (a reply or a chip tap retires them).
+    static func nextActionsSeq(_ events: [AppEvent]) -> Int? {
+        guard let last = events.last(where: { $0.kind == .message }), !last.isOwner,
+              last.nextActions?.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) == true
+        else { return nil }
+        return last.seq
     }
 
     /// Lines whose buttons still work: the newest line, and every question from the last 48 hours not answered yet
@@ -476,7 +486,7 @@ struct RoomView: View {
     }
 
     @ViewBuilder
-    func row(_ item: Item, openChoices: Set<Int>) -> some View {
+    func row(_ item: Item, openChoices: Set<Int>, nextActionsSeq: Int?) -> some View {
         switch item {
         case .day(let d):
             Text(d.formatted(.dateTime.month().day().weekday(.wide)))
@@ -487,7 +497,7 @@ struct RoomView: View {
         case .repeated(let list):
             RepeatedFold(events: list, roomId: roomId)
         case .event(let e):
-            EventRow(event: e, roomId: roomId, showChoices: openChoices.contains(e.seq))
+            EventRow(event: e, roomId: roomId, showChoices: openChoices.contains(e.seq), showNextActions: nextActionsSeq == e.seq)
         }
     }
 }
@@ -711,10 +721,11 @@ struct EventRow: View {
     var event: AppEvent
     var roomId: String
     var showChoices: Bool
+    var showNextActions = false
 
     var body: some View {
         switch event.kind {
-        case .message: MessageBubble(event: event, roomId: roomId, showChoices: showChoices)
+        case .message: MessageBubble(event: event, roomId: roomId, showChoices: showChoices, showNextActions: showNextActions)
         case .notice: NoticeRow(event: event)
         case .card: CardView(card: event, compact: false)
         case .delegation: LatteDelegationEntry(event: event)
@@ -729,6 +740,7 @@ struct MessageBubble: View {
     var event: AppEvent
     var roomId: String
     var showChoices = false
+    var showNextActions = false
 
     var body: some View {
         let mine = event.isOwner
@@ -758,6 +770,17 @@ struct MessageBubble: View {
                         .foregroundStyle(mine ? Color.white : Color.primary)
                         .background(bubbleShape.fill(mine ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(.background.secondary)))
                         .contextMenu { menu }
+                }
+                if !mine {
+                    if let sections = event.sections?.filter({ !$0.body.isEmpty || !$0.heading.isEmpty }), !sections.isEmpty {
+                        LatteSectionsView(sections: sections)
+                    }
+                    if let card = event.structuredCard, !card.items.isEmpty {
+                        LatteStructuredCardView(card: card)
+                    }
+                    if let id = event.devSession, !id.isEmpty {
+                        LatteDevSessionLink(sessionId: id)
+                    }
                 }
                 ForEach(images) { a in
                     Button { openImage(a.url) } label: {
@@ -789,6 +812,14 @@ struct MessageBubble: View {
                 }
                 if let choices = event.choices, !choices.isEmpty, showChoices {
                     ChoiceChips(choices: choices, roomId: roomId)
+                }
+                if !mine, showNextActions, let actions = event.nextActions {
+                    let clean = actions.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !clean.isEmpty {
+                        LatteNextActionChips(actions: clean, roomId: roomId,
+                                             enabled: store.channels.first { $0.id == roomId }?.canWrite ?? true)
+                            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .topLeading)))
+                    }
                 }
                 if let r = store.reactions[event.seq], !r.isEmpty {
                     Text(r.joined()).font(.caption).padding(.horizontal, 6).padding(.vertical, 2).background(.background.secondary, in: .capsule)
@@ -854,6 +885,277 @@ struct ChoiceChips: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Rich Latte replies
+
+/// Analytical `sections` of a Latte reply: one compact card, each section a subtle heading over its Markdown body.
+struct LatteSectionsView: View {
+    var sections: [LatteSection]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(sections.enumerated()), id: \.offset) { i, s in
+                if i > 0 { Divider().opacity(0.6).padding(.vertical, 10) }
+                VStack(alignment: .leading, spacing: 5) {
+                    if !s.heading.isEmpty {
+                        HStack(spacing: 6) {
+                            Capsule().fill(.tint).frame(width: 3, height: 12)
+                            Text(s.heading)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .textCase(nil)
+                        }
+                        .accessibilityAddTraits(.isHeader)
+                    }
+                    if !s.body.isEmpty {
+                        MarkdownView(text: s.body, compact: true)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(cornerRadius: 18)
+    }
+}
+
+/// A `structuredCard` attached to a Latte reply: timeline, comparison or checklist (unknown kinds read as a checklist).
+struct LatteStructuredCardView: View {
+    var card: LatteStructuredCard
+
+    private enum Kind { case timeline, comparison, checklist }
+
+    private var kind: Kind {
+        switch card.kind.lowercased() {
+        case "timeline": .timeline
+        case "comparison": .comparison
+        default: .checklist
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            switch kind {
+            case .timeline: timeline
+            case .comparison: comparison
+            case .checklist: checklist
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(cornerRadius: 18, tint: .accentColor)
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tint)
+                .frame(width: 26, height: 26)
+                .background(Color.accentColor.opacity(0.12), in: .circle)
+            Text(card.title.isEmpty ? fallbackTitle : card.title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+            Spacer(minLength: 6)
+            if kind == .checklist {
+                let done = card.items.filter(\.isChecked).count
+                Pill(text: "\(done)/\(card.items.count)", symbol: done == card.items.count ? "checkmark" : nil,
+                     tint: done == card.items.count ? .green : .secondary)
+                    .monospacedDigit()
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private var symbol: String {
+        switch kind {
+        case .timeline: "calendar.day.timeline.leading"
+        case .comparison: "rectangle.split.2x1"
+        case .checklist: "checklist"
+        }
+    }
+
+    private var fallbackTitle: String {
+        switch kind {
+        case .timeline: "타임라인"
+        case .comparison: "비교"
+        case .checklist: "체크리스트"
+        }
+    }
+
+    // MARK: timeline
+
+    private var timeline: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(card.items.enumerated()), id: \.offset) { i, item in
+                let isLast = i == card.items.count - 1
+                VStack(alignment: .leading, spacing: 3) {
+                    if let date = item.date, !date.isEmpty {
+                        Text(date)
+                            .font(.caption2.monospaced().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: .capsule)
+                    }
+                    Text(item.label).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    if let d = item.displayDetail {
+                        Text(d).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.leading, 22)
+                .padding(.bottom, isLast ? 0 : 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .topLeading) {
+                    ZStack(alignment: .top) {
+                        if !isLast {
+                            Rectangle().fill(Color.accentColor.opacity(0.25)).frame(width: 2).padding(.top, 14)
+                        }
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 9, height: 9)
+                            .overlay(Circle().strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 3).padding(-3))
+                            .padding(.top, 5)
+                    }
+                    .frame(width: 12)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    // MARK: comparison
+
+    private var comparison: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(card.items.enumerated()), id: \.offset) { i, item in
+                if i > 0 { Divider().opacity(0.5) }
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(item.label)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(item.displayDetail ?? "—")
+                            .font(.subheadline.weight(.semibold))
+                            .multilineTextAlignment(.trailing)
+                        if let s = item.status, !s.isEmpty { Pill(text: s, tint: statusTint(s, checked: item.isChecked)) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 8)
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    // MARK: checklist
+
+    private var checklist: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(card.items.enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
+                        .font(.body)
+                        .foregroundStyle(item.isChecked ? AnyShapeStyle(Color.green) : AnyShapeStyle(.secondary))
+                        .contentTransition(.symbolEffect(.replace))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.label)
+                            .font(.subheadline)
+                            .foregroundStyle(item.isChecked ? .secondary : .primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let d = item.displayDetail {
+                            Text(d).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    if let s = item.status, !s.isEmpty {
+                        Pill(text: s, tint: statusTint(s, checked: item.isChecked))
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(Text(item.isChecked ? "완료" : "미완료"))
+            }
+        }
+    }
+
+    private func statusTint(_ status: String, checked: Bool) -> Color {
+        if checked { return .green }
+        switch status.lowercased() {
+        case "failed", "fail", "error", "blocked", "실패": return .red
+        case "running", "in_progress", "in-progress", "pending", "진행 중": return .orange
+        default: return .secondary
+        }
+    }
+}
+
+/// `devSession` on a Latte reply: the live session card when known, a compact link pill otherwise.
+struct LatteDevSessionLink: View {
+    @Environment(DevStore.self) private var dev
+    @Environment(Router.self) private var router
+    var sessionId: String
+
+    var body: some View {
+        if let s = dev.session(sessionId) {
+            LatteDevSessionCard(session: s, compact: true)
+        } else {
+            Button { Haptics.tap(); router.openDev(sessionId) } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "terminal").font(.caption.weight(.semibold)).foregroundStyle(.tint)
+                    Text("개발 세션 열기").font(.footnote.weight(.semibold))
+                    Text(String(sessionId.prefix(8))).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .accessibilityLabel("개발 세션 열기")
+            .help("이 답변과 연결된 개발 세션 열기")
+        }
+    }
+}
+
+/// `nextActions` on the newest Latte reply: wrapping glass chips that send the action as the owner's next line.
+struct LatteNextActionChips: View {
+    @Environment(AppStore.self) private var store
+    var actions: [String]
+    var roomId: String
+    var enabled = true
+    @State private var sent: String?
+
+    var body: some View {
+        GlassEffectContainer(spacing: 6) {
+            TodoFlow(spacing: 6, lineSpacing: 6) {
+                ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
+                    Button {
+                        guard enabled, sent == nil else { return }
+                        Haptics.tap()
+                        sent = action
+                        store.sendNextAction(action, in: roomId)
+                    } label: {
+                        Label(action, systemImage: sent == action ? "checkmark" : "arrow.turn.down.right")
+                            .font(.footnote.weight(.medium))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(sent == action ? .regular.tint(Color.accentColor.opacity(0.2)).interactive() : .regular.interactive(), in: .capsule)
+                    .opacity(sent != nil && sent != action ? 0.5 : 1)
+                    .accessibilityHint("이 요청을 \(roomId.isEmpty ? "라떼" : "이 방")에 보내기")
+                }
+            }
+        }
+        .disabled(!enabled || sent != nil)
+        .animation(.snappy, value: sent)
     }
 }
 

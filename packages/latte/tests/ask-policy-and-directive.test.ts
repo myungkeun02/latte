@@ -158,6 +158,11 @@ describe('choreography (Native AppEvent replies)', () => {
     const events = buildReplyEvents(rich);
     expect(events).toHaveLength(3);
     expect(events[0]?.text).toBe('Inspecting CI & open PRs.');
+    expect(events[1]?.text).toBe(rich.summary);
+    expect(events[1]?.text).not.toContain('Open PRs');
+    expect(events[1]?.text).not.toContain('Release Checklist');
+    expect(events[1]?.fallbackText).toContain('Open PRs');
+    expect(events[1]?.fallbackText).toContain('Release Checklist');
     expect(events[1]?.sections).toHaveLength(2);
     expect(events[1]?.structuredCard?.kind).toBe('checklist');
     expect(events[2]?.text).toContain('approve the integration test');

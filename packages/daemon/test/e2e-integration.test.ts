@@ -109,6 +109,12 @@ describe('Daemon + Core + Dev-Latte E2E integration', () => {
       publicUrl: 'https://local-e2e.relay.axstudio.dev',
       userHome: home,
       latteRouter: createLatteHttpHandler(latte),
+      getLastSeq: () => latte.store.getLatestSeq(),
+      getRelayStatus: () => ({
+        relayUrl: 'https://relay.axstudio.dev',
+        publicUrl: 'https://local-e2e.relay.axstudio.dev',
+        connected: true,
+      }),
     });
     const addr = await daemon.listen(0, '127.0.0.1');
     const base = `http://127.0.0.1:${addr.port}`;
@@ -178,9 +184,67 @@ describe('Daemon + Core + Dev-Latte E2E integration', () => {
         headers: { Authorization: `Bearer ${paired.token}` },
       });
       expect(latteViewRes.status).toBe(200);
-      const latteView = (await latteViewRes.json()) as { ok: boolean; events: unknown[] };
+      const latteView = (await latteViewRes.json()) as { ok: boolean; data: { events: unknown[]; latestSeq: number } };
       expect(latteView.ok).toBe(true);
-      expect(latteView.events.length).toBeGreaterThanOrEqual(2);
+      expect(latteView.data.events.length).toBeGreaterThanOrEqual(2);
+
+      // 5b. Verify real status.lastSeq + relay metadata + Latte /events, /views/channels, /views/approvals, /views/bots, /read
+      const statusRes = await fetch(`${base}/m/v1/app/status`, {
+        headers: { Authorization: `Bearer ${paired.token}`, 'X-App-Platform': 'ios' },
+      });
+      const status = (await statusRes.json()) as {
+        ok: boolean;
+        lastSeq: number;
+        publicUrl: string;
+        relayUrl: string;
+        relayConnected: boolean;
+      };
+      expect(status.ok).toBe(true);
+      expect(status.lastSeq).toBe(latteView.data.latestSeq);
+      expect(status.lastSeq).toBeGreaterThanOrEqual(2);
+      expect(status.publicUrl).toBe('https://local-e2e.relay.axstudio.dev');
+      expect(status.relayUrl).toBe('https://relay.axstudio.dev');
+      expect(status.relayConnected).toBe(true);
+
+      const eventsRes = await fetch(`${base}/m/v1/app/events?after=0&limit=50`, {
+        headers: { Authorization: `Bearer ${paired.token}` },
+      });
+      const eventsPage = (await eventsRes.json()) as { ok: boolean; events: unknown[]; hasMore: boolean; lastSeq: number };
+      expect(eventsPage.ok).toBe(true);
+      expect(eventsPage.events.length).toBeGreaterThanOrEqual(2);
+      expect(eventsPage.lastSeq).toBe(status.lastSeq);
+
+      const channelsRes = await fetch(`${base}/m/v1/app/views/channels`, {
+        headers: { Authorization: `Bearer ${paired.token}` },
+      });
+      const channels = (await channelsRes.json()) as { ok: boolean; data: { channels: Array<{ id: string }> } };
+      expect(channels.ok).toBe(true);
+      expect(channels.data.channels[0]?.id).toBe('');
+
+      const approvalsRes = await fetch(`${base}/m/v1/app/views/approvals`, {
+        headers: { Authorization: `Bearer ${paired.token}` },
+      });
+      const approvals = (await approvalsRes.json()) as { ok: boolean; data: { cards: unknown[]; open: unknown[]; closed: unknown[] } };
+      expect(approvals.ok).toBe(true);
+      expect(Array.isArray(approvals.data.cards)).toBe(true);
+      expect(Array.isArray(approvals.data.open)).toBe(true);
+      expect(Array.isArray(approvals.data.closed)).toBe(true);
+
+      const botsRes = await fetch(`${base}/m/v1/app/views/bots`, {
+        headers: { Authorization: `Bearer ${paired.token}` },
+      });
+      const bots = (await botsRes.json()) as { ok: boolean; data: { bots: unknown[]; triggers: unknown[] } };
+      expect(bots.ok).toBe(true);
+      expect(bots.data.bots).toEqual([]);
+      expect(bots.data.triggers).toEqual([]);
+
+      const readRes = await fetch(`${base}/m/v1/app/read`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${paired.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: '', upTo: status.lastSeq }),
+      });
+      expect(readRes.status).toBe(200);
+      expect(((await readRes.json()) as { ok: boolean }).ok).toBe(true);
 
       // 6. Inline LatteAsk with Diff context
       const askRes = await fetch(`${base}/m/v1/app/latte/ask`, {
@@ -209,6 +273,68 @@ describe('Daemon + Core + Dev-Latte E2E integration', () => {
       };
       expect(askDone.state).toBe('done');
       expect(askDone.text).toContain('src/auth/jwt.ts:42');
+
+      // 7. Live comparison of real daemon HTTP responses against shared golden daemon-contracts.json
+      const liveContracts: Record<string, unknown> = {
+        'views/devstudio': await (
+          await fetch(`${base}/m/v1/app/views/devstudio`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        'views/devorg': await (
+          await fetch(`${base}/m/v1/app/views/devorg`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        'views/devices': await (
+          await fetch(`${base}/m/v1/app/views/devices`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        'views/usage': await (
+          await fetch(`${base}/m/v1/app/views/usage?period=7d`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        'views/approvals': await (
+          await fetch(`${base}/m/v1/app/views/approvals`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        'views/channels': await (
+          await fetch(`${base}/m/v1/app/views/channels`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        events: await (
+          await fetch(`${base}/m/v1/app/events`, { headers: { Authorization: `Bearer ${paired.token}` } })
+        ).json(),
+        status: await (
+          await fetch(`${base}/m/v1/app/status`, { headers: { Authorization: `Bearer ${paired.token}`, 'X-App-Platform': 'ios' } })
+        ).json(),
+        'pairing/create': pairCreate,
+      };
+
+      const fixturePath = path.resolve(import.meta.dirname, 'fixtures', 'daemon-contracts.json');
+      const fixture = JSON.parse(await fs.readFile(fixturePath, 'utf8')) as Record<string, Record<string, unknown>>;
+
+      const assertShapeMatches = (live: unknown, golden: unknown, label: string) => {
+        if (golden === null || golden === undefined) return;
+        if (Array.isArray(golden)) {
+          expect(Array.isArray(live), `${label} should be array`).toBe(true);
+          const liveArr = live as unknown[];
+          if (golden.length > 0 && liveArr.length > 0) {
+            for (let i = 0; i < liveArr.length; i++) {
+              assertShapeMatches(liveArr[i], golden[0], `${label}[${i}]`);
+            }
+          }
+          return;
+        }
+        if (typeof golden === 'object') {
+          expect(typeof live === 'object' && live !== null && !Array.isArray(live), `${label} should be object`).toBe(true);
+          const lObj = live as Record<string, unknown>;
+          for (const [k, v] of Object.entries(golden as Record<string, unknown>)) {
+            if (k === 'relayUrl' || k === 'relayConnected' || k === 'appVersion' || k === 'author' || k === 'lastAuthor' || k === 'preview') continue; // optional fields
+            expect(k in lObj, `Live response missing golden key ${label}.${k}`).toBe(true);
+            assertShapeMatches(lObj[k], v, `${label}.${k}`);
+          }
+          return;
+        }
+        expect(typeof live, `${label} type mismatch`).toBe(typeof golden);
+      };
+
+      for (const [key, liveVal] of Object.entries(liveContracts)) {
+        expect(fixture[key], `Missing golden fixture key ${key}`).toBeDefined();
+        assertShapeMatches(liveVal, fixture[key], key);
+      }
     } finally {
       latte.stop();
       await daemon.close();

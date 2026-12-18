@@ -238,6 +238,10 @@ private struct CLIAndDaemonStep: View {
                 SectionLabel(title: "로컬 데몬", symbol: "server.rack")
                 DaemonStatusCard(showsConnect: true)
             }
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(title: "클라우드 릴레이 (선택)", symbol: "cloud")
+                CloudRelaySection()
+            }
         }
     }
 }
@@ -310,6 +314,7 @@ struct DaemonStatusCard: View {
                     HStack(spacing: 6) {
                         Text("ax-devstudio").font(.headline.monospaced())
                         Text(daemon.state.label).font(.callout.weight(.semibold)).foregroundStyle(daemon.state.tint).lineLimit(2)
+                        if daemon.state.isRunning { RelayStatusBadge() }
                     }
                     Text(detailLine).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                         .textSelection(.enabled)
@@ -348,7 +353,17 @@ struct DaemonStatusCard: View {
         var parts = ["127.0.0.1:\(daemon.port)"]
         if let v = daemon.version { parts.append("v\(v)") }
         if let c = daemon.commit, !c.isEmpty { parts.append(String(c.prefix(7))) }
-        if let relay = daemon.relayURL { parts.append("릴레이 \(URL(string: relay)?.host() ?? relay)") }
+        if daemon.state.isRunning {
+            if let relay = daemon.relayURL {
+                let host = URL(string: relay)?.host() ?? relay
+                parts.append(daemon.relayConnected ? "릴레이 \(host)" : "릴레이 \(host) 연결 중")
+            } else if let pub = daemon.activePublicURL, let host = URL(string: pub)?.host(),
+                      !["127.0.0.1", "localhost", "::1"].contains(host) {
+                parts.append("공개 \(host)")
+            } else {
+                parts.append("로컬 전용")
+            }
+        }
         if let n = daemon.connectedDeviceCount { parts.append("기기 \(n)대") }
         return parts.joined(separator: " · ")
     }
@@ -518,11 +533,31 @@ struct WorkspaceFolderList: View {
 // MARK: - Step 3 · iPhone pairing
 
 private struct PairPhoneStep: View {
+    @Environment(AppStore.self) private var store
+    @Environment(DaemonManager.self) private var daemon
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionLabel(title: "QR로 연결", symbol: "qrcode")
+            HStack {
+                SectionLabel(title: "QR로 연결", symbol: "qrcode")
+                Spacer()
+                RelayStatusBadge()
+            }
             PairingQRCard()
+            SectionLabel(title: "어디서든 연결하기", symbol: "cloud")
+                .padding(.top, 8)
+            CloudRelaySection(onApplied: regenerateQR)
         }
+        // A QR made before the relay came up only carries the local address: remake it once the public URL changes.
+        .onChange(of: daemon.activePublicURL) { old, new in
+            guard old != new, new != nil, daemon.state.isRunning else { return }
+            Task { await regenerateQR() }
+        }
+    }
+
+    private func regenerateQR() async {
+        guard !daemon.isCreatingPairing else { return }
+        await daemon.createPairingSession(using: store.client)
     }
 }
 
@@ -553,7 +588,7 @@ struct PairingQRCard: View {
                     }
                 }
                 if daemon.pairing?.isLoopbackOnly == true {
-                    Label("지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 클라우드 릴레이(`ax-devstudio serve --relay …`)나 Tailscale 주소로 데몬을 실행해 주세요.",
+                    Label("지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 아래에 클라우드 릴레이 URL을 넣고 적용하거나, Tailscale 주소로 데몬을 실행해 주세요.",
                           systemImage: "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -678,6 +713,209 @@ struct PairingQRCard: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .glassEffect(.regular.tint(Color.accentColor.opacity(0.08)), in: .rect(cornerRadius: 14))
+    }
+}
+
+// MARK: - Cloud Relay
+
+/// Live Cloud Relay state of the local daemon: connected, connecting / needs restart, or local only.
+struct RelayStatusBadge: View {
+    @Environment(DaemonManager.self) private var daemon
+
+    private enum Status {
+        case connected, needsRestart, connecting, configured, localOnly
+
+        var label: String {
+            switch self {
+            case .connected: "릴레이 연결됨"
+            case .needsRestart: "재시작 필요"
+            case .connecting: "릴레이 연결 중"
+            case .configured: "릴레이 설정됨"
+            case .localOnly: "로컬 전용"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .connected: "cloud.fill"
+            case .needsRestart: "arrow.triangle.2.circlepath"
+            case .connecting: "icloud.and.arrow.up"
+            case .configured: "cloud"
+            case .localOnly: "desktopcomputer"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .connected: .green
+            case .needsRestart, .connecting: .orange
+            case .configured, .localOnly: .secondary
+            }
+        }
+    }
+
+    private var status: Status {
+        let configured = DaemonManager.normalizedRelayURL(daemon.configuredRelayURL) != nil
+        if daemon.relayConnected { return .connected }
+        if daemon.relayNeedsRestart && (configured || daemon.relayURL != nil) { return .needsRestart }
+        if daemon.state.isRunning && (configured || daemon.relayURL != nil) { return .connecting }
+        if configured { return .configured }
+        return .localOnly
+    }
+
+    var body: some View {
+        let s = status
+        Pill(text: s.label, symbol: s.symbol, tint: s.tint)
+            .contentTransition(.symbolEffect(.replace))
+            .animation(.snappy, value: s.label)
+            .accessibilityLabel("클라우드 릴레이 상태: \(s.label)")
+    }
+}
+
+/// Optional Cloud Relay URL for the daemon (`--relay`), its live status, and a one-click apply & restart.
+struct CloudRelaySection: View {
+    @Environment(DaemonManager.self) private var daemon
+    /// Runs after a successful apply & restart (e.g. regenerate the pairing QR so it carries the relay URL).
+    var onApplied: (@MainActor () async -> Void)? = nil
+    @State private var draft = ""
+    @State private var applying = false
+    @State private var copied = false
+
+    private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var draftIsValid: Bool { trimmedDraft.isEmpty || DaemonManager.normalizedRelayURL(trimmedDraft) != nil }
+    private var hasUnsavedEdit: Bool { trimmedDraft != daemon.configuredRelayURL.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label("클라우드 릴레이 URL", systemImage: "cloud").font(.callout.weight(.semibold))
+                Spacer(minLength: 8)
+                RelayStatusBadge()
+            }
+
+            HStack(spacing: 8) {
+                TextField("https://relay.example.com (선택 사항)", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout.monospaced())
+                    .autocorrectionDisabled()
+                    .onSubmit(save)
+                if !draft.isEmpty {
+                    Button {
+                        draft = ""
+                        save()
+                    } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("릴레이 URL 지우기 (로컬 전용)")
+                        .accessibilityLabel("릴레이 URL 지우기")
+                }
+                Button("저장", action: save)
+                    .buttonStyle(.glass)
+                    .disabled(!hasUnsavedEdit || !draftIsValid)
+            }
+
+            if !draftIsValid {
+                Label("http:// 또는 https:// 로 시작하는 주소를 입력해 주세요.", systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.red)
+            }
+
+            if let url = daemon.activePublicURL {
+                HStack(spacing: 6) {
+                    Image(systemName: daemon.relayConnected ? "globe" : "network").foregroundStyle(.secondary)
+                    Text(url)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Button {
+                        Clipboard.copy(url)
+                        copied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.4))
+                            copied = false
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc").contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("공개 주소 복사")
+                    Spacer(minLength: 0)
+                }
+            } else if daemon.isRelayPending {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Relay 연결 대기 중…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            applyRow
+        }
+        .padding(16)
+        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .onAppear { draft = daemon.configuredRelayURL }
+        .onChange(of: daemon.configuredRelayURL) { _, new in
+            if !hasUnsavedEdit || draft.isEmpty { draft = new }
+        }
+    }
+
+    @ViewBuilder
+    private var applyRow: some View {
+        if daemon.relayNeedsRestart && !hasUnsavedEdit {
+            if daemon.isManagedByApp {
+                HStack(spacing: 10) {
+                    Label("데몬을 다시 시작하면 새 릴레이 설정이 적용돼요.", systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(action: applyAndRestart) {
+                        if applying {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("적용 및 재시작", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .buttonStyle(.glassProminent)
+                    .disabled(applying)
+                }
+            } else {
+                Label("이 데몬은 앱 밖에서 실행됐어요. 실행한 터미널에서 `ax-devstudio serve --relay <URL>`로 다시 실행해 주세요.",
+                      systemImage: "terminal")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        } else if !daemon.state.isRunning, DaemonManager.normalizedRelayURL(daemon.configuredRelayURL) != nil {
+            Label("데몬을 시작하면 이 릴레이에 연결해요.", systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if DaemonManager.normalizedRelayURL(daemon.configuredRelayURL) == nil && daemon.relayURL == nil {
+            Label("비워 두면 이 맥과 같은 네트워크(또는 Tailscale)에서만 iPhone이 연결돼요.", systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func save() {
+        guard draftIsValid else { return }
+        daemon.configuredRelayURL = trimmedDraft
+        draft = trimmedDraft
+    }
+
+    private func applyAndRestart() {
+        applying = true
+        Task {
+            defer { applying = false }
+            await daemon.restartDaemon()
+            await daemon.refreshStatus()
+            // The relay tunnel usually comes up a moment after the daemon answers health checks.
+            for _ in 0..<4 where !daemon.relayConnected && DaemonManager.normalizedRelayURL(daemon.configuredRelayURL) != nil {
+                try? await Task.sleep(for: .seconds(1))
+                await daemon.refreshStatus()
+            }
+            await onApplied?()
+        }
     }
 }
 
