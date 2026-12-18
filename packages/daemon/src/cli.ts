@@ -594,9 +594,9 @@ export function createCli(): Command {
   return program;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('cli.js'));
-const isTsMain = process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('cli.ts'));
-if (isMain || isTsMain) {
+const argv1 = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const isMain = /(?:^|[\\/])cli\.(?:m?js|ts)$/.test(argv1);
+if (isMain) {
   createCli().parseAsync(process.argv).catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

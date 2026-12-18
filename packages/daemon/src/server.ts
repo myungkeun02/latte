@@ -57,6 +57,7 @@ import {
   createFilesView,
   createModelsView,
   createUsageView,
+  guessContentType,
   type DaemonCaller,
   type DaemonView,
   type OpenedFileHandle,
@@ -1104,6 +1105,32 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       }
       res.writeHead(out.status, headers);
       res.end(method === 'HEAD' ? undefined : out.body);
+      return;
+    }
+
+    // 9a. Safe workspace file / inline generated image read (`GET /m/v1/app/files/read?path=...`)
+    if (rest === 'files/read') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const rawPath = url.searchParams.get('path')?.trim() ?? '';
+      if (!rawPath) return sendJson(res, 400, { ok: false, error: 'path_required' });
+      const expanded = rawPath.startsWith('~/') ? path.join(userHome, rawPath.slice(2)) : rawPath;
+      if (!path.isAbsolute(expanded)) {
+        return sendJson(res, 400, { ok: false, error: 'absolute_path_required' });
+      }
+      const absPath = path.resolve(expanded);
+      const file = await safeReadRepoFile(path.dirname(absPath), path.basename(absPath), {
+        userHome,
+        extraRoots: opts.extraRoots,
+        maxBytes: FILE_VIEWER_MAX_BYTES,
+      });
+      res.writeHead(200, {
+        'Content-Type': guessContentType(file.name),
+        'Content-Length': file.bytes.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
+      res.end(file.bytes);
       return;
     }
 

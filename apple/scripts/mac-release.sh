@@ -83,8 +83,13 @@ exec "$NODE_BIN" "$RES_DIR/daemon/cli.mjs" "$@"
 EOF
 chmod +x "$BIN_RES/ax-devstudio"
 
-# Smoke-test bundled portable daemon launcher
-"$BIN_RES/ax-devstudio" --version >/dev/null
+# Smoke-test bundled portable daemon launcher (must print non-empty semver)
+BUNDLED_VER="$("$BIN_RES/ax-devstudio" --version)"
+if [ -z "$BUNDLED_VER" ]; then
+  echo "error: bundled ax-devstudio --version produced empty output" >&2
+  exit 1
+fi
+echo "==> Bundled daemon smoke test OK: $BUNDLED_VER"
 
 # Re-sign bundle cleanly after adding resources
 if [ -z "${AX_TEAM_ID:-}" ]; then

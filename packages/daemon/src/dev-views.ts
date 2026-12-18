@@ -459,7 +459,7 @@ const MIME_BY_EXT: Record<string, string> = {
   '.pdf': 'application/pdf',
 };
 
-function guessContentType(name: string): string {
+export function guessContentType(name: string): string {
   const ext = path.extname(name).toLowerCase();
   return MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
