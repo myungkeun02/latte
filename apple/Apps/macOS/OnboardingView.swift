@@ -3,248 +3,273 @@ import AppKit
 import Observation
 import StudioCore
 
-/// Which onboarding step to show; shared by the menu bar, Settings and the onboarding window.
+/// Drives the in-window welcome and iPhone pairing sheets of the main window (no separate onboarding window).
+/// Shared by the launch tasks, the menu bar, the app menu and Settings.
 @MainActor @Observable
 final class OnboardingCoordinator {
-    var step: OnboardingView.Step = .cli
-    /// Bumped on every external request so an already open window still jumps to `step`.
-    private(set) var requestNonce = 0
+    var showWelcomeSheet = false
+    var showPairSheet = false
 
+    /// Brings the main window forward and shows the matching sheet: `.pair` → iPhone pairing, otherwise the welcome sheet.
     func request(_ step: OnboardingView.Step) {
-        self.step = step
-        requestNonce += 1
+        MacDelegate.openMainWindow?()
+        NSApp.activate()
+        switch step {
+        case .pair:
+            guard !showPairSheet else { return }
+            if showWelcomeSheet {
+                // Let the welcome sheet finish dismissing before the next sheet is presented on the same window.
+                showWelcomeSheet = false
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    self?.showPairSheet = true
+                }
+            } else {
+                showPairSheet = true
+            }
+        case .cli, .folders:
+            guard !showWelcomeSheet else { return }
+            if showPairSheet {
+                showPairSheet = false
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    self?.showWelcomeSheet = true
+                }
+            } else {
+                showWelcomeSheet = true
+            }
+        }
     }
 }
 
-/// Three-step Liquid Glass setup: coding CLIs & local daemon → workspace folders → iPhone pairing QR.
-struct OnboardingView: View {
+/// Namespace for the setup entry points that menus, Settings and `MacDelegate.openOnboarding` can request.
+enum OnboardingView {
     enum Step: Int, CaseIterable, Identifiable {
         case cli, folders, pair
-
         var id: Int { rawValue }
-
-        var title: String {
-            switch self {
-            case .cli: "CLI 감지 & 로컬 데몬"
-            case .folders: "워크스페이스 폴더"
-            case .pair: "iPhone 연결"
-            }
-        }
-
-        var shortTitle: String {
-            switch self {
-            case .cli: "CLI · 데몬"
-            case .folders: "폴더"
-            case .pair: "iPhone"
-            }
-        }
-
-        var subtitle: String {
-            switch self {
-            case .cli: "이 맥에 설치된 코딩 CLI를 찾고, 에이전트를 실행할 로컬 데몬을 켜요."
-            case .folders: "에이전트가 작업할 프로젝트들이 들어 있는 폴더를 알려 주세요."
-            case .pair: "iPhone으로 QR을 찍으면 어디서든 세션을 보고 승인하고 답할 수 있어요."
-            }
-        }
-
-        var symbol: String {
-            switch self {
-            case .cli: "terminal"
-            case .folders: "folder"
-            case .pair: "iphone.gen3"
-            }
-        }
     }
+}
 
+// MARK: - Welcome sheet
+
+/// First-launch welcome: one calm glass screen. The local daemon is started and connected automatically in the
+/// background; port, relay and logs stay in Settings.
+struct WelcomeSheetView: View {
     @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
     @Environment(OnboardingCoordinator.self) private var coordinator
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openWindow) private var openWindow
     @AppStorage("axstudio.onboardingDone") private var onboardingDone = false
+
+    private static let featuredVendors: [Vendor] = [.claude, .codex, .gemini, .opencode]
+
+    private var featuredCLIs: [DaemonManager.CLIStatus] {
+        Self.featuredVendors.compactMap { v in daemon.cliStatuses.first { $0.vendor == v } }
+    }
+
+    private var isScanning: Bool { !daemon.didScanCLIs || daemon.isScanningCLIs }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-                .padding(.horizontal, 28)
-                .padding(.top, 24)
-                .padding(.bottom, 18)
-            Divider().opacity(0.5)
-            ScrollView {
-                Group {
-                    switch coordinator.step {
-                    case .cli: CLIAndDaemonStep()
-                    case .folders: WorkspaceFoldersStep()
-                    case .pair: PairPhoneStep()
-                    }
-                }
-                .padding(.horizontal, 28)
-                .padding(.vertical, 22)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .transition(.asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity),
-                                        removal: .move(edge: .leading).combined(with: .opacity)))
-                .id(coordinator.step)
+            Spacer(minLength: 8)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 68, height: 68)
+                .clipShape(.rect(cornerRadius: 16, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                .accessibilityHidden(true)
+            Text("AX DevStudio")
+                .font(.title.weight(.semibold))
+                .padding(.top, 14)
+            Text("맥과 iPhone에서 AI 개발 세션을 한곳에.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.top, 4)
+
+            cliPills.padding(.top, 22)
+            statusLine.padding(.top, 14)
+
+            Spacer(minLength: 16)
+
+            Button(action: finish) {
+                Text("바로 시작하기")
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: 240)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            Divider().opacity(0.5)
-            footer
-                .padding(.horizontal, 28)
-                .padding(.vertical, 16)
+            .buttonStyle(.glassProminent)
+            .controlSize(.extraLarge)
+            .keyboardShortcut(.defaultAction)
+
+            secondaryRow.padding(.top, 12)
         }
-        .frame(width: 680, height: 640)
-        .background(.background.secondary)
-        .animation(.snappy, value: coordinator.step)
+        .padding(.horizontal, 32)
+        .padding(.top, 20)
+        .padding(.bottom, 22)
+        .frame(width: 460, height: 420)
+        .animation(.snappy, value: daemon.state)
+        .animation(.snappy, value: daemon.isPreparingLocal)
+        .animation(.snappy, value: daemon.didScanCLIs)
         .task {
-            daemon.startMonitoring()
-            await daemon.refreshStatus()
             if !daemon.didScanCLIs { await daemon.detectCLIs() }
         }
     }
 
-    // MARK: Header
+    // MARK: CLI pills
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .frame(width: 52, height: 52)
-                    .shadow(color: .black.opacity(0.15), radius: 6, y: 3)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("AX DevStudio 시작하기").font(.title2.weight(.bold))
-                    Text(coordinator.step.subtitle).font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            stepIndicator
-        }
-    }
-
-    private var stepIndicator: some View {
+    private var cliPills: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                ForEach(Step.allCases) { s in
-                    let isCurrent = s == coordinator.step
-                    let isDone = s.rawValue < coordinator.step.rawValue
-                    Button { coordinator.step = s } label: {
-                        HStack(spacing: 7) {
-                            ZStack {
-                                Circle().fill(isCurrent ? Color.accentColor : isDone ? Color.green : Color.secondary.opacity(0.25))
-                                if isDone {
-                                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-                                } else {
-                                    Text("\(s.rawValue + 1)").font(.system(size: 11, weight: .bold)).foregroundStyle(isCurrent ? .white : .secondary)
-                                }
-                            }
-                            .frame(width: 20, height: 20)
-                            Text(s.shortTitle).font(.callout.weight(isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? .primary : .secondary)
+                ForEach(featuredCLIs) { cli in
+                    HStack(spacing: 6) {
+                        AgentLogo(vendor: cli.vendor, size: 15)
+                            .opacity(cli.installed || isScanning ? 1 : 0.4)
+                        Text(cli.vendor.label)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(cli.installed || isScanning ? .primary : .tertiary)
+                            .lineLimit(1)
+                        if isScanning {
+                            ProgressView().controlSize(.mini)
+                        } else if cli.installed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .transition(.scale.combined(with: .opacity))
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(.capsule)
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(isCurrent ? .regular.interactive().tint(Color.accentColor.opacity(0.15)) : .regular.interactive(), in: .capsule)
-                    .accessibilityLabel("\(s.rawValue + 1)단계 \(s.title)")
-                    .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .glassEffect(.regular, in: .capsule)
+                    .help(cli.resolvedPath.map(DaemonManager.displayPath) ?? "\(cli.name) 미설치")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(cli.vendor.label) \(cli.installed ? "설치됨" : (isScanning ? "확인 중" : "설치 안 됨"))")
                 }
             }
         }
     }
 
-    // MARK: Footer
+    // MARK: Status
 
-    private var footer: some View {
-        HStack(spacing: 10) {
-            if coordinator.step != .cli {
-                Button("이전", systemImage: "chevron.left") { move(-1) }
-                    .buttonStyle(.glass)
-                    .keyboardShortcut(.leftArrow, modifiers: .command)
-            }
-            Spacer()
-            if coordinator.step != .pair {
-                Button("나중에 하기") { finish() }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                Button { move(1) } label: {
-                    Label("다음", systemImage: "chevron.right").labelStyle(.titleAndIcon)
+    private var isConnectedLocally: Bool {
+        store.config?.deviceId == "local" && daemon.state.isRunning
+    }
+
+    private var statusLine: some View {
+        Group {
+            if let config = store.config, config.deviceId != "local" {
+                HStack(spacing: 7) {
+                    Circle().fill(store.connection.isLive ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Text("\(config.deviceName)에 연결됨")
                 }
-                .buttonStyle(.glassProminent)
-                .keyboardShortcut(.defaultAction)
+            } else if isConnectedLocally {
+                HStack(spacing: 7) {
+                    Circle().fill(Color.green).frame(width: 7, height: 7)
+                        .shadow(color: .green.opacity(0.6), radius: 3)
+                    Text("로컬 데몬 자동 연결됨")
+                }
+            } else if daemon.isPreparingLocal || daemon.state == .starting {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text("로컬 데몬 준비 중…")
+                }
+            } else if daemon.localLaunchUnavailable {
+                HStack(spacing: 7) {
+                    Image(systemName: "info.circle")
+                    Text("로컬 데몬이 아직 설치되지 않았어요 · 설정에서 언제든 준비할 수 있어요")
+                }
             } else {
-                Button { finish() } label: {
-                    Label("시작하기", systemImage: "arrow.right.circle.fill")
+                HStack(spacing: 7) {
+                    Circle().fill(Color.secondary.opacity(0.5)).frame(width: 7, height: 7)
+                    Text("로컬 데몬은 설정에서 언제든 켤 수 있어요")
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.large)
-                .keyboardShortcut(.defaultAction)
             }
         }
-        .controlSize(.large)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
     }
 
-    private func move(_ delta: Int) {
-        guard let next = Step(rawValue: coordinator.step.rawValue + delta) else { return }
-        coordinator.step = next
+    // MARK: Secondary actions
+
+    private var secondaryRow: some View {
+        HStack(spacing: 18) {
+            Button {
+                daemon.addFolderViaPanel()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder.badge.plus")
+                    Text("작업 폴더 추가")
+                    if !daemon.workspaceFolders.isEmpty {
+                        Text("\(daemon.workspaceFolders.count)")
+                            .font(.caption2.weight(.bold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                    }
+                }
+            }
+            Button {
+                onboardingDone = true
+                coordinator.request(.pair)
+            } label: {
+                Label("iPhone 연결", systemImage: "iphone.gen3")
+            }
+        }
+        .buttonStyle(.borderless)
+        .font(.callout)
+        .foregroundStyle(.secondary)
     }
 
     private func finish() {
         onboardingDone = true
-        Task { await daemon.autoConnectIfAvailable(store: store) }
-        openWindow(id: "main")
-        NSApp.activate()
         dismiss()
     }
 }
 
-// MARK: - Step 1 · CLIs & daemon
+// MARK: - iPhone pairing sheet
 
-private struct CLIAndDaemonStep: View {
+/// Focused iPhone pairing sheet: header, close button and the live QR card.
+struct PairPhoneSheetView: View {
+    @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SectionLabel(title: "코딩 CLI", symbol: "terminal")
-                    Spacer()
-                    if daemon.didScanCLIs {
-                        Text("\(daemon.installedCLICount)/\(daemon.cliStatuses.count)개 설치됨")
-                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    }
-                    Button {
-                        Task { await daemon.detectCLIs() }
-                    } label: {
-                        if daemon.isScanningCLIs {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("다시 찾기", systemImage: "arrow.clockwise")
-                        }
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .disabled(daemon.isScanningCLIs)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 10) {
+                Image(systemName: "iphone.gen3")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text("iPhone 연결").font(.title3.weight(.semibold))
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.callout.weight(.semibold))
+                        .frame(width: 22, height: 22)
                 }
-                CLIStatusGrid()
-                if daemon.didScanCLIs && daemon.installedCLICount == 0 {
-                    Label("설치된 CLI가 없어요. 예: `npm i -g @anthropic-ai/claude-code` 또는 `npm i -g @openai/codex` 로 설치한 뒤 다시 찾아 주세요.",
-                          systemImage: "info.circle")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .keyboardShortcut(.cancelAction)
+                .help("닫기")
+                .accessibilityLabel("닫기")
             }
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel(title: "로컬 데몬", symbol: "server.rack")
-                DaemonStatusCard(showsConnect: true)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel(title: "클라우드 릴레이 (선택)", symbol: "cloud")
-                CloudRelaySection()
-            }
+            PairingQRCard()
+        }
+        .padding(22)
+        .frame(width: 600)
+        // A QR made before the relay came up only carries the local address: remake it once the public URL changes.
+        .onChange(of: daemon.activePublicURL) { old, new in
+            guard old != new, new != nil, daemon.state.isRunning, !daemon.isCreatingPairing else { return }
+            Task { await daemon.createPairingSession(using: store.client) }
         }
     }
 }
+
+// MARK: - Settings building blocks
 
 /// Detected coding CLIs as glass cards with an installed / missing badge and the resolved path.
 struct CLIStatusGrid: View {
@@ -442,20 +467,6 @@ struct DaemonStatusCard: View {
     }
 }
 
-// MARK: - Step 2 · Workspace folders
-
-private struct WorkspaceFoldersStep: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            SectionLabel(title: "프로젝트 폴더", symbol: "folder.badge.gearshape")
-            WorkspaceFolderList()
-            Label("고른 폴더 아래의 Git 저장소를 새 세션의 작업 폴더로 고를 수 있어요. 폴더는 언제든 설정에서 바꿀 수 있어요.",
-                  systemImage: "info.circle")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-}
-
 /// Workspace roots as glass list cards, with suggestions for common developer folders.
 struct WorkspaceFolderList: View {
     @Environment(DaemonManager.self) private var daemon
@@ -530,36 +541,7 @@ struct WorkspaceFolderList: View {
     }
 }
 
-// MARK: - Step 3 · iPhone pairing
-
-private struct PairPhoneStep: View {
-    @Environment(AppStore.self) private var store
-    @Environment(DaemonManager.self) private var daemon
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                SectionLabel(title: "QR로 연결", symbol: "qrcode")
-                Spacer()
-                RelayStatusBadge()
-            }
-            PairingQRCard()
-            SectionLabel(title: "어디서든 연결하기", symbol: "cloud")
-                .padding(.top, 8)
-            CloudRelaySection(onApplied: regenerateQR)
-        }
-        // A QR made before the relay came up only carries the local address: remake it once the public URL changes.
-        .onChange(of: daemon.activePublicURL) { old, new in
-            guard old != new, new != nil, daemon.state.isRunning else { return }
-            Task { await regenerateQR() }
-        }
-    }
-
-    private func regenerateQR() async {
-        guard !daemon.isCreatingPairing else { return }
-        await daemon.createPairingSession(using: store.client)
-    }
-}
+// MARK: - iPhone pairing QR
 
 /// Live pairing QR (pixel-exact), the 6-digit code with copy, expiry countdown and refresh.
 struct PairingQRCard: View {
@@ -588,7 +570,7 @@ struct PairingQRCard: View {
                     }
                 }
                 if daemon.pairing?.isLoopbackOnly == true {
-                    Label("지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 아래에 클라우드 릴레이 URL을 넣고 적용하거나, Tailscale 주소로 데몬을 실행해 주세요.",
+                    Label("지금 링크는 이 맥 안에서만 열려요. iPhone에서 쓰려면 설정(⌘,)에서 클라우드 릴레이 URL을 넣고 적용하거나, Tailscale 주소로 데몬을 실행해 주세요.",
                           systemImage: "exclamationmark.triangle")
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -916,18 +898,5 @@ struct CloudRelaySection: View {
             }
             await onApplied?()
         }
-    }
-}
-
-// MARK: - Shared bits
-
-private struct SectionLabel: View {
-    var title: String
-    var symbol: String
-
-    var body: some View {
-        Label(title, systemImage: symbol)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.secondary)
     }
 }

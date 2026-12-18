@@ -10,6 +10,7 @@ struct MenuBarPanel: View {
     @Environment(DaemonManager.self) private var daemon
     @Environment(OnboardingCoordinator.self) private var onboarding
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     /// Agents waiting on the owner first, then the ones working (top 4).
     private var activeSessions: [DevSession] {
@@ -171,20 +172,19 @@ struct MenuBarPanel: View {
 
     private var footer: some View {
         VStack(spacing: 8) {
+            if isLoopbackOnly { relayHint }
             HStack(spacing: 8) {
                 Button {
-                    onboarding.request(.pair)
-                    openOnboarding()
+                    openMain { onboarding.request(.pair) }
                 } label: {
                     Label("QR로 iPhone 연결", systemImage: "qrcode")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glass)
                 Button {
-                    onboarding.request(.cli)
-                    openOnboarding()
+                    openMain { onboarding.request(.cli) }
                 } label: {
-                    Label("온보딩 설정", systemImage: "wand.and.stars")
+                    Label("시작 화면", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glass)
@@ -207,16 +207,36 @@ struct MenuBarPanel: View {
         .labelStyle(.titleAndIcon)
     }
 
+    /// The local daemon runs but iPhones can only reach it from this Mac (no relay or public address yet).
+    private var isLoopbackOnly: Bool {
+        daemon.state.isRunning && daemon.activePublicURL == nil && !daemon.isRelayPending
+    }
+
+    /// Subtle pointer to Settings, where the Cloud Relay URL lives.
+    private var relayHint: some View {
+        Button {
+            openSettings()
+            NSApp.activate()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "cloud")
+                Text("릴레이 설정은 설정(⌘,)에서…")
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").imageScale(.small)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help("밖에서 iPhone으로 연결하려면 설정에서 클라우드 릴레이를 켜 주세요.")
+    }
+
     // MARK: Actions
 
     private func openMain(_ then: () -> Void) {
         then()
         openWindow(id: "main")
-        NSApp.activate()
-    }
-
-    private func openOnboarding() {
-        openWindow(id: "onboarding")
         NSApp.activate()
     }
 
@@ -227,7 +247,7 @@ struct MenuBarPanel: View {
 
     private func startAndConnect() async {
         await daemon.startDaemon()
-        if daemon.state.isRunning { await daemon.autoConnectIfAvailable(store: store) }
+        if daemon.state.isRunning { await daemon.ensureLocalDaemonRunningAndConnect(store: store) }
     }
 }
 

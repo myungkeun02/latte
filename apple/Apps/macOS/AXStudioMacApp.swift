@@ -64,7 +64,25 @@ struct AXMacApp: App {
                 .environment(daemon)
                 .environment(onboarding)
                 .environment(\.supportsMultiWindow, true)
+                .environment(\.openMacPairingSheet, { [onboarding] in onboarding.request(.pair) })
                 .frame(minWidth: 980, minHeight: 640)
+                // First-launch welcome and iPhone pairing live on the main window as sheets (never a second window).
+                .sheet(isPresented: $onboarding.showWelcomeSheet) {
+                    WelcomeSheetView()
+                        .environment(store)
+                        .environment(dev)
+                        .environment(router)
+                        .environment(daemon)
+                        .environment(onboarding)
+                }
+                .sheet(isPresented: $onboarding.showPairSheet) {
+                    PairPhoneSheetView()
+                        .environment(store)
+                        .environment(dev)
+                        .environment(router)
+                        .environment(daemon)
+                        .environment(onboarding)
+                }
                 .onAppear {
                     MacDelegate.store = store
                     MacDelegate.dev = dev
@@ -110,23 +128,6 @@ struct AXMacApp: App {
         .defaultSize(width: 960, height: 760)
         .handlesExternalEvents(matching: [])
 
-        // 3-step setup: CLIs & daemon → workspace folders → iPhone QR. Shown on first launch, from the menu bar and Settings.
-        Window("AX DevStudio 시작하기", id: "onboarding") {
-            OnboardingView()
-                .environment(store)
-                .environment(dev)
-                .environment(router)
-                .environment(daemon)
-                .environment(onboarding)
-                .focusedSceneValue(\.axWindowActions, AXWindowActions.disabled)
-        }
-        .windowResizability(.contentSize)
-        .windowStyle(.hiddenTitleBar)
-        .defaultPosition(.center)
-        .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(.suppressed)
-        .handlesExternalEvents(matching: [])
-
         MenuBarExtra {
             MenuBarPanel()
                 .background(MainWindowOpenerRegistrar())
@@ -168,8 +169,8 @@ struct AXMacApp: App {
 
 // MARK: - Launch
 
-/// First appearance of the main window: register window openers, connect to the local daemon when possible,
-/// and show onboarding on first launch.
+/// First appearance of the main window: register window openers, silently start / connect the local daemon,
+/// and show the welcome sheet on first launch.
 private struct MacLaunchTasks: View {
     @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
@@ -181,26 +182,22 @@ private struct MacLaunchTasks: View {
         Color.clear.frame(width: 0, height: 0)
             .onAppear {
                 MacDelegate.openMainWindow = { openWindow(id: "main") }
-                MacDelegate.openOnboarding = { step in
-                    onboarding.request(step)
-                    openWindow(id: "onboarding")
-                }
+                MacDelegate.openOnboarding = { step in onboarding.request(step) }
             }
             .task {
                 guard !MacDelegate.didRunLaunchTasks else { return }
                 MacDelegate.didRunLaunchTasks = true
                 #if DEBUG
-                // screenshot / debug-server launches stay offline and never raise the onboarding window
+                // screenshot / debug-server launches stay offline and never raise the welcome sheet
                 if Router.debugArgValue("-ax.debugServer") != nil || UserDefaults.standard.string(forKey: "ax.section") != nil { return }
                 #endif
                 daemon.startMonitoring()
-                await daemon.autoConnectIfAvailable(store: store)
-                if !onboardingDone {
-                    onboarding.request(.cli)
-                    openWindow(id: "onboarding")
-                }
-                await daemon.detectCLIs()
-                await daemon.refreshDeviceCount()
+                // Shown right away on this window: its status line follows the daemon as it comes up.
+                if !onboardingDone { onboarding.showWelcomeSheet = true }
+                async let connect = daemon.ensureLocalDaemonRunningAndConnect(store: store)
+                async let clis: Void = daemon.detectCLIs()
+                _ = await connect
+                await clis
             }
     }
 }
@@ -216,20 +213,17 @@ private struct MainWindowOpenerRegistrar: View {
     }
 }
 
-/// App menu: setup wizard and iPhone pairing (next to Settings…).
+/// App menu: welcome sheet and iPhone pairing (next to Settings…). Both open as sheets on the main window.
 private struct MacSetupCommands: Commands {
     var onboarding: OnboardingCoordinator
-    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(after: .appSettings) {
-            Button("시작하기 마법사…") {
+            Button("시작하기…") {
                 onboarding.request(.cli)
-                openWindow(id: "onboarding")
             }
             Button("QR로 iPhone 연결…") {
                 onboarding.request(.pair)
-                openWindow(id: "onboarding")
             }
             .keyboardShortcut("p", modifiers: [.command, .shift])
         }
@@ -265,7 +259,6 @@ private struct SettingsPane<Content: View>: View {
 private struct GeneralSettingsPane: View {
     @Environment(DaemonManager.self) private var daemon
     @Environment(OnboardingCoordinator.self) private var onboarding
-    @Environment(\.openWindow) private var openWindow
     @AppStorage("axstudio.onboardingDone") private var onboardingDone = false
 
     var body: some View {
@@ -283,17 +276,15 @@ private struct GeneralSettingsPane: View {
             }
             CloudRelaySection()
             HStack(spacing: 10) {
-                Button("시작하기 마법사 열기", systemImage: "wand.and.stars") {
+                Button("시작 화면 다시 보기", systemImage: "sparkles") {
                     onboarding.request(.cli)
-                    openWindow(id: "onboarding")
                 }
                 Button("QR로 iPhone 연결", systemImage: "qrcode") {
                     onboarding.request(.pair)
-                    openWindow(id: "onboarding")
                 }
             }
             .buttonStyle(.glass)
-            Toggle("시작하기 마법사를 마쳤어요", isOn: $onboardingDone)
+            Toggle("첫 실행 시작 화면을 이미 봤어요", isOn: $onboardingDone)
                 .toggleStyle(.checkbox)
                 .font(.callout)
                 .foregroundStyle(.secondary)

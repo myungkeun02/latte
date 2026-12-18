@@ -425,6 +425,14 @@ public enum DevBrowserNavigationPolicy {
             && isSafeHubProxyPath(url, hubBaseURL: hub)
     }
 
+    /// Convenience forwarding parser matching `DevPreviewTarget.parseProxiedHubURL(_:hubBaseURL:)`.
+    public static func parseProxiedHubURL(_ url: URL, hubBaseURL: URL? = nil) -> (host: String, port: Int, path: String)? {
+        guard case .proxied(let host, let port, let path) = DevPreviewTarget.parseProxiedHubURL(url, hubBaseURL: hubBaseURL) else {
+            return nil
+        }
+        return (host, port, path)
+    }
+
     /// Direct Design Mode send is permitted only when BOTH the current preview target and the captured element's
     /// actual `pageURL` belong to the hub's proxied local dev server (blocks prompt injection from external pages).
     public static func isDirectSendAllowed(

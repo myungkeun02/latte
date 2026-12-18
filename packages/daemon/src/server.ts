@@ -43,6 +43,13 @@ import {
   type DaemonView,
   type OpenedFileHandle,
 } from './dev-views.js';
+import {
+  checkCliUpdates,
+  MANAGED_CLI_IDS,
+  updateAllCliTools,
+  updateCliTool,
+  type ManagedCliId,
+} from './cli-updater.js';
 import { runDoctor } from './doctor.js';
 import { FILE_VIEWER_MAX_BYTES, safeReadRepoFile } from './latte-bridge.js';
 import { PtyWebSocketBridge } from './pty-ws.js';
@@ -444,7 +451,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
     if (rest === 'capabilities') {
       if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files'];
+      const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates'];
       if (opts.push) features.push('push');
       if (opts.activity) features.push('liveactivity');
       if (opts.latteRouter) features.push('latte', 'latte-ask', 'read-sync');
@@ -528,6 +535,38 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const scan = url.searchParams.get('scan') !== '0';
       const report = await runDoctor({ userHome: opts.userHome, scanSessions: scan });
       return sendJson(res, 200, { ok: true, report });
+    }
+
+    if (rest === 'cli-tools') {
+      if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const fresh = url.searchParams.get('fresh') === '1';
+      const snap = await checkCliUpdates({ fresh, userHome: opts.userHome });
+      return sendJson(res, 200, { ok: true, data: snap });
+    }
+
+    if (rest === 'cli-tools/update') {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const raw = await readBody(req, 8 * 1024);
+      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
+      if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+      const toolRaw = typeof parsed.value.tool === 'string' ? parsed.value.tool.trim().toLowerCase() : 'all';
+      if (toolRaw === 'all') {
+        const onlyOutdated = parsed.value.onlyOutdated !== false;
+        const results = await updateAllCliTools({ onlyOutdated, userHome: opts.userHome });
+        opts.telemetry.recordAudit(caller.deviceId, 'cli.update_all', 'all', { count: results.length });
+        return sendJson(res, 200, { ok: true, data: { results } });
+      }
+      if (!MANAGED_CLI_IDS.includes(toolRaw as ManagedCliId)) {
+        return sendJson(res, 400, { ok: false, error: 'unknown_tool', message: `지원하지 않는 CLI 도구예요: ${toolRaw}` });
+      }
+      const result = await updateCliTool(toolRaw as ManagedCliId, { userHome: opts.userHome });
+      opts.telemetry.recordAudit(caller.deviceId, 'cli.update', toolRaw, {
+        ok: result.ok,
+        beforeVersion: result.beforeVersion,
+        afterVersion: result.afterVersion,
+      });
+      return sendJson(res, 200, { ok: true, data: { result, results: [result] } });
     }
 
     // 5. Push registration & test

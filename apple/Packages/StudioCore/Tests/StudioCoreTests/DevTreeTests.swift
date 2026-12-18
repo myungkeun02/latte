@@ -93,6 +93,84 @@ final class DevTreeTests: XCTestCase {
         org.archived = ["p"]
         XCTAssertFalse(org.isPinnedTree(kid, in: by))
     }
+
+    func testWorkingTreesRollUpRunningChildToIdleParentAndHideChildWhenCollapsed() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let parent = session("main", minutesAgo: 15, status: "idle")
+        let runningChild = session("sub-run", parent: "main", minutesAgo: 1, status: "running")
+        let idleChild = session("sub-idle", parent: "main", minutesAgo: 3, status: "idle")
+        let idleSolo = session("solo-idle", minutesAgo: 2, status: "idle")
+
+        let tree = DevTree.workingTrees(in: [parent, runningChild, idleChild, idleSolo], now: now)
+        XCTAssertEqual(tree.roots.map(\.id), ["main"])
+        XCTAssertEqual(tree.allSessionIds, Set(["main", "sub-run", "sub-idle"]))
+        XCTAssertFalse(tree.allSessionIds.contains("solo-idle"))
+
+        // Default-collapsed: only the Main Session row appears at root
+        let collapsedRows = tree.rows(collapsed: tree.parentIds, now: now)
+        XCTAssertEqual(collapsedRows.map(\.id), ["main"])
+        let mainRow = try! XCTUnwrap(collapsedRows.first)
+        XCTAssertTrue(mainRow.collapsed)
+        XCTAssertEqual(mainRow.childCount, 2)
+        XCTAssertEqual(mainRow.workingBelowCount, 1)
+        XCTAssertEqual(mainRow.activeBelowCount, 1)
+        XCTAssertTrue(mainRow.isEffectivelyWorking)
+        XCTAssertFalse(mainRow.isSubsession)
+
+        // Expanded: Main Session + both subsessions appear underneath with accurate hierarchy flags
+        let expandedRows = tree.rows(collapsed: [], now: now)
+        XCTAssertEqual(expandedRows.map(\.id), ["main", "sub-run", "sub-idle"])
+        XCTAssertEqual(expandedRows[1].depth, 1)
+        XCTAssertTrue(expandedRows[1].isSubsession)
+        XCTAssertTrue(expandedRows[1].isEffectivelyWorking)
+        XCTAssertFalse(expandedRows[1].isLastSibling)
+        XCTAssertTrue(expandedRows[2].isSubsession)
+        XCTAssertFalse(expandedRows[2].isEffectivelyWorking)
+        XCTAssertTrue(expandedRows[2].isLastSibling)
+    }
+
+    func testWorkingTreesRollUpMultiLevelRunningGrandchildToRootMainSession() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let root = session("root", minutesAgo: 20, status: "idle")
+        let mid = session("mid", parent: "root", minutesAgo: 10, status: "idle")
+        let grand = session("grand", parent: "mid", minutesAgo: 1, status: "running")
+        let waitingSibling = session("wait-sib", parent: "root", minutesAgo: 5, status: "idle", waiting: true)
+
+        let tree = DevTree.workingTrees(in: [root, mid, grand, waitingSibling], now: now)
+        XCTAssertEqual(tree.roots.map(\.id), ["root"])
+        XCTAssertEqual(tree.allSessionIds, Set(["root", "mid", "grand", "wait-sib"]))
+
+        let collapsedRows = tree.rows(collapsed: tree.parentIds, now: now)
+        XCTAssertEqual(collapsedRows.map(\.id), ["root"])
+        let rootRow = collapsedRows[0]
+        XCTAssertEqual(rootRow.workingBelowCount, 1)
+        XCTAssertEqual(rootRow.activeBelowCount, 2) // grand (running) + wait-sib (waiting)
+        XCTAssertTrue(rootRow.isEffectivelyWorking)
+
+        // Expand root only -> mid & wait-sib appear, mid still collapsed with workingBelowCount == 1
+        let rootExpanded = tree.rows(collapsed: tree.parentIds.subtracting(["root"]), now: now)
+        XCTAssertEqual(rootExpanded.map(\.id), ["root", "mid", "wait-sib"])
+        let midRow = rootExpanded[1]
+        XCTAssertEqual(midRow.workingBelowCount, 1)
+        XCTAssertTrue(midRow.isEffectivelyWorking)
+        XCTAssertTrue(midRow.collapsed)
+
+        // Expand both root and mid -> grand appears at depth 2 with ancestor rail info
+        let allExpanded = tree.rows(collapsed: [], now: now)
+        XCTAssertEqual(allExpanded.map(\.id), ["root", "mid", "grand", "wait-sib"])
+        XCTAssertEqual(allExpanded[2].depth, 2)
+        XCTAssertEqual(allExpanded[2].ancestorHasNext, [true]) // mid has next sibling wait-sib
+        XCTAssertTrue(allExpanded[2].isLastSibling)
+    }
+
+    func testWorkingTreesExcludesAllIdleAndWaitingOnlyTrees() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let idleParent = session("idle-p", minutesAgo: 10, status: "idle")
+        let waitingChild = session("wait-c", parent: "idle-p", minutesAgo: 1, status: "idle", waiting: true)
+        let tree = DevTree.workingTrees(in: [idleParent, waitingChild], now: now)
+        XCTAssertTrue(tree.roots.isEmpty)
+        XCTAssertTrue(tree.allSessionIds.isEmpty)
+    }
 }
 
 @MainActor

@@ -276,6 +276,94 @@ struct MenuBarUsageSection: View {
     }
 }
 
+/// One crisp line at the top of the sidebar footer: the two tightest providers (`Claude 42% · Codex 18%`) with a
+/// subtle dot when a limit runs warm (≥70%) or critical (≥90% or blocked), else today's tokens. Tap opens usage.
+struct SidebarMiniUsageBar: View {
+    @Environment(DevStore.self) private var dev
+    @Environment(\.scenePhase) private var scenePhase
+    var action: () -> Void
+
+    var body: some View {
+        TimelineView(UsageTickSchedule(active: scenePhase == .active)) { ctx in
+            let snapshot = dev.usageStatusBar(now: ctx.date)
+            let top = Self.topProviders(snapshot.items)
+            let todayTokens = dev.todayTokens
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.caption2)
+                        .foregroundStyle(snapshot.hasCritical ? .red : (snapshot.hasLimitWarning ? .orange : .secondary))
+                    if top.isEmpty {
+                        Text(todayTokens > 0 ? "오늘 \(UsageFormat.compactTokens(todayTokens))" : "사용량 · 한도")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(top.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 {
+                                Text(verbatim: "·").foregroundStyle(.tertiary)
+                            }
+                            provider(item)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.caption2.weight(.medium))
+                .monospacedDigit()
+                .lineLimit(1)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help("토큰 사용량과 한도 대시보드 열기")
+            .accessibilityLabel(Self.accessibilityText(top: top, todayTokens: todayTokens))
+            .animation(.snappy, value: top)
+        }
+    }
+
+    private func provider(_ item: RateLimitBarItem) -> some View {
+        let tint = Self.tint(item)
+        return HStack(spacing: 3) {
+            if let tint {
+                Circle().fill(tint).frame(width: 5, height: 5)
+            }
+            Text(verbatim: item.vendor.label).foregroundStyle(.secondary)
+            Text(verbatim: item.isBlocked ? "한도" : "\(item.usedPercent)%")
+                .foregroundStyle(tint ?? .primary)
+                .contentTransition(.numericText())
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    /// Tightest reading per provider (items arrive tightest first; Gemini and agy share one quota), at most two.
+    static func topProviders(_ items: [RateLimitBarItem]) -> [RateLimitBarItem] {
+        var seen: Set<Vendor> = []
+        var out: [RateLimitBarItem] = []
+        for item in items {
+            let key: Vendor = item.vendor == .gemini ? .agy : item.vendor
+            guard seen.insert(key).inserted else { continue }
+            out.append(item)
+            if out.count == 2 { break }
+        }
+        return out
+    }
+
+    /// Red when critical (≥90% or blocked), orange when warm (≥70%), nil while comfortable.
+    static func tint(_ item: RateLimitBarItem) -> Color? {
+        if item.isBlocked || item.usedPercent >= 90 || item.level == .critical { return .red }
+        if item.usedPercent >= 70 || item.level == .warning { return .orange }
+        return nil
+    }
+
+    private static func accessibilityText(top: [RateLimitBarItem], todayTokens: Double) -> String {
+        if top.isEmpty {
+            return todayTokens > 0 ? "오늘 사용량 \(UsageFormat.compactTokens(todayTokens)) 토큰, 자세히 보기" : "사용량과 한도 보기"
+        }
+        let parts = top.map { "\($0.vendor.label) \($0.isBlocked ? "한도 도달" : "\($0.usedPercent)퍼센트")" }
+        return parts.joined(separator: ", ") + ", 자세히 보기"
+    }
+}
+
 #if os(iOS)
 /// Compact always-visible live rate-limit / usage strip for iPhone using shared `UsageChipsBar` (tap chip → account roster sheet).
 struct iOSCompactUsageBar: View {

@@ -123,6 +123,11 @@ final class DaemonManager {
     /// True when this app launched the daemon process (and so stops it on quit).
     private(set) var isManagedByApp = false
     private(set) var hasLocalToken = false
+    /// True while `ensureLocalDaemonRunningAndConnect` is finding, starting or connecting to the local daemon.
+    private(set) var isPreparingLocal = false
+    /// True when no local daemon is running and none can be launched without a network download (no bundled binary,
+    /// no bundled JS, no monorepo build, no installed `ax-devstudio`).
+    private(set) var localLaunchUnavailable = false
 
     private(set) var cliStatuses: [CLIStatus] = DaemonManager.knownCLIs.map {
         CLIStatus(name: $0.name, vendor: $0.vendor, binaryName: $0.binary, resolvedPath: nil)
@@ -372,6 +377,51 @@ final class DaemonManager {
         if let config = store.config, config.deviceId != "local" { return false }
         guard await refreshStatus(), let token = Self.readLocalToken() else { return false }
         if let config = store.config, config.token == token, config.baseURL == baseURL { return true }
+        await store.connectLocal(baseURL: baseURL, token: token)
+        await refreshDeviceCount()
+        return true
+    }
+
+    /// First-launch path: silently starts the local daemon when it can run from this Mac (bundled binary, bundled JS,
+    /// monorepo build or an installed `ax-devstudio` — never an `npx` download), waits briefly for `local.token`, and
+    /// connects the app to it. Never replaces a pairing with another server. Returns `true` once connected locally.
+    @discardableResult
+    func ensureLocalDaemonRunningAndConnect(store: AppStore) async -> Bool {
+        if let config = store.config, config.deviceId != "local" { return false }
+        guard !isPreparingLocal else { return false }
+        isPreparingLocal = true
+        defer { isPreparingLocal = false }
+
+        if !(await refreshStatus()) {
+            let searchDirs = await searchDirectories()
+            guard let launch = Self.resolveLaunch(port: port, searchDirs: searchDirs, relayURL: configuredRelayURL),
+                  !launch.viaNpx else {
+                localLaunchUnavailable = true
+                return false
+            }
+            localLaunchUnavailable = false
+            await startDaemon()
+        }
+        guard state.isRunning else { return false }
+        localLaunchUnavailable = false
+
+        // A freshly started daemon may still be writing local.token: poll up to ~3 s.
+        var token = Self.readLocalToken()
+        var attempts = 0
+        while token == nil && attempts < 12 {
+            try? await Task.sleep(for: .milliseconds(250))
+            token = Self.readLocalToken()
+            attempts += 1
+        }
+        hasLocalToken = token != nil
+        guard let token else { return false }
+
+        // Another server may have been paired while we waited.
+        if let config = store.config, config.deviceId != "local" { return false }
+        if let config = store.config, config.token == token, config.baseURL == baseURL {
+            await refreshDeviceCount()
+            return true
+        }
         await store.connectLocal(baseURL: baseURL, token: token)
         await refreshDeviceCount()
         return true

@@ -104,7 +104,7 @@ struct DevRoot: View {
             Divider()
             NavigationStack {
                 if let id = router.devSession { DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: true).id(id) }
-                else { DevOverview(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId) }
+                else { DevOverview(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId, newSessionProject: $newSessionProject) }
             }
             .frame(minWidth: 0, maxWidth: .infinity)
         }
@@ -112,8 +112,9 @@ struct DevRoot: View {
     }
 }
 
-/// Shown on wide screens before a session is picked: fleet status, hosts, unified Needs-You queue,
-/// orchestration tree, usage summary, and quick start.
+/// Shown on wide screens before a session is picked: a calm quick-start. One prompt card launches a session, one
+/// status line sums up the fleet, and only sections that hold something right now appear below (more than one Mac,
+/// open questions, attention items, orchestration trees, fan-out comparisons, working trees).
 struct DevOverview: View {
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
@@ -122,174 +123,44 @@ struct DevOverview: View {
     @Binding var showPrune: Bool
     @Binding var showIssues: Bool
     @Binding var activeFanoutId: String?
-    @State private var width: CGFloat = 800
+    @Binding var newSessionProject: String?
     @State private var showProvidersInfo = false
+    @State private var quickPrompt = ""
+    @State private var target: LaunchTarget?
+    @State private var modelId: String?
+    @State private var useWorktree = false
+    @State private var launching = false
+    @State private var launchError: String?
+    @FocusState private var promptFocused: Bool
+
+    /// Where a quick-launched session starts: a 개발 탭 project, or a plain repository on one Mac.
+    enum LaunchTarget: Hashable {
+        case project(String)
+        case repo(host: String, path: String)
+    }
 
     var body: some View {
         ScrollView {
             TimelineView(.periodic(from: .now, by: 30)) { ctx in
                 let stats = dev.fleetStats(now: ctx.date)
                 let attn = dev.effectiveAttention
+                let openAsks = dev.effectiveOpenAsks
+                let shownAskIds = Set(openAsks.map(\.id))
+                let remainingAttn = attn.items.filter { !($0.kind == .ownerAsk && $0.refId.map(shownAskIds.contains) == true) }
                 let orchs = dev.orchestrationGroups
-                let cols = DesktopLayoutMetrics.devOverviewColumns(width: width)
-                let wide = cols >= 4
-                VStack(alignment: .leading, spacing: 20) {
-                    let headerVendors = Vendor.activeHeaderVendors(from: dev.models)
-                    let logos = Button { showProvidersInfo.toggle() } label: {
-                        HStack(spacing: 8) {
-                            ForEach(headerVendors, id: \.self) { v in
-                                AgentLogo(vendor: v, size: 26).help(v.label)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("사용 가능한 AI: \(headerVendors.map(\.label).joined(separator: ", "))")
-                    .popover(isPresented: $showProvidersInfo) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("사용 가능한 AI").font(.headline)
-                            ForEach(headerVendors, id: \.self) { v in
-                                let modelCount = dev.models.filter { ($0.vendor == .gemini ? .agy : $0.vendor) == v }.count
-                                HStack(spacing: 8) {
-                                    AgentLogo(vendor: v, size: 18)
-                                    Text(v.label).font(.subheadline)
-                                    Spacer(minLength: 12)
-                                    Text(modelCount > 0 ? "\(modelCount)개 모델" : "연결됨")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .presentationCompactAdaptation(.popover)
-                    }
-                    let logoStrip = ScrollView(.horizontal, showsIndicators: false) {
-                        logos.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    let issuesBtn = Button { showIssues = true } label: { Label("이슈", systemImage: "smallcircle.filled.circle").fixedSize() }
-                        .buttonStyle(.glass).controlSize(.regular)
-                    let usageBtn = Button { router.openUsage(inScene: usageSceneId) } label: { Label("토큰 사용량 · 한도", systemImage: "chart.bar.xaxis").fixedSize() }
-                        .buttonStyle(.glass).controlSize(.regular)
-                    let pruneBtn = Button { showPrune = true } label: { Label("워크트리 정리", systemImage: "scissors").fixedSize() }
-                        .buttonStyle(.glass).controlSize(.regular)
-                    let newBtn = Button { newSession = true } label: { Label("새 세션", systemImage: "plus").padding(.horizontal, 6).fixedSize() }
-                        .buttonStyle(.glassProminent).controlSize(.regular)
-                    let actionButtons = ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) { issuesBtn; usageBtn; pruneBtn; newBtn }
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) { newBtn; issuesBtn; usageBtn }
-                            pruneBtn
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) { newBtn; issuesBtn }
-                            HStack(spacing: 10) { usageBtn; pruneBtn }
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            newBtn; issuesBtn; usageBtn; pruneBtn
-                        }
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .center, spacing: 12) {
-                            logos
-                            Spacer(minLength: 12)
-                            HStack(spacing: 10) { issuesBtn; usageBtn; pruneBtn; newBtn }
-                        }
-                        VStack(alignment: .leading, spacing: 12) {
-                            logoStrip
-                            actionButtons
-                        }
-                    }
+                let activeFanouts = FanoutMergePolicy.visibleFanouts(dev.fanouts, maxSettled: 2)
+                let workingTree = DevTree.workingTrees(in: dev.sessions.filter { !dev.org.isArchived($0.id) }, now: ctx.date)
+                VStack(alignment: .leading, spacing: 28) {
+                    hero
+                    quickLaunchCard
+                    statusStrip(stats: stats, working: workingTree.roots.count)
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        ViewThatFits(in: .horizontal) {
-                            Text("개발 스튜디오 · 플릿 현황").font(.largeTitle.bold()).lineLimit(1)
-                            Text("플릿 현황").font(.largeTitle.bold()).lineLimit(1)
-                        }
-                        Text("여러 맥의 AI 개발 세션과 오케스트레이션, 확인 대기 항목, 토큰 한도를 한곳에서 관리해요.")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // Fleet KPI row — deterministic 4×1 on wide screens, 2×2 on narrow Mac/iPad splits (never 3+1)
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: cols), spacing: 10) {
-                        AIStatTile(title: "작업 중", value: "\(stats.working + stats.waitingOnWork)",
-                                   detail: stats.waitingOnWork > 0 ? "백그라운드 \(stats.waitingOnWork) 포함" : "실시간 실행 중",
-                                   symbol: "bolt.fill", tint: .green)
-                        AIStatTile(title: "확인 필요", value: "\(stats.needsYou)",
-                                   detail: attn.counts.urgent > 0 ? "긴급 \(attn.counts.urgent)건" : (stats.needsYou > 0 ? "응답 · 승인 대기" : "모두 처리됐어요"),
-                                   symbol: "hand.raised.fill", tint: stats.needsYou > 0 ? .orange : .secondary)
-                        AIStatTile(title: "한도 대기 · 중단", value: "\(stats.rateLimited + stats.resumable)",
-                                   detail: stats.rateLimited > 0 ? "한도 \(stats.rateLimited) · 재개 가능 \(stats.resumable)" : (stats.resumable > 0 ? "재개 가능 \(stats.resumable)건" : "이상 없음"),
-                                   symbol: "hourglass", tint: stats.rateLimited > 0 ? .orange : stats.resumable > 0 ? .blue : .secondary)
-                        Button { router.openUsage(inScene: usageSceneId) } label: {
-                            let latestUsage = dev.dailyUsageSnapshot ?? dev.usageSnapshot
-                            let todayTok = dev.todayTokens
-                            let anomalies = latestUsage?.anomalies.count ?? 0
-                            AIStatTile(title: "오늘 토큰", value: todayTok > 0 ? UsageFormat.compactTokens(todayTok) : "보기",
-                                       detail: anomalies > 0 ? "경고 \(anomalies)건 확인 필요" : (latestUsage?.burnRate.map { "소진 \(UsageFormat.compactTokens($0.tokensPerHour1h))/h" } ?? "사용량 대시보드 열기"),
-                                       symbol: anomalies > 0 ? "exclamationmark.triangle.fill" : "sparkles",
-                                       tint: anomalies > 0 ? .red : .indigo)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // Hosts grid with per-host fleet stats & live latency ping
-                    VStack(alignment: .leading, spacing: 8) {
-                        let pingAction = {
-                            Haptics.tap()
-                            Task { await dev.pingHosts(force: true) }
-                        }
-                        // Adapt header + ping button cleanly to narrow iPad 3-col splits (never wrap vertically onto 3 lines).
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                Label("연결된 맥 · 호스트 상태", systemImage: "server.rack")
-                                    .font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                Spacer(minLength: 8)
-                                Button(action: pingAction) {
-                                    Label(dev.pingingHosts ? "점검 중…" : "지연 시간 점검", systemImage: "waveform.path.ecg")
-                                        .lineLimit(1)
-                                }
-                                .buttonStyle(.glass).controlSize(.small)
-                                .fixedSize()
-                                .disabled(dev.pingingHosts)
-                            }
-                            HStack(spacing: 8) {
-                                Label("호스트 상태", systemImage: "server.rack")
-                                    .font(.headline).lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                                Spacer(minLength: 6)
-                                Button(action: pingAction) {
-                                    Label(dev.pingingHosts ? "점검 중…" : "점검", systemImage: "waveform.path.ecg")
-                                        .lineLimit(1)
-                                }
-                                .help("연결된 맥마다 응답 시간을 다시 재요.")
-                                .buttonStyle(.glass).controlSize(.small)
-                                .fixedSize()
-                                .disabled(dev.pingingHosts)
-                            }
-                            HStack(spacing: 6) {
-                                Label("호스트", systemImage: "server.rack")
-                                    .font(.headline).lineLimit(1)
-                                Spacer(minLength: 4)
-                                Button(action: pingAction) {
-                                    Image(systemName: "waveform.path.ecg")
-                                }
-                                .buttonStyle(.glass).controlSize(.small)
-                                .accessibilityLabel("지연 시간 점검")
-                                .help("지연 시간 점검")
-                                .disabled(dev.pingingHosts)
-                            }
-                        }
-                        // Adaptive >=220pt prevents 2/3-col horizontal clipping on 980pt Mac min-width & iPad split-half.
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10, alignment: .top)], spacing: 10) {
-                            ForEach(stats.hostStats) { hs in HostCard(host: hs.host, stat: hs) }
-                        }
-                    }
+                    if dev.hosts.count > 1 { hostsSection(stats) }
 
                     // Open owner questions ("확인이 필요해요") — answer inline or open the session
-                    let openAsks = dev.effectiveOpenAsks
                     if !openAsks.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Label("확인이 필요해요 \(openAsks.count)", systemImage: "questionmark.bubble.fill")
-                                .font(.headline).foregroundStyle(.teal)
+                            sectionHeader("확인이 필요해요 \(openAsks.count)", symbol: "questionmark.bubble.fill", tint: .teal)
                             ForEach(openAsks.prefix(5)) { ask in
                                 OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? "", compact: true, showOpenSession: true)
                             }
@@ -297,22 +168,21 @@ struct DevOverview: View {
                     }
 
                     // Unified Needs-You queue (excluding asks already shown inline above)
-                    let shownAskIds = Set(openAsks.map(\.id))
-                    let remainingAttn = attn.items.filter { !($0.kind == .ownerAsk && $0.refId.map(shownAskIds.contains) == true) }
                     if !remainingAttn.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Label("확인 필요 \(remainingAttn.count)", systemImage: "hand.raised.fill")
-                                    .font(.headline).foregroundStyle(.orange)
-                                if attn.counts.snoozed > 0 {
-                                    Pill(text: "미룸 \(attn.counts.snoozed)", tint: .secondary)
-                                }
+                                sectionHeader("확인 필요 \(remainingAttn.count)", symbol: "hand.raised.fill", tint: .orange)
+                                if attn.counts.snoozed > 0 { Pill(text: "미룸 \(attn.counts.snoozed)", tint: .secondary) }
                                 Spacer()
+                                if remainingAttn.count > 6 {
+                                    Button("모두 보기") { router.openInbox() }
+                                        .font(.caption.weight(.semibold)).buttonStyle(.borderless)
+                                }
                             }
                             ForEach(remainingAttn.prefix(6)) { item in
                                 DevAttentionRow(item: item)
                                     .padding(12)
-                                    .card(cornerRadius: 18, tint: item.urgent ? .orange : nil)
+                                    .card(cornerRadius: 16, tint: item.urgent ? .orange : nil)
                             }
                         }
                     }
@@ -320,20 +190,17 @@ struct DevOverview: View {
                     // Orchestration tree (coordinator → workers)
                     if !orchs.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Label("오케스트레이션 · 코디네이터 트리 \(orchs.count)", systemImage: "point.3.connected.trianglepath.dotted")
-                                .font(.headline).foregroundStyle(.purple)
+                            sectionHeader("작업 묶음 \(orchs.count)", symbol: "point.3.connected.trianglepath.dotted", tint: .purple)
                             ForEach(orchs.prefix(4)) { g in
                                 DevOrchestrationCard(coordinator: g.coordinator, summary: g.summary, workers: g.workers)
                             }
                         }
                     }
 
-                    // Active Worktree Fan-out races (#1): all undecided groups + up to 2 recent settled ones
-                    let activeFanouts = FanoutMergePolicy.visibleFanouts(dev.fanouts, maxSettled: 2)
+                    // Worktree fan-out races: all undecided groups + up to 2 recent settled ones
                     if !activeFanouts.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
-                            Label("병렬 비교 \(activeFanouts.count)", systemImage: "rectangle.split.2x1")
-                                .font(.headline).foregroundStyle(.indigo)
+                            sectionHeader("병렬 비교 \(activeFanouts.count)", symbol: "rectangle.split.2x1", tint: .indigo)
                             ForEach(activeFanouts) { g in
                                 Button { activeFanoutId = g.id } label: {
                                     HStack(spacing: 10) {
@@ -346,34 +213,43 @@ struct DevOverview: View {
                                         Pill(text: "나란히 비교", tint: .indigo)
                                     }
                                     .padding(12)
+                                    .contentShape(.rect)
                                     .card(cornerRadius: 16, tint: .indigo)
                                 }
                                 .buttonStyle(.plain)
+                                .desktopHoverLift(cornerRadius: 16)
                             }
                         }
                     }
 
-                    // Live working/waiting-on-work/rate-limited sessions (needsYou is already shown in the "확인 필요" section above)
-                    let live = dev.sessions.filter {
-                        guard !dev.org.isArchived($0.id) else { return false }
-                        let p = $0.phase(now: ctx.date)
-                        return p == .working || p == .waitingOnWork || p == .rateLimited
-                    }.sorted { $0.updatedAt > $1.updatedAt }
-                    if live.isEmpty && attn.items.isEmpty && openAsks.isEmpty {
-                        Label("지금 진행 중이거나 확인이 필요한 세션은 없어요", systemImage: "checkmark.circle").foregroundStyle(.secondary)
-                    } else if !live.isEmpty {
-                        Text("지금 진행 중 \(live.count)").font(.headline)
-                        ForEach(live.prefix(8)) { s in
-                            Button { router.devSession = s.id } label: { DevSessionRow(session: s, showRepo: true) }.buttonStyle(.plain)
-                                .padding(12).glassEffect(.regular.interactive(), in: .rect(cornerRadius: 18))
-                                .desktopHoverLift(cornerRadius: 18)
+                    // Working trees, main sessions only: a parent counts when it or anything below it works.
+                    if !workingTree.roots.isEmpty {
+                        let rows = workingTree.rows(collapsed: workingTree.parentIds, now: ctx.date)
+                        VStack(alignment: .leading, spacing: 10) {
+                            sectionHeader("작업 중 \(workingTree.roots.count)", symbol: "bolt.fill", tint: .green)
+                            ForEach(rows.prefix(6)) { r in
+                                Button { router.devSession = r.id } label: {
+                                    DevSessionRow(session: r.session, showRepo: true, pinned: dev.org.isPinned(r.id),
+                                                  treeWorking: r.isEffectivelyWorking, treePill: DevTreeRowView.pill(for: r))
+                                        .padding(.horizontal, 12).padding(.vertical, 6)
+                                        .contentShape(.rect)
+                                        .card(cornerRadius: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .desktopHoverLift(cornerRadius: 16)
+                            }
+                            if rows.count > 6 {
+                                Text("외 \(rows.count - 6)개는 목록의 작업 중에서 볼 수 있어요")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
-                .padding(28).frame(maxWidth: 820, alignment: .leading)
+                .padding(.horizontal, 28).padding(.top, 48).padding(.bottom, 28)
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .top)
             }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in if w > 0 { width = w } }
         #if os(iOS)
         // DevListView's splitInlineHeader already displays "개발" on iPad split; suppress a duplicate large bar title here.
         .navigationTitle("")
@@ -381,6 +257,356 @@ struct DevOverview: View {
         #else
         .navigationTitle("개발")
         #endif
+    }
+
+    // MARK: Hero
+
+    private var hero: some View {
+        let vendors = Vendor.activeHeaderVendors(from: dev.models)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button { showProvidersInfo.toggle() } label: {
+                HStack(spacing: 6) {
+                    ForEach(vendors, id: \.self) { v in AgentLogo(vendor: v, size: 16).help(v.label) }
+                }
+                .opacity(0.85)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("사용 가능한 AI: \(vendors.map(\.label).joined(separator: ", "))")
+            .popover(isPresented: $showProvidersInfo) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("사용 가능한 AI").font(.headline)
+                    ForEach(vendors, id: \.self) { v in
+                        let modelCount = dev.models.filter { ($0.vendor == .gemini ? .agy : $0.vendor) == v }.count
+                        HStack(spacing: 8) {
+                            AgentLogo(vendor: v, size: 18)
+                            Text(v.label).font(.subheadline)
+                            Spacer(minLength: 12)
+                            Text(modelCount > 0 ? "\(modelCount)개 모델" : "연결됨")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(14)
+                .presentationCompactAdaptation(.popover)
+            }
+            Text("무엇을 만들까요?")
+                .font(.title.weight(.semibold))
+        }
+    }
+
+    // MARK: Quick launch
+
+    private var quickLaunchCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            TextField("새 기능 구현, 버그 수정, 리팩토링을 지시해 보세요…", text: $quickPrompt, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .lineLimit(3...10)
+                .focused($promptFocused)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    targetMenu; modelMenu; worktreePill
+                    Spacer(minLength: 8)
+                    detailButton; startButton
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) { targetMenu; modelMenu; worktreePill }
+                    HStack(spacing: 8) { Spacer(minLength: 0); detailButton; startButton }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    targetMenu
+                    HStack(spacing: 8) { modelMenu; worktreePill }
+                    HStack(spacing: 8) { Spacer(minLength: 0); detailButton; startButton }
+                }
+            }
+            if let launchError {
+                Label(launchError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+        }
+        .padding(16)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+    }
+
+    private var targetMenu: some View {
+        let t = resolvedTarget
+        let isProject: Bool = { if case .project(_)? = t { return true } else { return false } }()
+        return Menu {
+            Picker("프로젝트 · 레포", selection: Binding<LaunchTarget?>(get: { resolvedTarget }, set: { pick($0) })) {
+                if !dev.projects.isEmpty {
+                    Section("프로젝트") {
+                        ForEach(dev.projects) { p in
+                            Label(p.name, systemImage: "square.stack.3d.up").tag(Optional(LaunchTarget.project(p.id)))
+                        }
+                    }
+                }
+                if !dev.repos.isEmpty {
+                    Section("레포") {
+                        ForEach(Array(dev.repos.enumerated()), id: \.offset) { _, r in
+                            Label(repoLabel(r), systemImage: "folder").tag(Optional(LaunchTarget.repo(host: r.host ?? "server", path: r.path)))
+                        }
+                    }
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            pillLabel {
+                Image(systemName: isProject ? "square.stack.3d.up" : "folder").foregroundStyle(.secondary)
+                Text(t.map(targetName) ?? "레포 없음").lineLimit(1)
+            }
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        #if os(macOS)
+        .menuIndicator(.hidden)
+        #endif
+        .fixedSize()
+        .disabled(dev.projects.isEmpty && dev.repos.isEmpty)
+        .accessibilityLabel("시작할 프로젝트 또는 레포")
+    }
+
+    private var modelMenu: some View {
+        let m = resolvedModelId.flatMap { dev.model($0) }
+        return Menu {
+            Picker("모델", selection: Binding<String>(get: { resolvedModelId ?? "" }, set: { modelId = $0 })) {
+                ForEach(dev.models) { model in Text(model.label).tag(model.id) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            pillLabel {
+                if let m { AgentLogo(vendor: m.vendor, size: 14) }
+                Text(m?.chipLabel ?? "모델 없음").lineLimit(1)
+            }
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        #if os(macOS)
+        .menuIndicator(.hidden)
+        #endif
+        .fixedSize()
+        .disabled(dev.models.isEmpty)
+        .accessibilityLabel("함께 일할 AI")
+    }
+
+    private var worktreePill: some View {
+        Button { withAnimation(.snappy) { useWorktree.toggle() } } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.triangle.branch")
+                Text("워크트리")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(useWorktree ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Capsule().fill(useWorktree ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)))
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityValue(useWorktree ? "켜짐" : "꺼짐")
+        .help("새 작업 트리에서 작업해요 (main은 그대로)")
+    }
+
+    private var detailButton: some View {
+        Button("상세…") {
+            if case .project(let pid)? = resolvedTarget { newSessionProject = pid }
+            newSession = true
+        }
+        .font(.subheadline)
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help("맥, 여러 AI, 병렬 비교, 첨부 파일까지 정해서 시작해요")
+    }
+
+    private var startButton: some View {
+        Button { Task { await quickStart() } } label: {
+            HStack(spacing: 6) {
+                if launching { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.up") }
+                Text("시작")
+            }
+            .padding(.horizontal, 4)
+        }
+        .buttonStyle(.glassProminent)
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(!canStart)
+        .fixedSize()
+        .help("세션 시작 (⌘↩)")
+    }
+
+    private func pillLabel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 5) {
+            content()
+            Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Capsule().fill(Color.primary.opacity(0.06)))
+        .contentShape(.capsule)
+    }
+
+    private var trimmedPrompt: String { quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canStart: Bool { !trimmedPrompt.isEmpty && resolvedTarget != nil && resolvedModelId != nil && !launching }
+
+    /// The picked target while it still exists; otherwise the first project, else the first repo on an online Mac.
+    private var resolvedTarget: LaunchTarget? {
+        if let target, isAvailable(target) { return target }
+        if let p = dev.projects.first { return .project(p.id) }
+        let online = Set(dev.hosts.filter(\.online).map(\.id))
+        if let r = dev.repos.first(where: { online.contains($0.host ?? "server") }) ?? dev.repos.first {
+            return .repo(host: r.host ?? "server", path: r.path)
+        }
+        return nil
+    }
+
+    /// The picked model; else a project's coordinator; else the first model the server offers.
+    private var resolvedModelId: String? {
+        if let modelId, dev.model(modelId) != nil { return modelId }
+        if case .project(let pid)? = resolvedTarget, let coord = dev.project(pid)?.roles.coordinator, dev.model(coord) != nil { return coord }
+        return dev.models.first?.id
+    }
+
+    private func isAvailable(_ t: LaunchTarget) -> Bool {
+        switch t {
+        case .project(let id): return dev.project(id) != nil
+        case .repo(let host, let path): return dev.repos.contains { ($0.host ?? "server") == host && $0.path == path }
+        }
+    }
+
+    private func targetName(_ t: LaunchTarget) -> String {
+        switch t {
+        case .project(let id):
+            return dev.project(id)?.name ?? "프로젝트"
+        case .repo(let host, let path):
+            return dev.repos.first { ($0.host ?? "server") == host && $0.path == path }.map(repoLabel) ?? (path as NSString).lastPathComponent
+        }
+    }
+
+    private func repoLabel(_ r: DevRepo) -> String {
+        guard dev.hosts.count > 1 else { return r.name }
+        let hostId = r.host ?? "server"
+        return "\(r.name) · \(dev.host(hostId)?.label ?? hostId)"
+    }
+
+    /// Picking a project brings its coordinator AI and its work-tree default, like the full new-session sheet.
+    private func pick(_ t: LaunchTarget?) {
+        target = t
+        if case .project(let pid)? = t, let p = dev.project(pid) {
+            if dev.model(p.roles.coordinator) != nil { modelId = p.roles.coordinator }
+            useWorktree = p.worktree
+        }
+    }
+
+    private func quickStart() async {
+        guard canStart, let t = resolvedTarget, let model = resolvedModelId else { return }
+        let host: String
+        let repoPath: String
+        let projectId: String?
+        switch t {
+        case .project(let pid):
+            guard let p = dev.project(pid) else { return }
+            host = p.host; repoPath = p.primaryRepo; projectId = p.id
+        case .repo(let h, let path):
+            host = h; repoPath = path; projectId = nil
+        }
+        launching = true
+        launchError = nil
+        if let id = await dev.create(host: host, repoPath: repoPath, prompt: trimmedPrompt, models: [model], images: [],
+                                     worktree: useWorktree, projectId: projectId) {
+            quickPrompt = ""
+            Haptics.tap()
+            router.devSession = id
+        } else {
+            launchError = dev.error ?? "세션을 만들지 못했어요."
+        }
+        launching = false
+    }
+
+    // MARK: Status
+
+    /// One quiet line: what works, what waits for the owner, today's tokens; issues and worktree cleanup as icons.
+    private func statusStrip(stats: DevFleetStats, working: Int) -> some View {
+        let needs = dev.attentionCount
+        let latestUsage = dev.dailyUsageSnapshot ?? dev.usageSnapshot
+        let anomalies = latestUsage?.anomalies.count ?? 0
+        let todayTok = dev.todayTokens
+        let workingItem = Label { Text("작업 중 \(working)").monospacedDigit() } icon: { Image(systemName: "bolt.fill") }
+            .foregroundStyle(working > 0 ? AnyShapeStyle(Color.green) : AnyShapeStyle(.secondary))
+        let needsItem = Button { router.openInbox() } label: {
+            Label { Text("확인 필요 \(needs)").monospacedDigit() } icon: { Image(systemName: "hand.raised.fill") }
+                .foregroundStyle(needs > 0 ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.secondary))
+        }
+        .buttonStyle(.plain)
+        .help("확인 필요 화면 열기")
+        let heldItem = Group {
+            if stats.rateLimited + stats.resumable > 0 {
+                Label { Text(stats.rateLimited > 0 ? "한도 대기 \(stats.rateLimited)" : "재개 가능 \(stats.resumable)").monospacedDigit() } icon: { Image(systemName: "hourglass") }
+                    .foregroundStyle(stats.rateLimited > 0 ? Color.orange : Color.blue)
+                    .help("한도 대기 \(stats.rateLimited) · 재개 가능 \(stats.resumable)")
+            }
+        }
+        let usageItem = Button { router.openUsage(inScene: usageSceneId) } label: {
+            HStack(spacing: 4) {
+                if anomalies > 0 { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                if todayTok > 0 {
+                    Text("오늘 \(UsageFormat.compactTokens(todayTok))").monospacedDigit().foregroundStyle(.secondary)
+                    Text("·").foregroundStyle(.tertiary)
+                }
+                Text("사용량 보기").foregroundStyle(.tint)
+            }
+        }
+        .buttonStyle(.plain)
+        .help(anomalies > 0 ? "사용량 경고 \(anomalies)건" : "토큰 사용량 · 한도")
+        let icons = HStack(spacing: 2) {
+            Button { showIssues = true } label: { Image(systemName: "smallcircle.filled.circle").frame(width: 26, height: 26).contentShape(.rect) }
+                .help("이슈").accessibilityLabel("이슈")
+            Button { showPrune = true } label: { Image(systemName: "scissors").frame(width: 26, height: 26).contentShape(.rect) }
+                .help("워크트리 정리").accessibilityLabel("워크트리 정리")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                workingItem; needsItem; heldItem; usageItem
+                Spacer(minLength: 8)
+                icons
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 14) { workingItem; needsItem; heldItem }
+                HStack(spacing: 14) { usageItem; Spacer(minLength: 8); icons }
+            }
+        }
+        .font(.subheadline)
+        .lineLimit(1)
+        .padding(.horizontal, 4)
+    }
+
+    // MARK: Sections
+
+    private func sectionHeader(_ title: String, symbol: String, tint: Color) -> some View {
+        Label { Text(title).foregroundStyle(.primary) } icon: { Image(systemName: symbol).foregroundStyle(tint) }
+            .font(.subheadline.weight(.semibold))
+    }
+
+    /// Per-Mac fleet stats and a latency check (only when more than one Mac is connected).
+    private func hostsSection(_ stats: DevFleetStats) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                sectionHeader("연결된 맥 \(dev.hosts.count)", symbol: "server.rack", tint: .secondary)
+                Spacer(minLength: 8)
+                Button {
+                    Haptics.tap()
+                    Task { await dev.pingHosts(force: true) }
+                } label: {
+                    Label(dev.pingingHosts ? "점검 중…" : "지연 시간 점검", systemImage: "waveform.path.ecg").lineLimit(1)
+                }
+                .buttonStyle(.glass).controlSize(.small)
+                .fixedSize()
+                .disabled(dev.pingingHosts)
+                .help("연결된 맥마다 응답 시간을 다시 재요.")
+            }
+            // Adaptive >=220pt prevents 2/3-col horizontal clipping on 980pt Mac min-width & iPad split-half.
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10, alignment: .top)], spacing: 10) {
+                ForEach(stats.hostStats) { hs in HostCard(host: hs.host, stat: hs) }
+            }
+        }
     }
 }
 
@@ -479,6 +705,8 @@ struct DevListView: View {
     enum Show: Hashable { case all, needsYou, live, orchestration, failed }
     /// Sessions whose sub-sessions are folded away (kept across launches, like the desktop sidebar).
     @AppStorage("ax.dev.collapsedTrees") private var collapsedRaw = ""
+    /// Working trees the owner opened in 작업 중 / 진행 중; every other working tree stays folded to its main session.
+    @State private var expandedWorkingTrees: Set<String> = []
 
     /// The name sheet: a new folder (optionally with sessions going in) or a new name for a folder.
     struct Naming: Identifiable { var id = UUID(); var title: String; var text: String; var key: String?; var sessions: [String] = []; var renameSession: String? = nil }
@@ -606,8 +834,9 @@ struct DevListView: View {
         let openAsks = dev.effectiveOpenAsks
         let shownAskIds = Set(openAsks.map(\.id))
         let remainingAttn = attn.items.filter { !($0.kind == .ownerAsk && $0.refId.map(shownAskIds.contains) == true) }
-        let busy = busySessions
-        let showIdleHint = show == .all && search.isEmpty && folderFilter.isEmpty && dev.loadedOnce && !dev.sessions.isEmpty && attn.items.isEmpty && openAsks.isEmpty && busy.isEmpty
+        let working = workingTree
+        let showWorkingSection = show == .all && !working.roots.isEmpty && search.isEmpty && folderFilter.isEmpty
+        let showIdleHint = show == .all && search.isEmpty && folderFilter.isEmpty && dev.loadedOnce && !dev.sessions.isEmpty && attn.items.isEmpty && openAsks.isEmpty && working.roots.isEmpty
         let baseList = List(selection: Binding(get: { router.devSession }, set: { router.devSession = $0 })) {
             Section {
                 VStack(alignment: .leading, spacing: isCompactLandscape ? 4 : 8) {
@@ -700,18 +929,31 @@ struct DevListView: View {
                 } header: {
                     if !groups.isEmpty { Text("코디네이터 → 워커 \(groups.count)") }
                 }
+            } else if show == .live {
+                // same rollup as 작업 중: one main session per working tree, folded until opened
+                let live = liveWorkingTree
+                Section {
+                    ForEach(workingRows(live)) { r in workingTreeRow(r) }
+                    if live.roots.isEmpty {
+                        EmptyState(title: "지금 진행 중인 세션이 없어요", symbol: "moon.zzz",
+                                   detail: "작업 중이거나 백그라운드·한도 대기 중인 세션이 여기에 모여요.")
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    if !live.roots.isEmpty {
+                        Label("작업 중 \(live.roots.count)", systemImage: "bolt.fill").foregroundStyle(.green)
+                    }
+                }
             } else if show != .all {
                 let rows = phaseRows
                 Section {
                     ForEach(rows) { s in row(s, showRepo: true, parentTitle: s.parentId.map(parentTitle)) }
                     if rows.isEmpty {
-                        EmptyState(title: show == .live ? "지금 진행 중인 세션이 없어요" : "오류로 멈춘 세션이 없어요",
-                                   symbol: show == .live ? "moon.zzz" : "checkmark.circle",
-                                   detail: show == .live ? "작업 중이거나 백그라운드·한도 대기 중인 세션이 여기에 모여요." : nil)
+                        EmptyState(title: "오류로 멈춘 세션이 없어요", symbol: "checkmark.circle")
                             .listRowBackground(Color.clear)
                     }
                 } header: {
-                    if !rows.isEmpty { Text(show == .live ? "지금 진행 중 \(rows.count)" : "오류로 멈춤 \(rows.count)") }
+                    if !rows.isEmpty { Text("오류로 멈춤 \(rows.count)") }
                 }
             }
             if show == .all && !openAsks.isEmpty && search.isEmpty && folderFilter.isEmpty {
@@ -774,11 +1016,12 @@ struct DevListView: View {
                     }
                 } header: { Label("병렬 비교 \(activeFanouts.count)", systemImage: "rectangle.split.2x1").foregroundStyle(.indigo) }
             }
-            // what moves now: agents working (here or in a desktop app), rate-limited holds, and background jobs
-            if show == .all && !busy.isEmpty && search.isEmpty && folderFilter.isEmpty {
+            // what moves now, rolled up per tree: a main session shows when it or anything below it works (here or in a
+            // desktop app, rate-limited holds, background jobs); its sub-sessions stay folded until opened
+            if showWorkingSection {
                 Section {
-                    ForEach(busy) { s in row(s, showRepo: true, parentTitle: s.parentId.map(parentTitle)) }
-                } header: { Label("지금 진행 중 \(busy.count)", systemImage: "bolt.fill").foregroundStyle(.green) }
+                    ForEach(workingRows(working)) { r in workingTreeRow(r) }
+                } header: { Label("작업 중 \(working.roots.count)", systemImage: "bolt.fill").foregroundStyle(.green) }
             }
             if !isCompactLandscape && showIdleHint {
                 // nothing waits or runs: say it, so an empty top does not read as "still loading"
@@ -968,7 +1211,8 @@ struct DevListView: View {
 
     /// Active working / waiting-on-work / rate-limited sessions (needsYou has its own dedicated "확인 필요" chip).
     private func isInProgress(_ p: DevPhase) -> Bool { p == .working || p == .waitingOnWork || p == .rateLimited }
-    var liveCount: Int { dev.sessions.filter { isInProgress($0.phase()) && !dev.org.isArchived($0.id) }.count }
+    /// Working trees (main sessions), not single sessions: matches the 작업 중 rollup.
+    var liveCount: Int { liveWorkingTree.roots.count }
     var failedCount: Int { dev.sessions.filter { $0.phase() == .failed && !dev.org.isArchived($0.id) }.count }
 
     /// 진행 중 / 오류: flat, newest first, with the search and folder applied.
@@ -1169,14 +1413,35 @@ struct DevListView: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
-    var busySessions: [DevSession] {
+    /// Sessions the top 작업 중 section may hold: archived and pinned trees are left out, so nothing shows in both
+    /// "고정" and "작업 중".
+    var eligibleSessions: [DevSession] {
         let by = index
-        return dev.sessions.filter { s in
-            // Exclude archived and pinned trees so no session appears in both "고정" and "지금 진행 중" with duplicate tags.
-            guard !dev.org.isArchived(s.id), !dev.org.isPinnedTree(s, in: by) else { return false }
-            let p = s.phase()
-            return p == .working || p == .waitingOnWork || p == .rateLimited
-        }.sorted { $0.updatedAt > $1.updatedAt }
+        return dev.sessions.filter { !dev.org.isArchived($0.id) && !dev.org.isPinnedTree($0, in: by) }
+    }
+
+    /// Whole trees where the main session or any sub-session works, waits on background work, or is rate-limited.
+    var workingTree: DevTree { DevTree.workingTrees(in: eligibleSessions) }
+
+    /// 진행 중 tab: the same rollup over every non-archived session, with the search and folder applied.
+    var liveWorkingTree: DevTree {
+        let by = index
+        return DevTree.workingTrees(in: dev.sessions.filter { s in
+            !dev.org.isArchived(s.id) && matches(s) && (folderFilter.isEmpty || dev.groupKey(of: s, in: by) == folderFilter)
+        })
+    }
+
+    /// Visible rows of a working tree: every parent stays folded unless the owner opened it.
+    func workingRows(_ tree: DevTree) -> [DevTree.Row] {
+        tree.rows(collapsed: tree.parentIds.subtracting(expandedWorkingTrees))
+    }
+
+    func toggleWorkingTree(_ id: String) {
+        if expandedWorkingTrees.contains(id) { expandedWorkingTrees.remove(id) } else { expandedWorkingTrees.insert(id) }
+    }
+
+    func workingTreeRow(_ r: DevTree.Row) -> some View {
+        treeRow(r, showRepo: true, onToggle: toggleWorkingTree)
     }
 
     struct RepoGroup { var key: String; var name: String; var custom: Bool; var rows: [DevTree.Row]; var all: [DevSession] }
@@ -1213,10 +1478,11 @@ struct DevListView: View {
     var groups: [RepoGroup] {
         let org = dev.org
         let index = index
-        // Exclude sessions already listed in the top "지금 진행 중" section so no row appears twice with duplicate tags.
-        let shownBusy = (show == .all && search.isEmpty && folderFilter.isEmpty) ? Set(busySessions.map(\.id)) : []
+        // Exclude whole trees already listed in the top "작업 중" section so no row appears twice (and a parent is never
+        // split from its sub-sessions).
+        let shownWorking = (show == .all && search.isEmpty && folderFilter.isEmpty) ? workingTree.allSessionIds : []
         let list = dev.sessions.filter { s in
-            matches(s) && !org.isArchived(s.id) && !shownBusy.contains(s.id)
+            matches(s) && !org.isArchived(s.id) && !shownWorking.contains(s.id)
                 && (!org.isPinnedTree(s, in: index) || !search.isEmpty || !folderFilter.isEmpty)
                 && (folderFilter.isEmpty || dev.groupKey(of: s, in: index) == folderFilter)
         }
@@ -1333,21 +1599,16 @@ struct DevListView: View {
         actions(DevSessionRow(session: s, showRepo: showRepo, pinned: dev.org.isPinned(s.id), parentTitle: parentTitle), s)
     }
 
-    /// A tree row: indented by depth, with a chevron when it has sub-sessions (Claude desktop sidebar style).
-    func treeRow(_ r: DevTree.Row, showRepo: Bool) -> some View {
-        actions(HStack(alignment: .top, spacing: 4) {
-            if r.depth > 0 { Spacer().frame(width: CGFloat(r.depth) * 16) }
-            Button { withAnimation(.snappy) { toggleTree(r.id) } } label: {
-                Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(r.collapsed ? 0 : 90))
-                    .frame(width: 14, height: 34).contentShape(.rect)
-            }
-            .buttonStyle(.borderless)
-            .opacity(r.childCount > 0 ? 1 : 0).disabled(r.childCount == 0)
-            .accessibilityLabel(r.collapsed ? "하위 세션 펼치기" : "하위 세션 접기")
-            DevSessionRow(session: r.session, showRepo: showRepo, pinned: dev.org.isPinned(r.id),
-                          parentTitle: r.detachedParent.map(parentTitle), hiddenChildren: r.collapsed ? r.childCount : 0, activeBelow: r.collapsed && r.activeBelow)
-        }, r.session)
+    /// A tree row: main sessions with a disclosure chevron, sub-sessions on connector rails (Claude desktop sidebar
+    /// style). `onToggle` folds the row's sub-sessions; by default it uses the persisted folder-tree fold state.
+    func treeRow(_ r: DevTree.Row, showRepo: Bool, onToggle: ((String) -> Void)? = nil) -> some View {
+        let toggle: (String) -> Void = onToggle ?? { toggleTree($0) }
+        return actions(
+            DevTreeRowView(row: r, showRepo: showRepo, pinned: dev.org.isPinned(r.id),
+                           parentTitle: r.detachedParent.map(parentTitle),
+                           onToggle: { withAnimation(.snappy) { toggle(r.id) } }),
+            r.session
+        )
     }
 
     @ViewBuilder func actions<V: View>(_ content: V, _ s: DevSession) -> some View {
@@ -1532,44 +1793,74 @@ struct DevSessionRow: View {
     var pinned = false
     /// Shown as "↳ parent" when the parent is not right above this row.
     var parentTitle: String? = nil
-    /// Sub-sessions folded under this row, and whether one of them works or waits.
-    var hiddenChildren = 0
-    var activeBelow = false
+    /// Tree rollup: true when this session or anything below it works (shown as a green live dot and "작업 중").
+    var treeWorking = false
+    /// Tree rollup pill (e.g. "하위 3 · 작업 중 1"), built by `DevTreeRowView.pill(for:)`.
+    var treePill: Pill? = nil
+    /// Sub-session style: smaller avatar, lighter title, and an explicit live / idle indicator next to the time.
+    var subStyle = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // Keep a single TimelineView identity across updates: fast 30s cadence for countdowns/recent/mirrored-running rows,
         // gentle 5m cadence for older idle rows so relative timestamps still stay accurate without view identity churn.
         let fast = session.usageLimit != nil || (session.isMirrored && session.isRunning) || session.updatedAt.timeIntervalSinceNow > -3600
         TimelineView(.periodic(from: .now, by: fast ? 30 : 300)) { ctx in
-            content(session.phase(now: ctx.date), label: session.phaseLabel(now: ctx.date))
+            content(session.phase(now: ctx.date), label: session.phaseLabel(now: ctx.date), now: ctx.date)
         }
     }
 
-    func content(_ phase: DevPhase, label: String) -> some View {
+    func content(_ phase: DevPhase, label: String, now: Date) -> some View {
         let askCount = dev.openAskCount(for: session)
         let openAsk = askCount > 0 ? dev.latestOpenAsk(for: session) : nil
-        let dotColor: Color = (askCount > 0 && (session.waiting == nil || session.waiting?.isOwnerAsk == true)) ? .teal : phase.color
-        return HStack(alignment: .top, spacing: 10) {
+        let selfWorking = session.isWorkingLike(now: now)
+        // a main session that idles while its sub-sessions work still reads as working (needs-you / failed keep their colour)
+        let rolledUpLive = treeWorking && phase == .idle
+        // pulse only on tree rows (작업 중 / folders), so plain session lists elsewhere stay still
+        let live = treeWorking && (phase == .working || rolledUpLive || selfWorking)
+        let dotColor: Color = (askCount > 0 && (session.waiting == nil || session.waiting?.isOwnerAsk == true)) ? .teal
+            : (rolledUpLive ? .green : phase.color)
+        let avatar: CGFloat = subStyle ? 26 : 34
+        let stateSymbol = rolledUpLive ? "bolt.fill" : phase.symbol
+        let stateLabel = rolledUpLive ? "작업 중" : label
+        let stateColor: Color = rolledUpLive ? .green : phase.color
+        return HStack(alignment: .top, spacing: subStyle ? 8 : 10) {
             ZStack(alignment: .bottomTrailing) {
-                AgentBadge(vendor: session.vendor, size: 34)
-                if phase != .idle || askCount > 0 {
-                    Circle().fill(dotColor).frame(width: 10, height: 10).overlay(Circle().stroke(.background, lineWidth: 2))
+                AgentBadge(vendor: session.vendor, size: avatar)
+                if phase != .idle || askCount > 0 || rolledUpLive {
+                    DevLiveDot(color: dotColor, size: subStyle ? 8 : 10, pulsing: live && !reduceMotion)
                 }
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: subStyle ? 2 : 3) {
                 HStack(spacing: 6) {
                     if pinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange) }
                     if dev.isProjectMain(session) {
                         Pill(text: "메인", symbol: "star.fill", tint: Color(red: 0.80, green: 0.54, blue: 0.0))
                             .help("이 프로젝트의 메인 세션이에요. 지시를 받아 하위 세션에 나눠 맡기고, 검수·병합·배포까지 챙기는 지휘 세션이에요.")
                     }
-                    Text(session.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Text(session.title).font(subStyle ? .subheadline.weight(.medium) : .subheadline.weight(.semibold)).lineLimit(1)
                     if askCount > 0 {
                         Pill(text: askCount > 1 ? "질문 \(askCount)" : "질문", symbol: "questionmark.bubble.fill", tint: .teal)
                             .help("답변을 기다리는 질문이 \(askCount)건 있어요.")
                     }
                     Spacer(minLength: 4)
-                    Text(session.updatedAt.shortLabel).font(.caption2).foregroundStyle(.secondary)
+                    if subStyle {
+                        if selfWorking {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("작업 중")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.green)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                            .fixedSize()
+                        } else if phase == .idle && askCount == 0 {
+                            Image(systemName: "checkmark.circle").font(.caption2).foregroundStyle(.tertiary)
+                                .accessibilityLabel("쉬는 중")
+                        }
+                    }
+                    Text(session.updatedAt.shortLabel).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                 }
                 if let parentTitle {
                     Text("↳ \(parentTitle)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -1590,13 +1881,14 @@ struct DevSessionRow: View {
                         .font(.caption.weight(.medium)).foregroundStyle(w.isOwnerAsk ? .teal : .orange).lineLimit(1)
                 } else {
                     // what it does now, in one word, then the last thing it said
-                    (Text(Image(systemName: phase.symbol)).foregroundStyle(phase.color) + Text(" \(label)").fontWeight(.semibold).foregroundStyle(phase.color)
+                    (Text(Image(systemName: stateSymbol)).foregroundStyle(stateColor) + Text(" \(stateLabel)").fontWeight(.semibold).foregroundStyle(stateColor)
                         + Text(" · \(session.displayLine)").foregroundStyle(.secondary))
                         .font(.caption).lineLimit(1)
                 }
                 if hasBadges {
                     // wraps instead of running off the row on a 375pt iPhone / narrow split pane (pills never shrink)
                     TodoFlow(spacing: 5, lineSpacing: 4) {
+                        if let treePill { treePill }
                         if let w = work {
                             Pill(text: "하위 \(w.done)/\(w.total)", symbol: "point.3.connected.trianglepath.dotted", tint: w.busy ? .purple : w.failed ? .red : w.done < w.total ? .orange : .green)
                                 .help("이 세션이 맡긴 하위 작업 \(w.total)개 중 \(w.done)개가 끝났어요. 보라: 진행 중 · 주황: 남은 작업 있음 · 빨강: 실패 · 초록: 모두 끝")
@@ -1605,9 +1897,6 @@ struct DevSessionRow: View {
                             Pill(text: "재개 가능", symbol: "arrow.clockwise", tint: .blue)
                         }
                         DevSessionUsageBadge(sessionId: session.id)
-                        if hiddenChildren > 0 {
-                            Pill(text: "하위 \(hiddenChildren)\(activeBelow ? " · 진행 중" : "")", symbol: "arrow.turn.down.right", tint: activeBelow ? .green : .secondary)
-                        }
                         if session.participants.count > 1 { ParticipantStack(models: session.participants, fallback: session.vendor, size: 16) }
                         if let pr = session.pr { PRBadge(pr: pr) }
                         if let n = session.unreadMessages, n > 0 { Pill(text: "메시지 \(n)", symbol: "envelope.fill", tint: .orange) }
@@ -1630,7 +1919,131 @@ struct DevSessionRow: View {
     var work: DevWorkProgress? { dev.workProgress(of: session) }
     var hasBadges: Bool {
         work != nil || (session.resumable == true && !session.isBusy) || dev.usageForSession(session.id) != nil
-            || hiddenChildren > 0 || session.participants.count > 1 || session.pr != nil || (session.unreadMessages ?? 0) > 0 || !(session.subagents ?? []).isEmpty
+            || treePill != nil || session.participants.count > 1 || session.pr != nil || (session.unreadMessages ?? 0) > 0 || !(session.subagents ?? []).isEmpty
+    }
+}
+
+/// One line of a session tree. A main session (depth 0) gets a disclosure chevron and the tree rollup; a sub-session
+/// hangs from connector rails (│ ├ └) inside a lightly tinted container, with a smaller avatar and its own live state.
+struct DevTreeRowView: View {
+    var row: DevTree.Row
+    var showRepo: Bool
+    var pinned: Bool
+    var parentTitle: String?
+    var onToggle: () -> Void
+
+    /// Width of one rail column; the depth-1 rail sits under the main row's avatar centre.
+    static let column: CGFloat = 18
+    /// Where the rail grid starts: chevron column (16) + spacing (4) + half the main avatar (17) - half a column.
+    static let railOrigin: CGFloat = 16 + 4 + 17 - DevTreeRowView.column / 2
+
+    var body: some View {
+        if row.depth == 0 { mainRow } else { subRow }
+    }
+
+    private var mainRow: some View {
+        HStack(alignment: .top, spacing: 4) {
+            disclosure(height: 42)
+            DevSessionRow(session: row.session, showRepo: showRepo, pinned: pinned, parentTitle: parentTitle,
+                          treeWorking: row.isEffectivelyWorking, treePill: Self.pill(for: row))
+        }
+    }
+
+    private var subRow: some View {
+        let lead = Self.railOrigin + CGFloat(row.depth) * Self.column
+        return HStack(alignment: .top, spacing: 0) {
+            Color.clear.frame(width: lead, height: 1)
+            HStack(alignment: .top, spacing: 2) {
+                DevSessionRow(session: row.session, showRepo: showRepo, pinned: pinned, parentTitle: parentTitle,
+                              treeWorking: row.isEffectivelyWorking, treePill: Self.pill(for: row), subStyle: true)
+                if row.childCount > 0 { disclosure(height: 34) }
+            }
+            .padding(.leading, 8).padding(.trailing, 4).padding(.vertical, 2)
+            .background(Color.primary.opacity(0.035), in: .rect(cornerRadius: 12, style: .continuous))
+        }
+        .background(alignment: .topLeading) {
+            DevTreeRails(depth: row.depth, ancestorHasNext: row.ancestorHasNext, isLast: row.isLastSibling,
+                         origin: Self.railOrigin, column: Self.column, elbowY: 19)
+                .fill(Color.secondary.opacity(0.4))
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func disclosure(height: CGFloat) -> some View {
+        Button(action: onToggle) {
+            Image(systemName: row.collapsed ? "chevron.right" : "chevron.down")
+                .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                .frame(width: 16, height: height).contentShape(.rect)
+        }
+        .buttonStyle(.borderless)
+        .opacity(row.childCount > 0 ? 1 : 0).disabled(row.childCount == 0)
+        .accessibilityLabel(row.collapsed ? "하위 세션 펼치기" : "하위 세션 접기")
+        .help(row.collapsed ? "하위 세션 \(row.childCount)개 펼치기" : "하위 세션 접기")
+    }
+
+    /// The tree rollup pill: green when something below works, a neutral count when sub-sessions are folded away,
+    /// orange when a folded sub-session waits for the owner.
+    static func pill(for r: DevTree.Row) -> Pill? {
+        guard r.childCount > 0 else { return nil }
+        if r.workingBelowCount > 0 {
+            return Pill(text: "하위 \(r.childCount) · 작업 중 \(r.workingBelowCount)", symbol: "arrow.turn.down.right", tint: .green)
+        }
+        if r.session.isWorkingLike {
+            return Pill(text: "작업 중 · 하위 \(r.childCount)", symbol: "arrow.turn.down.right", tint: .green)
+        }
+        if r.collapsed {
+            let waiting = r.activeBelowCount
+            return waiting > 0
+                ? Pill(text: "하위 \(r.childCount) · 확인 \(waiting)", symbol: "arrow.turn.down.right", tint: .orange)
+                : Pill(text: "하위 \(r.childCount)", symbol: "arrow.turn.down.right", tint: .secondary)
+        }
+        return nil
+    }
+}
+
+/// Connector rails for a sub-session row, drawn as hairline rectangles so they line up across rows: a full `│` for
+/// every ancestor that has a later sibling, then `├` (or `└` for the last sibling) into this row.
+struct DevTreeRails: Shape {
+    var depth: Int
+    var ancestorHasNext: [Bool]
+    var isLast: Bool
+    var origin: CGFloat
+    var column: CGFloat
+    /// Height of the elbow (the avatar centre of a sub-session row).
+    var elbowY: CGFloat
+    var lineWidth: CGFloat = 1
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        guard depth > 0 else { return p }
+        // reach a little past the row so rails meet the rows above and below despite list row spacing
+        let top = rect.minY - 4
+        let bottom = rect.maxY + 4
+        func lineX(_ col: Int) -> CGFloat { origin + CGFloat(col) * column + column / 2 - lineWidth / 2 }
+        for col in 0..<(depth - 1) where col < ancestorHasNext.count && ancestorHasNext[col] {
+            p.addRect(CGRect(x: lineX(col), y: top, width: lineWidth, height: bottom - top))
+        }
+        let x = lineX(depth - 1)
+        let elbow = min(elbowY, rect.midY)
+        p.addRect(CGRect(x: x, y: top, width: lineWidth, height: (isLast ? elbow + lineWidth / 2 : bottom) - top))
+        let armEnd = origin + CGFloat(depth) * column
+        p.addRect(CGRect(x: x, y: elbow - lineWidth / 2, width: max(0, armEnd - x), height: lineWidth))
+        return p
+    }
+}
+
+/// A status dot on an avatar; pulses gently while the session (or its tree) works.
+struct DevLiveDot: View {
+    var color: Color
+    var size: CGFloat = 10
+    var pulsing = false
+    var body: some View {
+        let dot = Circle().fill(color).frame(width: size, height: size).overlay(Circle().stroke(.background, lineWidth: 2))
+        if pulsing {
+            dot.phaseAnimator([1.0, 0.45]) { v, o in v.opacity(o) } animation: { _ in .easeInOut(duration: 0.9) }
+        } else {
+            dot
+        }
     }
 }
 

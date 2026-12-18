@@ -8,6 +8,7 @@ export * from './relay-client.js';
 export * from './push-delegate.js';
 export * from './server.js';
 export * from './doctor.js';
+export * from './cli-updater.js';
 export * from './latte-bridge.js';
 export {
   buildPairUrl,

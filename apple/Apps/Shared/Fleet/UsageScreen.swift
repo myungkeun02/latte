@@ -5,12 +5,17 @@ import StudioCore
 /// 사용량과 한도: unified LLM + Dev Studio token/cost dashboard, subscription 5h/7d limit forecasts,
 /// burn rate, anomaly warnings, and per-provider / account / model / bot / session / task breakdowns.
 /// Embedded in 플릿 & 사용량 (`FleetView`) and presented as a sheet from the Dev tab and usage chips.
+///
+/// Layout (top → bottom): period picker + refresh actions, provider chips, anomalies, one glass hero card
+/// (tokens · cost · cache), provider quota bars, 모델별 / 상위 세션 breakdowns, then a `상세 추이 · 분석`
+/// disclosure holding the time-series chart, burn-rate forecast, provider/task/bot/purpose breakdowns and raw facts.
 struct UsageScreen: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
     @AppStorage("ax.usage.period") private var period = "day"
+    @AppStorage("ax.usage.detailsExpanded") private var detailsExpanded = false
     /// Optional dismiss action when presented as a sheet (e.g. from Dev tab on Mac/iPad).
     var isSheet = false
     var initialAnchor: String? = nil
@@ -19,40 +24,39 @@ struct UsageScreen: View {
     @State private var report: UsageReport?
     @State private var scrolledAnchor = false
     @State private var loading = false
+    @State private var refreshingModels = false
     @State private var loadGen = 0
     @State private var error: String?
     @State private var wide = false
     @State private var purposeLabels: [String: String] = [:]
     @ScaledMetric(relativeTo: .caption) private var scaledBarLabelWidth: CGFloat = 112
+    @ScaledMetric(relativeTo: .caption) private var quotaLabelWidth: CGFloat = 40
+    @ScaledMetric(relativeTo: .caption2) private var resetColumnWidth: CGFloat = 112
     private var barLabelWidth: CGFloat { min(168, max(100, scaledBarLabelWidth)) }
 
+    /// Periods offered in the picker; ids are the `views/usage?period=` values the daemon and `DevStore` caches use.
     private static let periods: [(id: String, label: String)] = [
-        ("day", "오늘"), ("7d", "7일"), ("week", "이번 주"), ("month", "이번 달"), ("30d", "30일"),
+        ("day", "오늘"), ("7d", "7일"), ("30d", "30일"),
     ]
+
+    /// Anchors that live inside the `상세 추이 · 분석` disclosure; deep links to them expand it first.
+    private static let detailAnchors: Set<String> = ["burn", "charts"]
+
+    /// Maps legacy stored picker values (`week`, `month`, unknown) onto the three supported periods.
+    static func normalizedPeriod(_ raw: String) -> String {
+        switch raw {
+        case "day", "7d", "30d": raw
+        case "week": "7d"
+        case "month": "30d"
+        default: "day"
+        }
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack(spacing: 10) {
-                        Picker("기간", selection: $period) {
-                            ForEach(Self.periods, id: \.id) { p in Text(p.label).tag(p.id) }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: wide ? 460 : .infinity, alignment: .leading)
-                        #if os(macOS)
-                        if isSheet {
-                            Spacer(minLength: 8)
-                            Button { Task { await refreshAll() } } label: {
-                                if loading { ProgressView().controlSize(.small) }
-                                else { Label("새로고침", systemImage: "arrow.clockwise") }
-                            }
-                            .buttonStyle(.glass).controlSize(.small)
-                            .disabled(loading)
-                        }
-                        #endif
-                    }
+                    header
 
                     UsageChipsBar(
                         style: .compactHeader,
@@ -68,6 +72,7 @@ struct UsageScreen: View {
                         } else {
                             content(d)
                                 .opacity(isTransitioning ? 0.55 : 1)
+                                .animation(.snappy, value: isTransitioning)
                         }
                     } else if loading {
                         ProgressView("사용량을 모으는 중").frame(maxWidth: .infinity, minHeight: 320)
@@ -84,19 +89,13 @@ struct UsageScreen: View {
             .onChange(of: displayedReport != nil) { _, ready in
                 guard ready, !scrolledAnchor, let anchor = effectiveAnchor else { return }
                 scrolledAnchor = true
-                Task {
-                    try? await Task.sleep(for: .milliseconds(120))
-                    proxy.scrollTo(anchor, anchor: .top)
-                }
+                scroll(to: anchor, proxy: proxy, delay: 120)
             }
             .onChange(of: effectiveAnchor) { _, anchor in
                 scrolledAnchor = false
                 guard displayedReport != nil, let anchor else { return }
                 scrolledAnchor = true
-                Task {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    proxy.scrollTo(anchor, anchor: .top)
-                }
+                scroll(to: anchor, proxy: proxy, delay: 80)
             }
         }
         .aiWideLayout($wide)
@@ -105,33 +104,14 @@ struct UsageScreen: View {
             if isSheet {
                 ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
             }
-            #if os(macOS)
-            if !isSheet {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { Task { await refreshAll() } } label: {
-                        if loading && displayedReport != nil {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("새로고침", systemImage: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(loading)
-                }
-            }
-            #else
-            ToolbarItem(placement: .primaryAction) {
-                Button { Task { await refreshAll() } } label: {
-                    if loading && displayedReport != nil {
-                        ProgressView()
-                    } else {
-                        Label("새로고침", systemImage: "arrow.clockwise")
-                    }
-                }
-                .disabled(loading)
-            }
-            #endif
         }
         .task(id: period) {
+            // Legacy @AppStorage values ("week", "month") re-enter this task with the normalized id.
+            let normalized = Self.normalizedPeriod(period)
+            guard normalized == period else {
+                period = normalized
+                return
+            }
             error = nil
             if let cached = dev.cachedUsageReport(for: period) {
                 report = cached
@@ -139,6 +119,63 @@ struct UsageScreen: View {
             await load(force: false)
         }
         .refreshable { await refreshAll() }
+    }
+
+    private func scroll(to anchor: String, proxy: ScrollViewProxy, delay: Int) {
+        let needsExpand = Self.detailAnchors.contains(anchor) && !detailsExpanded
+        if needsExpand { withAnimation(.snappy) { detailsExpanded = true } }
+        Task {
+            try? await Task.sleep(for: .milliseconds(delay + (needsExpand ? 180 : 0)))
+            withAnimation(.snappy) { proxy.scrollTo(anchor, anchor: .top) }
+        }
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Picker("기간", selection: $period) {
+                ForEach(Self.periods, id: \.id) { p in Text(p.label).tag(p.id) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(maxWidth: wide ? 300 : .infinity, alignment: .leading)
+
+            if wide { Spacer(minLength: 8) }
+
+            Button {
+                Task { await refreshModelCatalog() }
+            } label: {
+                headerActionLabel("모델 새로고침", symbol: "cpu", busy: refreshingModels)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .disabled(refreshingModels)
+            .help("모델 목록과 용도 이름을 서버에서 다시 불러와요")
+            .accessibilityLabel("모델 새로고침")
+
+            Button {
+                Task { await refreshAll() }
+            } label: {
+                headerActionLabel("새로고침", symbol: "arrow.clockwise", busy: loading && displayedReport != nil)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .disabled(loading)
+            .help("사용량과 한도를 지금 새로고침")
+            .accessibilityLabel("새로고침")
+        }
+    }
+
+    @ViewBuilder
+    private func headerActionLabel(_ title: String, symbol: String, busy: Bool) -> some View {
+        if busy {
+            ProgressView().controlSize(.small)
+        } else if wide {
+            Label(title, systemImage: symbol)
+        } else {
+            Image(systemName: symbol)
+        }
     }
 
     /// Instant cached report for the active period so opening or refreshing `UsageScreen` avoids a blank spinner.
@@ -151,6 +188,8 @@ struct UsageScreen: View {
         return nil
     }
 
+    /// Refreshes the usage report and the provider chips. A forced `day` load already feeds the chips snapshot
+    /// (`cacheUsageReport` → `ingestDailyUsageReport`), so only other periods also reload chips separately.
     private func refreshAll() async {
         if period == "day" {
             await load(force: true)
@@ -161,13 +200,24 @@ struct UsageScreen: View {
         }
     }
 
+    /// Reloads the model catalog + purpose labels, then re-reads usage so 용도별 rows pick up renamed purposes.
+    private func refreshModelCatalog() async {
+        guard !refreshingModels else { return }
+        Haptics.tap()
+        refreshingModels = true
+        defer { refreshingModels = false }
+        await dev.refreshModels()
+        if !dev.cachedPurposeLabels.isEmpty { purposeLabels = dev.cachedPurposeLabels }
+        await load(force: true)
+    }
+
     private var effectiveAnchor: String? {
         // Prefer live router.usageAnchor so already-open macOS Usage windows and sheets scroll when re-opened with a new anchor.
         router.usageAnchor ?? initialAnchor
     }
 
     private var periodWord: String {
-        Self.periods.first { $0.id == period }?.label ?? "오늘"
+        Self.periods.first { $0.id == Self.normalizedPeriod(period) }?.label ?? "오늘"
     }
 
     // MARK: - Main content
@@ -177,56 +227,437 @@ struct UsageScreen: View {
             anomaliesBanner(d.anomalies)
         }
 
-        // Top KPI tiles
-        let cols = Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: wide ? 4 : 2)
-        LazyVGrid(columns: cols, spacing: 12) {
-            AIStatTile(
-                title: "총 토큰",
-                value: UsageFormat.compactTokens(d.totalTokens),
-                detail: cacheTokenDetail(d),
-                symbol: "sparkles",
-                tint: .indigo,
-                meter: d.cacheHitRate
-            )
-            // Total attempts (success + failure) matches both `llmCalls + devStudioTurns` and the `windowsStrip` tiles.
-            let totalAttempts = d.calls + d.failures
-            AIStatTile(
-                title: "호출 · 개발 턴",
-                value: "\(Int(totalAttempts).formatted())회",
-                detail: d.devStudioTurns > 0
-                    ? "비서·팀 \(Int(d.llmCalls).formatted()) · 개발 \(Int(d.devStudioTurns).formatted())턴"
-                    : perDay(d),
-                symbol: "bolt.fill",
-                tint: .blue
-            )
-            AIStatTile(
-                title: d.costKrw > 0 ? "실제 API 비용" : "구독 절감 가치",
-                value: d.costKrw > 0 ? ExtraFormat.krw(d.costKrw) : ExtraFormat.krw(max(0, d.estKrw)),
-                detail: costTileDetail(d),
-                symbol: d.costKrw > 0 ? "wonsign.circle.fill" : "gift.fill",
-                tint: d.costKrw > 0 ? .green : .purple,
-                meter: d.budget.map { d.costKrw / max($0, 1) }
-            )
-            AIStatTile(
-                title: "실패",
-                value: "\(Int(d.failures).formatted())회",
-                detail: d.failures > 0 ? "100번 중 \(String(format: "%.1f", d.failureRate * 100))번꼴" : "모두 잘 됐어요",
-                symbol: d.failures > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                tint: d.failureRate > 0.05 ? .red : d.failures > 0 ? .orange : .green
-            )
-        }
+        heroCard(d)
 
-        // Horizon comparison (오늘 · 7일 · 30일)
-        if d.todayWindow != nil || d.last7dWindow != nil || d.last30dWindow != nil {
-            windowsStrip(d)
-        }
-
-        // Burn rate + Account subscription limits (disambiguate duplicate account labels in both cards)
+        // Disambiguate duplicate account labels in the quota and burn-rate cards.
         let labelCounts = Dictionary(grouping: d.byAccount, by: \.label).mapValues(\.count)
         let accountLabels = Dictionary(d.byAccount.map { a in
             let display = (labelCounts[a.label] ?? 1) > 1 ? "\(a.label) (\(a.account))" : a.label
             return (a.account, display)
         }, uniquingKeysWith: { a, _ in a })
+
+        if !d.byAccount.isEmpty {
+            accountsCard(d.byAccount, accountLabels: accountLabels).id("accounts")
+        }
+
+        // Breakdown: 모델별 사용량 & 상위 세션
+        if wide && !d.bySession.isEmpty {
+            HStack(alignment: .top, spacing: 12) {
+                breakdown("모델별 사용량", symbol: "cpu", d.byModel, showVendor: true).frame(maxWidth: .infinity)
+                sessionsCard(d.bySession).frame(maxWidth: .infinity)
+            }
+        } else {
+            breakdown("모델별 사용량", symbol: "cpu", d.byModel, showVendor: true)
+            if !d.bySession.isEmpty { sessionsCard(d.bySession) }
+        }
+
+        detailsDisclosure(d, accountLabels: accountLabels)
+    }
+
+    // MARK: - Hero (tokens · cost · cache)
+
+    private func heroCard(_ d: UsageReport) -> some View {
+        let cost = max(0, d.costKrw > 0 ? d.costKrw : d.estKrw)
+        let cacheRate = d.cacheHitRate.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 0) {
+                heroMetric(
+                    title: "\(periodWord) 토큰",
+                    value: UsageFormat.compactTokens(d.totalTokens),
+                    subtitle: "입 \(UsageFormat.compactTokens(d.inputTokens)) / 출 \(UsageFormat.compactTokens(d.outputTokens))"
+                )
+                heroDivider
+                heroMetric(
+                    title: "예상 비용",
+                    value: ExtraFormat.krw(cost),
+                    subtitle: d.costKrw > 0 ? "실제 API 비용" : "구독 환산",
+                    help: costTileDetail(d)
+                )
+                heroDivider
+                heroMetric(
+                    title: "캐시 절감률",
+                    value: cacheRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—",
+                    subtitle: d.cacheReadTokens > 0 ? "캐시 \(UsageFormat.compactTokens(d.cacheReadTokens)) tok" : "캐시 기록 없음",
+                    tint: (cacheRate ?? 0) >= 0.4 ? .green : .primary
+                )
+            }
+
+            Divider().opacity(0.6)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { heroActivityFacts(d) }
+                VStack(alignment: .leading, spacing: 6) { heroActivityFacts(d) }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if let b = d.budget {
+                let ratio = d.costKrw / max(b, 1)
+                HStack(spacing: 8) {
+                    Text("예산").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    AIShareBar(ratio: ratio, tint: ratio >= 0.9 ? .red : ratio >= 0.7 ? .orange : .green)
+                    Text(costTileDetail(d))
+                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(cornerRadius: 22)
+    }
+
+    private var heroDivider: some View {
+        Divider()
+            .frame(height: 52)
+            .opacity(0.6)
+            .padding(.horizontal, wide ? 16 : 8)
+    }
+
+    private func heroMetric(title: String, value: String, subtitle: String, tint: Color = .primary, help: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(.title2, design: .rounded, weight: .bold).monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .contentTransition(.numericText())
+            Text(subtitle)
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .help(help ?? subtitle)
+    }
+
+    /// Calls / dev turns / failures — the activity numbers formerly in the KPI tiles, kept as one quiet row.
+    @ViewBuilder private func heroActivityFacts(_ d: UsageReport) -> some View {
+        // Total attempts (success + failure) matches `llmCalls + devStudioTurns` and the period comparison rows.
+        let totalAttempts = d.calls + d.failures
+        Label("\(Int(totalAttempts).formatted())회 호출", systemImage: "bolt.fill")
+            .monospacedDigit()
+        if d.devStudioTurns > 0 {
+            Text("비서·팀 \(Int(d.llmCalls).formatted()) · 개발 \(Int(d.devStudioTurns).formatted())턴")
+                .monospacedDigit()
+        } else if let pd = perDay(d) {
+            Text(pd).monospacedDigit()
+        }
+        if d.failures > 0 {
+            Label("실패 \(Int(d.failures).formatted())회 · 100번 중 \(String(format: "%.1f", d.failureRate * 100))번꼴",
+                  systemImage: "exclamationmark.triangle.fill")
+                .monospacedDigit()
+                .foregroundStyle(d.failureRate > 0.05 ? .red : .orange)
+        } else {
+            Label("모두 잘 됐어요", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        }
+        if d.costKrw > 0 && d.budget == nil {
+            Text("구독 환산 \(ExtraFormat.krw(d.estKrw))").monospacedDigit()
+        }
+    }
+
+    // MARK: - Warnings / Anomalies
+
+    private func anomaliesBanner(_ anomalies: [UsageAnomaly]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(anomalies) { a in
+                let tint: Color = a.isCritical ? .red : .orange
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: a.symbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(tint)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(a.summary).font(.subheadline.weight(.semibold))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if let at = a.detectedAt {
+                                Text(at.shortLabel).font(.caption2).foregroundStyle(.tertiary)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Pill(text: a.kindLabel, tint: tint)
+                            if a.subject != "fleet" {
+                                Text(a.subject).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        if !a.recommendedAction.isEmpty {
+                            Text(a.recommendedAction).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .card(cornerRadius: 14, tint: tint)
+            }
+        }
+    }
+
+    // MARK: - Provider quota bars (5h / 7d per account)
+
+    /// Canonical provider order so the quota card always reads Claude → Codex → Gemini/Antigravity → OpenCode → DeepSeek → others.
+    private static let vendorOrder: [Vendor] = [.claude, .codex, .gemini, .agy, .opencode, .deepseek]
+
+    private func vendorRank(_ v: Vendor?) -> Int {
+        guard let v else { return Int.max }
+        if let i = Self.vendorOrder.firstIndex(of: v) { return i }
+        return Self.vendorOrder.count + (Vendor.allCases.firstIndex(of: v) ?? 0)
+    }
+
+    private func accountsCard(_ accounts: [UsageAccountRow], accountLabels: [String: String]) -> some View {
+        let ordered = accounts.enumerated().sorted { a, b in
+            let ra = vendorRank(a.element.matchedVendor), rb = vendorRank(b.element.matchedVendor)
+            return ra != rb ? ra < rb : a.offset < b.offset
+        }.map(\.element)
+        let windowed = accounts.filter { !$0.displayWindows.isEmpty }.count
+        let anyEstimated = accounts.contains { $0.displayWindows.contains(where: \.estimated) }
+        return AICard(title: "프로바이더 한도", symbol: "speedometer", tint: .purple) {
+            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, a in
+                        if idx > 0 { Divider().padding(.vertical, 12) }
+                        accountQuotaRow(a, label: accountLabels[a.account] ?? a.label, now: ctx.date)
+                    }
+                    if anyEstimated || windowed < accounts.count {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if anyEstimated {
+                                Text("~ 표시는 실측 한도 API를 읽을 수 없을 때 집계된 사용량에서 계산한 추정값이에요.")
+                            }
+                            if windowed < accounts.count {
+                                Text("한도 창이 보고되는 계정 \(windowed)개 · 전체 \(accounts.count)개")
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .padding(.top, 12)
+                    }
+                }
+            }
+        } trailing: {
+            HStack(spacing: 10) {
+                quotaLegendDot(.green, "<70%")
+                quotaLegendDot(.orange, "70%+")
+                quotaLegendDot(.red, "90%+")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func quotaLegendDot(_ tint: Color, _ text: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(tint).frame(width: 6, height: 6)
+            Text(text).monospacedDigit()
+        }
+    }
+
+    private func accountQuotaRow(_ a: UsageAccountRow, label: String, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if let v = a.matchedVendor {
+                    AgentLogo(vendor: v, size: 20)
+                } else {
+                    Image(systemName: "cpu").foregroundStyle(.secondary).frame(width: 20, height: 20)
+                }
+                Text(label)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+                Pill(text: a.planDisplay, tint: a.isPlanUnknown ? .secondary : .purple, shrinks: true)
+                if a.isBlocked {
+                    Pill(text: "차단", tint: .red)
+                } else if let hr = a.headroom {
+                    Pill(text: String(format: "여유 %.1fx", hr), tint: hr < 0.4 ? .orange : .green)
+                }
+                if a.displayWindows.contains(where: \.estimated) {
+                    Pill(text: "추정", tint: .secondary)
+                        .help("실시간 한도 응답이 없어 최근 집계 사용량으로 추정한 값이에요.")
+                }
+                Spacer(minLength: 6)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("\(UsageFormat.compactTokens(a.totalTokens)) tok")
+                        .font(.caption.weight(.semibold)).monospacedDigit()
+                    Text(a.costKrw > 0 ? ExtraFormat.krw(a.costKrw) : "환산 \(ExtraFormat.krw(a.estKrw))")
+                        .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .fixedSize()
+            }
+
+            if let reason = a.blockReasonLine(now: now), !a.displayWindows.contains(where: { $0.limitLine(now: now) == reason }) {
+                Label(reason, systemImage: "nosign")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !a.displayWindows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(a.displayWindows.enumerated()), id: \.offset) { _, w in
+                        quotaWindowRow(w, now: now)
+                    }
+                }
+            }
+            if let b = a.budget { budgetBars(b) }
+            if a.balance != nil || a.balanceError != nil { balanceLine(a) }
+            if let w = a.usageWindows { periodLine(w) }
+
+            let footer: String = {
+                var s = "\(Int(a.calls).formatted())회"
+                if a.failures > 0 { s += " · 실패 \(Int(a.failures))" }
+                if a.costKrw > 0 { s += " · 환산 \(ExtraFormat.krw(a.estKrw))" }
+                if let reading = UsageRosterAccount.formatLastReading(a.lastReadingAt, now: now) {
+                    s += " · \(reading)"
+                }
+                return s
+            }()
+            Text(footer)
+                .font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Quota tint: green < 70%, amber 70–89%, red ≥ 90% or blocked/over.
+    private static func quotaTint(_ w: UsageAccountWindow) -> Color {
+        let alert = w.alert.lowercased()
+        if alert == "blocked" || alert == "over" || w.safeUsedPercent >= 90 { return .red }
+        if alert == "approaching" || w.safeUsedPercent >= 70 { return .orange }
+        return .green
+    }
+
+    /// "2시간 14분 후 리셋" / "곧 리셋"; nil when the server did not report a reset time.
+    private static func resetCountdown(_ w: UsageAccountWindow, now: Date) -> String? {
+        guard let r = w.resetsAt else { return nil }
+        let c = UsageFormat.compactResetCountdown(to: r, now: now)
+        return c == "곧" ? "곧 리셋" : "\(c) 후 리셋"
+    }
+
+    private func quotaWindowRow(_ w: UsageAccountWindow, now: Date) -> some View {
+        let tint = Self.quotaTint(w)
+        let pctText = w.estimated ? "~\(w.roundedPercent)%" : "\(w.roundedPercent)%"
+        let reset = Self.resetCountdown(w, now: now)
+        let eta: String? = {
+            if let e = w.etaFull { return "한도 예상 \(UsageFormat.etaLabel(to: e, now: now))" }
+            if let e = w.etaThreshold { return "85% 예상 \(UsageFormat.etaLabel(to: e, now: now))" }
+            return nil
+        }()
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 10) {
+                Text(w.windowLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(width: quotaLabelWidth, alignment: .leading)
+                RateLimitMeterBar(percent: w.roundedPercent, tint: tint, height: 6)
+                    .animation(.snappy, value: w.roundedPercent)
+                Text(pctText)
+                    .font(.callout.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(tint == .green ? Color.primary : tint)
+                    .lineLimit(1)
+                    .frame(minWidth: 46, alignment: .trailing)
+                Text(reset ?? " ")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(width: resetColumnWidth, alignment: .trailing)
+            }
+            if w.estimated || eta != nil {
+                HStack(spacing: 4) {
+                    if w.estimated { Text("집계 기준 추정").foregroundStyle(.tertiary) }
+                    if let eta { Text(eta).foregroundStyle(.orange) }
+                }
+                .font(.caption2)
+                .monospacedDigit()
+                .padding(.leading, quotaLabelWidth + 10)
+            }
+        }
+        .help(w.limitLine(now: now))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(w.windowLabel)
+        .accessibilityValue([pctText, w.limitLine(now: now), eta].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    /// API vendor budget (DeepSeek, Kimi): today and this month against the caps in policy/models.yaml.
+    private func budgetBars(_ b: UsageAccountBudget) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            budgetBar("오늘", pct: b.dailyPct, used: b.usedTodayKrw, cap: b.dailyKrw, remaining: b.remainingTodayKrw)
+            budgetBar("이번 달", pct: b.monthlyPct, used: b.usedMonthKrw, cap: b.monthlyKrw, remaining: b.remainingMonthKrw)
+        }
+    }
+
+    private func budgetBar(_ label: String, pct: Double, used: Double, cap: Double, remaining: Double) -> some View {
+        let safePct = pct.isFinite ? max(0, pct) : 0
+        let tint: Color = safePct >= 90 ? .red : safePct >= 70 ? .orange : .green
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 10) {
+                Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: quotaLabelWidth, alignment: .leading)
+                RateLimitMeterBar(percent: Int(min(100, safePct).rounded()), tint: tint, height: 6)
+                Text("\(Int(min(9999, safePct).rounded()))%")
+                    .font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(tint == .green ? Color.primary : tint)
+                    .frame(minWidth: 46, alignment: .trailing)
+                Text("남은 \(ExtraFormat.krw(remaining))")
+                    .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(width: resetColumnWidth, alignment: .trailing)
+            }
+            Text("\(ExtraFormat.krw(used)) / 예산 \(ExtraFormat.krw(cap))")
+                .font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
+                .padding(.leading, quotaLabelWidth + 10)
+        }
+    }
+
+    /// Prepaid balance left at the provider (DeepSeek).
+    private func balanceLine(_ a: UsageAccountRow) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "wallet.pass").font(.caption2).foregroundStyle(.secondary)
+            if let bal = a.balance {
+                Text(bal.remainingLabel).font(.caption2.weight(.semibold)).monospacedDigit()
+                if let g = bal.granted, g > 0 {
+                    Text("(무료 지급 \(UsageAccountBalance.money(g, bal.currency)) 포함)").font(.caption2).foregroundStyle(.secondary)
+                }
+                if let at = bal.fetchedAt {
+                    Text("· \(at.shortLabel) 기준").font(.caption2).foregroundStyle(.tertiary)
+                }
+            } else if let err = a.balanceError {
+                Text("잔액 확인 안 됨 · \(err)").font(.caption2).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    /// Spend over today / 7 days / 30 days (OpenCode).
+    private func periodLine(_ w: UsageAccountPeriods) -> some View {
+        func cell(_ label: String, _ p: UsageAccountPeriod) -> String {
+            let cost = p.costUsd > 0 ? String(format: "$%.2f", p.costUsd) : ExtraFormat.krw(p.estKrw)
+            return "\(label) \(cost) · \(UsageFormat.compactTokens(p.totalTokens)) tok"
+        }
+        return Text([cell("오늘", w.today), cell("7일", w.last7d), cell("30일", w.last30d)].joined(separator: "  |  "))
+            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - 상세 추이 · 분석 (disclosure)
+
+    @ViewBuilder
+    private func detailsDisclosure(_ d: UsageReport, accountLabels: [String: String]) -> some View {
         let estimatedBurnKeys: Set<String> = Set(d.byAccount.flatMap { a -> [String] in
             var keys: [String] = []
             let v = a.vendor.lowercased()
@@ -240,80 +671,55 @@ struct UsageScreen: View {
             }
             return keys
         })
-        if wide {
-            if let br = d.burnRate {
-                burnRateCard(br, accountLabels: accountLabels, estimatedKeys: estimatedBurnKeys).id("burn")
-            }
-            if !d.byAccount.isEmpty {
-                accountsCard(d.byAccount, accountLabels: accountLabels).id("accounts")
-            }
-            HStack(alignment: .top, spacing: 12) {
-                callsChart(d).frame(maxWidth: .infinity).id("charts")
-                if !d.byProvider.isEmpty {
-                    providerChartCard(d.byProvider).frame(width: 420)
-                } else {
-                    sideFacts(d).frame(width: 320)
+
+        DisclosureGroup(isExpanded: $detailsExpanded) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Horizon comparison (오늘 · 7일 · 30일)
+                if d.todayWindow != nil || d.last7dWindow != nil || d.last30dWindow != nil {
+                    windowsStrip(d)
                 }
-            }
-            if !d.bySession.isEmpty {
-                sessionsCard(d.bySession)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                breakdown("모델별", symbol: "cpu", d.byModel, showVendor: true).frame(maxWidth: .infinity)
-                breakdown("봇 · 팀별", symbol: "person.3.fill", d.byBot).frame(maxWidth: .infinity)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                if !d.byTask.isEmpty { tasksCard(d.byTask).frame(maxWidth: .infinity) }
-                breakdown("용도별", symbol: "square.stack.3d.up", d.byPurpose).frame(maxWidth: .infinity)
-            }
-            if !d.byProvider.isEmpty { sideFacts(d) }
-        } else {
-            if let br = d.burnRate { burnRateCard(br, accountLabels: accountLabels, estimatedKeys: estimatedBurnKeys).id("burn") }
-            if !d.byAccount.isEmpty { accountsCard(d.byAccount, accountLabels: accountLabels).id("accounts") }
-            callsChart(d).id("charts")
-            if !d.byProvider.isEmpty { providerChartCard(d.byProvider) }
-            if !d.bySession.isEmpty { sessionsCard(d.bySession) }
-            breakdown("모델별", symbol: "cpu", d.byModel, showVendor: true)
-            breakdown("봇 · 팀별", symbol: "person.3.fill", d.byBot)
-            if !d.byTask.isEmpty { tasksCard(d.byTask) }
-            breakdown("용도별", symbol: "square.stack.3d.up", d.byPurpose)
-            sideFacts(d)
-        }
-    }
-
-    // MARK: - Warnings / Anomalies
-
-    private func anomaliesBanner(_ anomalies: [UsageAnomaly]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(anomalies) { a in
-                let tint: Color = a.isCritical ? .red : .orange
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: a.symbol)
-                        .font(.title3)
-                        .foregroundStyle(tint)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Pill(text: a.kindLabel, tint: tint)
-                            if a.subject != "fleet" {
-                                Text(a.subject).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            if let at = a.detectedAt {
-                                Text(at.shortLabel).font(.caption2).foregroundStyle(.tertiary)
-                            }
-                        }
-                        Text(a.summary).font(.subheadline.weight(.semibold))
-                        if !a.recommendedAction.isEmpty {
-                            Text(a.recommendedAction).font(.caption).foregroundStyle(.secondary)
+                if wide {
+                    HStack(alignment: .top, spacing: 12) {
+                        callsChart(d).frame(maxWidth: .infinity).id("charts")
+                        if let br = d.burnRate {
+                            burnRateCard(br, accountLabels: accountLabels, estimatedKeys: estimatedBurnKeys)
+                                .frame(maxWidth: .infinity).id("burn")
                         }
                     }
+                    HStack(alignment: .top, spacing: 12) {
+                        if !d.byProvider.isEmpty { providerChartCard(d.byProvider).frame(maxWidth: .infinity) }
+                        sideFacts(d).frame(maxWidth: .infinity)
+                    }
+                    HStack(alignment: .top, spacing: 12) {
+                        breakdown("봇 · 팀별", symbol: "person.3.fill", d.byBot).frame(maxWidth: .infinity)
+                        breakdown("용도별", symbol: "square.stack.3d.up", d.byPurpose).frame(maxWidth: .infinity)
+                    }
+                    if !d.byTask.isEmpty { tasksCard(d.byTask) }
+                } else {
+                    callsChart(d).id("charts")
+                    if let br = d.burnRate {
+                        burnRateCard(br, accountLabels: accountLabels, estimatedKeys: estimatedBurnKeys).id("burn")
+                    }
+                    if !d.byProvider.isEmpty { providerChartCard(d.byProvider) }
+                    breakdown("봇 · 팀별", symbol: "person.3.fill", d.byBot)
+                    breakdown("용도별", symbol: "square.stack.3d.up", d.byPurpose)
+                    if !d.byTask.isEmpty { tasksCard(d.byTask) }
+                    sideFacts(d)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .card(cornerRadius: 18, tint: tint)
+            }
+            .padding(.top, 12)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chart.xyaxis.line").foregroundStyle(.secondary)
+                Text("상세 추이 · 분석").font(.headline)
+                Spacer(minLength: 8)
+                if !detailsExpanded, let br = d.burnRate, br.backpressureLevel != "normal" {
+                    Pill(text: "부하 · \(br.backpressureLabel)", symbol: "exclamationmark.triangle.fill",
+                         tint: br.backpressureLevel == "critical" ? .red : .orange)
+                }
             }
         }
+        .disclosureGroupStyle(UsageDetailsDisclosureStyle())
     }
 
     // MARK: - Horizon strip (오늘 / 7일 / 30일)
@@ -330,7 +736,7 @@ struct UsageScreen: View {
             LazyVGrid(columns: cols, spacing: 10) {
                 ForEach(items, id: \.0) { id, label, w in
                     let active = period == id
-                    Button { period = id } label: {
+                    Button { withAnimation(.snappy) { period = id } } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 4) {
                                 Text(label).font(.caption.weight(.semibold)).foregroundStyle(active ? Color.accentColor : .secondary).lineLimit(1)
@@ -466,296 +872,6 @@ struct UsageScreen: View {
         return parts.isEmpty ? "현재 속도로 안정적이에요" : parts.joined(separator: " · ")
     }
 
-    // MARK: - Accounts (5h / 7d Subscription Windows + Grouped Comparison Chart)
-
-    private func accountsCard(_ accounts: [UsageAccountRow], accountLabels: [String: String]) -> some View {
-        let charted = accounts.filter { $0.fiveHour != nil || $0.sevenDay != nil }
-        return AICard(title: "구독 계정별 한도와 사용량", symbol: "person.badge.key.fill", tint: .purple) {
-            VStack(alignment: .leading, spacing: 14) {
-                if !charted.isEmpty {
-                    accountUsageComparisonChart(charted, accountLabels: accountLabels, totalCount: accounts.count)
-                }
-
-                let detailCols = Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: wide ? 2 : 1)
-                TimelineView(.periodic(from: .now, by: 60)) { ctx in
-                    LazyVGrid(columns: detailCols, spacing: 10) {
-                        ForEach(accounts) { a in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    if let v = a.matchedVendor {
-                                        AgentLogo(vendor: v, size: 18)
-                                    } else {
-                                        Image(systemName: "cpu").foregroundStyle(.secondary).frame(width: 18, height: 18)
-                                    }
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        HStack(spacing: 6) {
-                                            Text(accountLabels[a.account] ?? a.label).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                            Pill(text: a.planDisplay, tint: a.isPlanUnknown ? .secondary : .purple, shrinks: true)
-                                            if a.isBlocked {
-                                                Pill(text: "차단", tint: .red)
-                                            } else if let hr = a.headroom {
-                                                Pill(text: String(format: "여유 %.1fx", hr), tint: hr < 0.4 ? .orange : .green)
-                                            }
-                                            if a.displayWindows.contains(where: \.estimated) {
-                                                Pill(text: "추정", tint: .secondary)
-                                                    .help("실시간 한도 응답이 없어 최근 집계 사용량으로 추정한 값이에요.")
-                                            }
-                                        }
-                                        let summaryLine: String = {
-                                            var s = "\(UsageFormat.compactTokens(a.totalTokens)) tok · \(Int(a.calls))회 · 환산 \(ExtraFormat.krw(a.estKrw))"
-                                            if let reading = UsageRosterAccount.formatLastReading(a.lastReadingAt, now: ctx.date) {
-                                                s += " · \(reading)"
-                                            }
-                                            return s
-                                        }()
-                                        Text(summaryLine)
-                                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    Spacer()
-                                }
-                                if let reason = a.blockReasonLine(now: ctx.date), !a.displayWindows.contains(where: { $0.limitLine(now: ctx.date) == reason }) {
-                                    Label(reason, systemImage: "nosign")
-                                        .font(.caption.weight(.semibold)).foregroundStyle(.red)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                ForEach(Array(a.displayWindows.enumerated()), id: \.offset) { _, w in
-                                    windowBar(w.windowLabel, w, now: ctx.date)
-                                }
-                                if let b = a.budget { budgetBars(b) }
-                                if a.balance != nil || a.balanceError != nil { balanceLine(a) }
-                                if let w = a.usageWindows { periodLine(w) }
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .padding(10)
-                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                }
-            }
-        } trailing: {
-            Text("\(accounts.count)개").font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    /// Grouped horizontal bar comparison with pixel-aligned per-account labels, exact X ticks, and an 85% warning guide.
-    private func accountUsageComparisonChart(_ charted: [UsageAccountRow], accountLabels: [String: String], totalCount: Int) -> some View {
-        let labelWidth: CGFloat = barLabelWidth
-        let trailingAnnotation: CGFloat = 42
-        let ticks: [Int] = wide ? [0, 25, 50, 75, 100] : [0, 50, 100]
-
-        return VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(charted) { a in
-                    let yLabel = accountLabels[a.account] ?? a.label
-                    let summary = [
-                        a.fiveHour.map { "\($0.windowLabel) \($0.roundedPercent)%" },
-                        a.sevenDay.map { "\($0.windowLabel) \($0.roundedPercent)%" },
-                    ].compactMap { $0 }.joined(separator: ", ")
-                    HStack(alignment: .center, spacing: 10) {
-                        Text(yLabel)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(width: labelWidth, alignment: .trailing)
-                        VStack(alignment: .leading, spacing: 5) {
-                            if let f = a.fiveHour {
-                                accountBarLine(percent: f.usedPercent, tint: Color.accentColor, trailingSpace: trailingAnnotation, estimated: f.estimated)
-                            }
-                            if let s = a.sevenDay {
-                                accountBarLine(percent: s.usedPercent, tint: Color.purple.opacity(0.85), trailingSpace: trailingAnnotation, estimated: s.estimated)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(yLabel)
-                    .accessibilityValue(summary)
-                }
-            }
-            .padding(.vertical, 4)
-            .background {
-                HStack(spacing: 10) {
-                    Color.clear.frame(width: labelWidth)
-                    GeometryReader { g in
-                        let barW = max(1, g.size.width - trailingAnnotation)
-                        ZStack(alignment: .leading) {
-                            ForEach(ticks, id: \.self) { t in
-                                Path { p in
-                                    let x = barW * CGFloat(t) / 100.0
-                                    p.move(to: CGPoint(x: x, y: 0))
-                                    p.addLine(to: CGPoint(x: x, y: g.size.height))
-                                }
-                                .stroke(Color.primary.opacity(0.1), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-                            }
-                            Path { p in
-                                let x = barW * 0.85
-                                p.move(to: CGPoint(x: x, y: 0))
-                                p.addLine(to: CGPoint(x: x, y: g.size.height))
-                            }
-                            .stroke(Color.orange.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        }
-                    }
-                }
-            }
-
-            // X-axis tick labels mathematically anchored to the exact same bar width as the gridlines.
-            HStack(spacing: 10) {
-                Color.clear.frame(width: labelWidth)
-                GeometryReader { g in
-                    let barW = max(1, g.size.width - trailingAnnotation)
-                    ZStack(alignment: .leading) {
-                        ForEach(ticks, id: \.self) { t in
-                            let x = barW * CGFloat(t) / 100.0
-                            Text("\(t)%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
-                                .position(x: t == 0 ? 10 : (t == 100 ? barW - 14 : x), y: 7)
-                        }
-                    }
-                }
-                .frame(height: 14)
-            }
-
-            // Legend
-            HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    Circle().fill(Color.accentColor).frame(width: 7, height: 7)
-                    Text("5시간")
-                }
-                HStack(spacing: 4) {
-                    Circle().fill(Color.purple.opacity(0.85)).frame(width: 7, height: 7)
-                    Text(longWindowLegend(charted))
-                }
-                HStack(spacing: 4) {
-                    Rectangle().fill(Color.orange.opacity(0.85)).frame(width: 10, height: 1.5)
-                    Text("85% 주의선")
-                }
-                Spacer()
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-
-            if charted.contains(where: { $0.fiveHour?.estimated == true || $0.sevenDay?.estimated == true }) {
-                Text("추정(~) 표시는 실측 한도 API를 읽을 수 없을 때 집계된 사용량에서 계산한 값이에요.")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            if charted.count < totalCount {
-                Text("한도 창이 보고되는 구독 계정 \(charted.count)개를 표시해요 (전체 \(totalCount)개)")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    /// Legend for the second bar: server labels of the long windows ("주간", "30일"), never a hard-coded 7일.
-    private func longWindowLegend(_ charted: [UsageAccountRow]) -> String {
-        var seen: [String] = []
-        for l in charted.compactMap({ $0.sevenDay?.windowLabel }) where !seen.contains(l) { seen.append(l) }
-        return seen.isEmpty ? "긴 창" : seen.joined(separator: "·")
-    }
-
-    private func accountBarLine(percent: Double, tint: Color, trailingSpace: CGFloat, estimated: Bool = false) -> some View {
-        let clamped = min(100, max(0, percent))
-        return GeometryReader { g in
-            let barW = max(1, g.size.width - trailingSpace)
-            let fillW = clamped > 0 ? max(4, barW * clamped / 100.0) : 3
-            HStack(spacing: 5) {
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(tint.opacity(clamped > 0 ? 1.0 : 0.35))
-                    .frame(width: fillW, height: 10)
-                Text(estimated ? "~\(Int(clamped.rounded()))%" : "\(Int(clamped.rounded()))%")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                Spacer(minLength: 0)
-            }
-        }
-        .frame(height: 14)
-    }
-
-    /// API vendor budget (DeepSeek, Kimi): today and this month against the caps in policy/models.yaml.
-    private func budgetBars(_ b: UsageAccountBudget) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            budgetBar("오늘", pct: b.dailyPct, used: b.usedTodayKrw, cap: b.dailyKrw, remaining: b.remainingTodayKrw)
-            budgetBar("이번 달", pct: b.monthlyPct, used: b.usedMonthKrw, cap: b.monthlyKrw, remaining: b.remainingMonthKrw)
-        }
-    }
-
-    private func budgetBar(_ label: String, pct: Double, used: Double, cap: Double, remaining: Double) -> some View {
-        let safePct = pct.isFinite ? max(0, pct) : 0
-        let tint: Color = safePct >= 100 ? .red : safePct >= 90 ? .orange : .green
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(label).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).frame(width: 40, alignment: .leading)
-                AIShareBar(ratio: min(1, max(0, safePct / 100.0)), tint: tint)
-                Text("\(Int(min(9999, safePct).rounded()))%")
-                    .font(.caption2.bold().monospacedDigit()).lineLimit(1).foregroundStyle(tint).frame(minWidth: 40, alignment: .trailing)
-            }
-            Text("\(ExtraFormat.krw(used)) / 예산 \(ExtraFormat.krw(cap)) · 남은 \(ExtraFormat.krw(remaining))")
-                .font(.caption2).monospacedDigit().foregroundStyle(.tertiary)
-                .padding(.leading, 46)
-        }
-    }
-
-    /// Prepaid balance left at the provider (DeepSeek).
-    private func balanceLine(_ a: UsageAccountRow) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "wallet.pass").font(.caption2).foregroundStyle(.secondary)
-            if let bal = a.balance {
-                Text(bal.remainingLabel).font(.caption2.weight(.semibold)).monospacedDigit()
-                if let g = bal.granted, g > 0 {
-                    Text("(무료 지급 \(UsageAccountBalance.money(g, bal.currency)) 포함)").font(.caption2).foregroundStyle(.secondary)
-                }
-                if let at = bal.fetchedAt {
-                    Text("· \(at.shortLabel) 기준").font(.caption2).foregroundStyle(.tertiary)
-                }
-            } else if let err = a.balanceError {
-                Text("잔액 확인 안 됨 · \(err)").font(.caption2).foregroundStyle(.orange)
-            }
-        }
-    }
-
-    /// Spend over today / 7 days / 30 days (OpenCode).
-    private func periodLine(_ w: UsageAccountPeriods) -> some View {
-        func cell(_ label: String, _ p: UsageAccountPeriod) -> String {
-            let cost = p.costUsd > 0 ? String(format: "$%.2f", p.costUsd) : ExtraFormat.krw(p.estKrw)
-            return "\(label) \(cost) · \(UsageFormat.compactTokens(p.totalTokens)) tok"
-        }
-        return Text([cell("오늘", w.today), cell("7일", w.last7d), cell("30일", w.last30d)].joined(separator: "  |  "))
-            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func windowBar(_ label: String, _ w: UsageAccountWindow, now: Date) -> some View {
-        let tint = UsageChipLevel.from(usedPercent: w.safeUsedPercent, isBlocked: w.alert == "blocked", alert: w.alert).barTint
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text(label).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).frame(width: 34, alignment: .leading)
-                AIShareBar(ratio: w.safeUsedPercent / 100.0, tint: tint)
-                Text(w.estimated ? "~\(w.roundedPercent)%" : "\(w.roundedPercent)%")
-                    .font(.caption2.bold().monospacedDigit()).lineLimit(1).foregroundStyle(tint).frame(minWidth: 40, alignment: .trailing)
-            }
-            HStack(spacing: 6) {
-                if w.estimated {
-                    Text("집계 기준 추정 ·")
-                        .foregroundStyle(.tertiary)
-                }
-                if let eta = w.etaFull {
-                    Text("한도 예상 \(UsageFormat.etaLabel(to: eta)) ·").foregroundStyle(.orange)
-                } else if let eta = w.etaThreshold {
-                    Text("85% 예상 \(UsageFormat.etaLabel(to: eta)) ·").foregroundStyle(.orange)
-                }
-                Text(w.limitLine(now: now)).foregroundStyle(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.caption2)
-            .padding(.leading, 40)
-        }
-    }
-
     // MARK: - Swift Charts: Time Series + Provider Breakdown
 
     private func callsChart(_ d: UsageReport) -> some View {
@@ -781,20 +897,6 @@ struct UsageScreen: View {
                 .frame(height: wide ? 220 : 180)
             }
         }
-    }
-
-    private func accountComparisonBar(percent: Double, color: Color) -> some View {
-        let ratio = max(0, min(1, percent / 100))
-        return GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color.secondary.opacity(0.12))
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(color)
-                    .frame(width: min(geo.size.width, max(ratio > 0 ? 4 : 0, geo.size.width * ratio)))
-            }
-        }
-        .frame(height: 11)
     }
 
     private func providerChartCard(_ providers: [UsageProviderRow]) -> some View {
@@ -947,12 +1049,6 @@ struct UsageScreen: View {
 
     // MARK: - Helpers
 
-    private func cacheTokenDetail(_ d: UsageReport) -> String {
-        var parts = ["입 \(UsageFormat.compactTokens(d.inputTokens)) · 출 \(UsageFormat.compactTokens(d.outputTokens))"]
-        if let chr = d.cacheHitRate { parts.append("캐시 \(Int((chr * 100).rounded()))%") }
-        return parts.joined(separator: " · ")
-    }
-
     private func costTileDetail(_ d: UsageReport) -> String {
         if d.costKrw > 0 {
             if let b = d.budget { return "예산 \(ExtraFormat.krw(b)) 중 \(AIFormat.percent(d.costKrw / max(b, 1)))" }
@@ -1036,48 +1132,90 @@ struct UsageScreen: View {
     }
 }
 
-/// Dev sessions ranked by token consumption; tapping a row jumps straight to that Dev session.
+/// Full-width, unindented disclosure: a tappable header row with a rotating chevron, then the content.
+/// Same look on macOS and iOS (the platform default indents content on macOS and hides the tap target on iOS).
+private struct UsageDetailsDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy) { configuration.isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    configuration.label
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .glassCard(cornerRadius: 16, interactive: true)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(configuration.isExpanded ? "펼침" : "접힘")
+
+            if configuration.isExpanded {
+                configuration.content
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+/// 상위 세션: Dev sessions ranked by token consumption with proportional bars and tabular token / cost columns;
+/// tapping a row jumps straight to that Dev session.
 private struct UsageSessionsCard: View {
     var sessions: [UsageSessionRow]
     var hostLabel: (String) -> String = { $0 }
     var onOpen: (String) -> Void
     @State private var showAll = false
+    @ScaledMetric(relativeTo: .subheadline) private var tokenColumnWidth: CGFloat = 60
+    @ScaledMetric(relativeTo: .subheadline) private var costColumnWidth: CGFloat = 80
 
     var body: some View {
         let sorted = sessions.sorted { ($0.totalTokens, $0.estKrw) > ($1.totalTokens, $1.estKrw) }
         let top = max(sorted.first?.totalTokens ?? 1, 1)
-        AICard(title: "개발 세션별 사용량", symbol: "chevron.left.forwardslash.chevron.right", tint: .teal) {
-            VStack(alignment: .leading, spacing: 10) {
+        AICard(title: "상위 세션", symbol: "chevron.left.forwardslash.chevron.right", tint: .teal) {
+            VStack(alignment: .leading, spacing: 12) {
                 ForEach(showAll ? sorted : Array(sorted.prefix(6))) { s in
                     Button { onOpen(s.sessionId) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                if let v = s.matchedVendor {
-                                    AgentLogo(vendor: v, size: 18)
-                                } else {
-                                    Image(systemName: "cpu")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(s.displayTitle).font(.subheadline.weight(.medium)).lineLimit(1)
-                                    HStack(spacing: 5) {
-                                        if let h = s.host { Pill(text: hostLabel(h), tint: h == "server" ? .indigo : .teal) }
-                                        if let repo = s.repoName, !repo.isEmpty { Text(repo).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                                        if let bot = s.botName, !bot.isEmpty { Pill(text: bot, tint: .purple) }
-                                        if s.worktree { Pill(text: "워크트리", tint: .secondary) }
-                                    }
-                                }
-                                Spacer(minLength: 6)
-                                VStack(alignment: .trailing, spacing: 1) {
-                                    Text(UsageFormat.compactTokens(s.totalTokens)).font(.subheadline.weight(.semibold)).monospacedDigit()
-                                    Text("\(s.turns)턴 · \(ExtraFormat.krw(s.estKrw))").font(.caption2).monospacedDigit()
-                                        .foregroundStyle(s.failures > 0 ? .orange : .secondary)
-                                }
-                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        HStack(alignment: .center, spacing: 10) {
+                            if let v = s.matchedVendor {
+                                AgentLogo(vendor: v, size: 18)
+                            } else {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
                             }
-                            AIShareBar(ratio: s.totalTokens / top, tint: s.matchedVendor?.tint ?? .secondary)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(s.displayTitle).font(.subheadline.weight(.medium)).lineLimit(1)
+                                HStack(spacing: 5) {
+                                    if let h = s.host { Pill(text: hostLabel(h), tint: h == "server" ? .indigo : .teal) }
+                                    if let repo = s.repoName, !repo.isEmpty { Text(repo).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                                    if let bot = s.botName, !bot.isEmpty { Pill(text: bot, tint: .purple) }
+                                    if s.worktree { Pill(text: "워크트리", tint: .secondary) }
+                                }
+                                AIShareBar(ratio: s.totalTokens / top, tint: s.matchedVendor?.tint ?? .secondary)
+                            }
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(UsageFormat.compactTokens(s.totalTokens)).font(.subheadline.weight(.semibold)).monospacedDigit()
+                                Text("\(s.turns)턴").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                            }
+                            .lineLimit(1)
+                            .frame(width: tokenColumnWidth, alignment: .trailing)
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(ExtraFormat.krw(s.estKrw)).font(.caption.weight(.medium)).monospacedDigit()
+                                Text(s.failures > 0 ? "실패 \(s.failures)" : "환산")
+                                    .font(.caption2).foregroundStyle(s.failures > 0 ? .orange : .secondary)
+                            }
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .frame(width: costColumnWidth, alignment: .trailing)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                         }
                         .contentShape(.rect)
                     }
@@ -1095,13 +1233,15 @@ private struct UsageSessionsCard: View {
     }
 }
 
-/// Top 6 rows of one breakdown with a share bar; "모두 보기" shows the rest.
+/// Top 6 rows of one breakdown with a proportional bar and tabular token / cost columns; "모두 보기" shows the rest.
 private struct UsageBreakdown: View {
     var title: String
     var symbol: String
     var rows: [UsageBreakdownRow]
     var showVendor: Bool
     @State private var all = false
+    @ScaledMetric(relativeTo: .subheadline) private var tokenColumnWidth: CGFloat = 60
+    @ScaledMetric(relativeTo: .subheadline) private var costColumnWidth: CGFloat = 80
 
     var body: some View {
         let sorted = rows.sorted { ($0.totalTokens, $0.calls, $0.est) > ($1.totalTokens, $1.calls, $1.est) }
@@ -1113,23 +1253,31 @@ private struct UsageBreakdown: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(all ? sorted : Array(sorted.prefix(6))) { r in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 8) {
-                            if showVendor { vendorMark(r) }
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(r.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                                if let detail = r.detail { Text(detail).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1) }
-                            }
-                            Spacer(minLength: 6)
-                            VStack(alignment: .trailing, spacing: 1) {
-                                Text(r.totalTokens > 0 ? "\(UsageFormat.compactTokens(r.totalTokens)) · \(Int(r.calls).formatted())회" : "\(Int(r.calls).formatted())회")
-                                    .font(.subheadline.weight(.semibold)).monospacedDigit()
-                                Text(costLine(r)).font(.caption).monospacedDigit().foregroundStyle(r.failures > 0 ? .orange : .secondary)
-                            }
+                    let ratio = useTokens ? (r.totalTokens / top) : (r.calls / top)
+                    HStack(alignment: .center, spacing: 10) {
+                        if showVendor { vendorMark(r) }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(r.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            if let detail = r.detail { Text(detail).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1) }
+                            AIShareBar(ratio: ratio, tint: r.failures > 0 ? .orange : .accentColor)
                         }
-                        let ratio = useTokens ? (r.totalTokens / top) : (r.calls / top)
-                        AIShareBar(ratio: ratio, tint: r.failures > 0 ? .orange : .accentColor)
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(r.totalTokens > 0 ? UsageFormat.compactTokens(r.totalTokens) : "—")
+                                .font(.subheadline.weight(.semibold)).monospacedDigit()
+                            Text("\(Int(r.calls).formatted())회").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .frame(width: tokenColumnWidth, alignment: .trailing)
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(costValue(r)).font(.caption.weight(.medium)).monospacedDigit()
+                            Text(costCaption(r)).font(.caption2).monospacedDigit()
+                                .foregroundStyle(r.failures > 0 ? .orange : .secondary)
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(width: costColumnWidth, alignment: .trailing)
                     }
+                    .help(costLine(r))
                 }
             }
         } trailing: {
@@ -1142,6 +1290,21 @@ private struct UsageBreakdown: View {
         }
     }
 
+    private func costValue(_ r: UsageBreakdownRow) -> String {
+        if r.cost > 0 { return ExtraFormat.krw(r.cost) }
+        if r.est > 0 { return ExtraFormat.krw(r.est) }
+        if r.subscription { return "구독" }
+        return "₩0"
+    }
+
+    private func costCaption(_ r: UsageBreakdownRow) -> String {
+        if r.failures > 0 { return "실패 \(Int(r.failures))" }
+        if r.cost > 0 { return "API" }
+        if r.est > 0 { return "구독 환산" }
+        return " "
+    }
+
+    /// Full cost sentence, kept as the row tooltip.
     private func costLine(_ r: UsageBreakdownRow) -> String {
         var parts: [String] = []
         if r.failures > 0 { parts.append("실패 \(Int(r.failures))") }

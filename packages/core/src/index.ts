@@ -4,6 +4,21 @@
 
 // Core types & model catalog
 export * from './dev-studio/types.js';
+export {
+  MODEL_CATALOG_TTL_MS,
+  DEFAULT_MODEL_PROBE_TIMEOUT_MS,
+  formatModelDisplayName,
+  parseAgyModelsOutput,
+  parseOpenCodeModelsOutput,
+  isCommandAvailable,
+  getLiveModelCatalog,
+  resetLiveModelCatalog,
+  refreshLiveModelCatalog,
+  type LiveModelSourceStatus,
+  type LiveModelCatalogSnapshot,
+  type ModelProbeExecFile,
+  type RefreshLiveModelCatalogOpts,
+} from './dev-studio/model-catalog.js';
 export * from './dev-studio/external-hooks.js';
 
 // Core services, hub, remote & devnode server

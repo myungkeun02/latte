@@ -20,12 +20,54 @@ public struct DevTree: Sendable {
         public var collapsed: Bool
         /// Something below this row works or waits for the owner (shown on a collapsed parent).
         public var activeBelow: Bool
+        /// Exact count of working or waiting descendants under this node.
+        public var activeBelowCount: Int
+        /// Exact count of descendants currently running, waiting on background work, or rate-limited.
+        public var workingBelowCount: Int
         /// The parent id when the parent is not in this list (another folder, archived, not loaded).
         public var detachedParent: String?
+        /// True when this row is the last sibling under its parent (used to render `└` vs `├` tree rails).
+        public var isLastSibling: Bool
+        /// For each ancestor depth (0..<max(0, depth - 1)), whether a vertical continuation rail (`│`) should be drawn.
+        public var ancestorHasNext: [Bool]
         public var id: String { session.id }
+
+        /// True when this session itself is working-like or any descendant under it is working-like.
+        public var isEffectivelyWorking: Bool { session.isWorkingLike || workingBelowCount > 0 }
+
+        /// True when this row represents a subsession (nested under a parent or pointing to a detached parent).
+        public var isSubsession: Bool { depth > 0 || detachedParent != nil }
+
+        public init(
+            session: DevSession,
+            depth: Int,
+            childCount: Int,
+            collapsed: Bool,
+            activeBelow: Bool,
+            activeBelowCount: Int = 0,
+            workingBelowCount: Int = 0,
+            detachedParent: String? = nil,
+            isLastSibling: Bool = true,
+            ancestorHasNext: [Bool] = []
+        ) {
+            self.session = session
+            self.depth = depth
+            self.childCount = childCount
+            self.collapsed = collapsed
+            self.activeBelow = activeBelow
+            self.activeBelowCount = activeBelowCount
+            self.workingBelowCount = workingBelowCount
+            self.detachedParent = detachedParent
+            self.isLastSibling = isLastSibling
+            self.ancestorHasNext = ancestorHasNext
+        }
     }
 
     public let roots: [Node]
+
+    public init(roots: [Node]) {
+        self.roots = roots
+    }
 
     public init(_ sessions: [DevSession]) {
         var byId: [String: DevSession] = [:]
@@ -54,17 +96,67 @@ public struct DevTree: Sendable {
         self.roots = roots.sorted { $0.latest > $1.latest }
     }
 
+    /// Builds the full tree of `sessions`, keeping ONLY root trees where the root OR any descendant is working
+    /// (`isWorkingLike`), sorted by latest subtree activity.
+    public static func workingTrees(in sessions: [DevSession], now: Date = .now) -> DevTree {
+        let full = DevTree(sessions)
+        let kept = full.roots.filter { Self.hasWorking($0, now: now) }
+        return DevTree(roots: kept)
+    }
+
+    /// Every session ID present in this tree (roots and all descendants), so lower sections can exclude whole trees
+    /// without splitting a parent from its subsessions.
+    public var allSessionIds: Set<String> {
+        var ids = Set<String>()
+        func collect(_ n: Node) {
+            ids.insert(n.id)
+            for c in n.children { collect(c) }
+        }
+        for r in roots { collect(r) }
+        return ids
+    }
+
+    /// IDs of every node in this tree that has at least one child (useful for default-collapsing working trees).
+    public var parentIds: Set<String> {
+        var ids = Set<String>()
+        func collect(_ n: Node) {
+            if !n.children.isEmpty { ids.insert(n.id) }
+            for c in n.children { collect(c) }
+        }
+        for r in roots { collect(r) }
+        return ids
+    }
+
     /// The visible lines, depth first; a collapsed session hides everything below it.
-    public func rows(collapsed: Set<String> = []) -> [Row] {
+    public func rows(collapsed: Set<String> = [], now: Date = .now) -> [Row] {
         var out: [Row] = []
-        func walk(_ n: Node, depth: Int, isRoot: Bool) {
+        func walk(_ n: Node, depth: Int, isRoot: Bool, isLast: Bool, ancestorHasNext: [Bool]) {
             let folded = collapsed.contains(n.id) && !n.children.isEmpty
             let detached = isRoot && n.session.parentId != nil && n.session.parentId != n.id && !contains(n.session.parentId!)
-            out.append(Row(session: n.session, depth: depth, childCount: n.children.count, collapsed: folded,
-                           activeBelow: n.children.contains(where: Self.active), detachedParent: detached ? n.session.parentId : nil))
-            if !folded { for c in n.children { walk(c, depth: depth + 1, isRoot: false) } }
+            let activeCount = n.children.reduce(0) { $0 + Self.countActive($1, now: now) }
+            let workingCount = n.children.reduce(0) { $0 + Self.countWorking($1, now: now) }
+            out.append(Row(
+                session: n.session,
+                depth: depth,
+                childCount: n.children.count,
+                collapsed: folded,
+                activeBelow: activeCount > 0,
+                activeBelowCount: activeCount,
+                workingBelowCount: workingCount,
+                detachedParent: detached ? n.session.parentId : nil,
+                isLastSibling: isLast,
+                ancestorHasNext: ancestorHasNext
+            ))
+            if !folded {
+                let nextAncestors = depth > 0 ? (ancestorHasNext + [!isLast]) : ancestorHasNext
+                for (idx, c) in n.children.enumerated() {
+                    walk(c, depth: depth + 1, isRoot: false, isLast: idx == n.children.count - 1, ancestorHasNext: nextAncestors)
+                }
+            }
         }
-        for r in roots { walk(r, depth: 0, isRoot: true) }
+        for (idx, r) in roots.enumerated() {
+            walk(r, depth: 0, isRoot: true, isLast: idx == roots.count - 1, ancestorHasNext: [])
+        }
         return out
     }
 
@@ -74,7 +166,19 @@ public struct DevTree: Sendable {
 
     static func size(_ n: Node) -> Int { 1 + n.children.reduce(0) { $0 + size($1) } }
     static func find(_ id: String, in n: Node) -> Bool { n.id == id || n.children.contains { find(id, in: $0) } }
-    static func active(_ n: Node) -> Bool { n.session.isRunning || n.session.waiting != nil || n.children.contains(where: active) }
+    static func active(_ n: Node) -> Bool { countActive(n, now: .now) > 0 }
+    static func isActiveNode(_ s: DevSession, now: Date) -> Bool {
+        s.isWorkingLike(now: now) || s.waiting != nil || s.openAskCount > 0 || s.phase(now: now) == .needsYou
+    }
+    static func countActive(_ n: Node, now: Date) -> Int {
+        (isActiveNode(n.session, now: now) ? 1 : 0) + n.children.reduce(0) { $0 + countActive($1, now: now) }
+    }
+    static func countWorking(_ n: Node, now: Date) -> Int {
+        (n.session.isWorkingLike(now: now) ? 1 : 0) + n.children.reduce(0) { $0 + countWorking($1, now: now) }
+    }
+    static func hasWorking(_ n: Node, now: Date) -> Bool {
+        n.session.isWorkingLike(now: now) || n.children.contains { hasWorking($0, now: now) }
+    }
 }
 
 extension DevOrg {

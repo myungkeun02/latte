@@ -514,6 +514,15 @@ public struct DevSession: Decodable, Sendable, Hashable, Identifiable {
         return 0
     }
 
+    /// True when the session is actively working, waiting on background work, or rate-limited (rolled up in "작업 중" trees).
+    public func isWorkingLike(now: Date = .now) -> Bool {
+        let p = phase(now: now)
+        return p == .working || p == .waitingOnWork || p == .rateLimited || isActivelyBusy(now: now)
+    }
+
+    /// Convenience property evaluating `isWorkingLike(now: .now)`.
+    public var isWorkingLike: Bool { isWorkingLike(now: .now) }
+
     /// What the session is doing now, in one word for the list and the session screen.
     public func phase(now: Date = .now) -> DevPhase {
         if waiting != nil || openAskCount > 0 || collab?.status == "needs_owner" { return .needsYou }

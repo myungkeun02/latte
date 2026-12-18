@@ -933,4 +933,52 @@ describe('@ax-devstudio/daemon', () => {
     expect(closeFrame).toBeDefined();
     expect(closeFrame?.httpStatus).toBe(401);
   });
+
+  it('supports dynamic live model catalog endpoints (`views/models?fresh=1`, `views/devstudio?fresh=1`, `POST views/devstudio/refreshModels`)', async () => {
+    const { baseUrl, localToken } = await startTestDaemon();
+    const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
+
+    const caps = await fetch(`${baseUrl}/m/v1/app/capabilities`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; actions: Record<string, string[]> }>,
+    );
+    expect(caps.ok).toBe(true);
+    expect(caps.actions.devstudio).toContain('refreshModels');
+
+    const modelsView = await fetch(`${baseUrl}/m/v1/app/views/models`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { models: Array<{ id: string }>; updatedAt: string; dynamic: boolean } }>,
+    );
+    expect(modelsView.ok).toBe(true);
+    expect(modelsView.data.dynamic).toBe(true);
+    expect(typeof modelsView.data.updatedAt).toBe('string');
+    expect(modelsView.data.models.length).toBeGreaterThan(0);
+
+    const freshModels = await fetch(`${baseUrl}/m/v1/app/views/models?fresh=1`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { models: Array<{ id: string }>; updatedAt: string; dynamic: boolean } }>,
+    );
+    expect(freshModels.ok).toBe(true);
+    expect(freshModels.data.dynamic).toBe(true);
+    expect(typeof freshModels.data.updatedAt).toBe('string');
+    expect(freshModels.data.models.length).toBeGreaterThan(0);
+
+    const refreshedAct = await fetch(`${baseUrl}/m/v1/app/views/devstudio/refreshModels`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { ok: boolean; models: Array<{ id: string }>; updatedAt: string } }>,
+    );
+    expect(refreshedAct.ok).toBe(true);
+    expect(refreshedAct.data.ok).toBe(true);
+    expect(typeof refreshedAct.data.updatedAt).toBe('string');
+    expect(refreshedAct.data.models.length).toBeGreaterThan(0);
+
+    const freshStudio = await fetch(`${baseUrl}/m/v1/app/views/devstudio?fresh=1`, { headers }).then(
+      (r) => r.json() as Promise<{ ok: boolean; data: { models: Array<{ id: string }>; updatedAt: string } }>,
+    );
+    expect(freshStudio.ok).toBe(true);
+    expect(typeof freshStudio.data.updatedAt).toBe('string');
+    expect(freshStudio.data.models.length).toBeGreaterThan(0);
+    expect(freshStudio.data.models.some((m) => m.id === 'claude:haiku')).toBe(true);
+    expect(freshStudio.data.models.some((m) => m.id === 'agy:gemini-4-neon-high')).toBe(true);
+  }, 20_000);
 });

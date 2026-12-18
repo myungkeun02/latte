@@ -16,8 +16,10 @@ import {
   DEV_ACTIONS,
   defaultReviewerFor,
   devModels,
+  getLiveModelCatalog,
   isAllowedRepoPath,
   MODEL_ACCOUNTS,
+  refreshLiveModelCatalog,
   type DevHub,
   type DevSessionDetail,
   type DevTool,
@@ -99,24 +101,31 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
   return {
     name: 'devstudio',
     version: 2,
-    actions: [...DEV_ACTIONS, 'attention', 'pingHosts', 'projectSave', 'projectDelete', 'projectSetMain', 'cleanupChildren'],
+    actions: [...DEV_ACTIONS, 'attention', 'pingHosts', 'projectSave', 'projectDelete', 'projectSetMain', 'cleanupChildren', 'refreshModels'],
     async read(q) {
+      let refreshedAt: string | undefined;
+      if (q.get('fresh') === '1') {
+        const snapshot = await refreshLiveModelCatalog({ userHome, force: true });
+        refreshedAt = snapshot.updatedAt;
+      }
+      const updatedAtField = refreshedAt ? { updatedAt: refreshedAt } : {};
+
       if (q.get('attention') === '1') {
         return (await hub.attention({ ...(q.get('host') ? { host: q.get('host')! } : {}) })) as unknown as Record<string, unknown>;
       }
       const asksQuery = q.get('asks');
       if (asksQuery === '1' || asksQuery === 'open') {
         const asks = await hub.asks({ ...(q.get('host') ? { host: q.get('host')! } : {}) });
-        return { asks, models: getModels() };
+        return { asks, models: getModels(), ...updatedAtField };
       }
       if (q.get('fanouts') === '1') {
         const fanouts = await hub.fanouts();
-        return { fanouts, models: getModels() };
+        return { fanouts, models: getModels(), ...updatedAtField };
       }
       const fanoutId = q.get('fanout')?.trim();
       if (fanoutId) {
         const cmp = await hub.fanoutCompare(fanoutId);
-        return { ...cmp, models: getModels() };
+        return { ...cmp, models: getModels(), ...updatedAtField };
       }
       const diffId = q.get('diff')?.trim();
       if (diffId) return (await hub.diff(diffId)) as unknown as Record<string, unknown>;
@@ -137,7 +146,7 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
           ...(limit !== undefined ? { limit } : {}),
         });
         if (!session) throw new DaemonHttpError(404, 'not_found', '하위 에이전트를 찾지 못했어요.');
-        return { session: capDetailTools(session), models: getModels() };
+        return { session: capDetailTools(session), models: getModels(), ...updatedAtField };
       }
       if (sessionId) {
         const before = intParam(q, 'before');
@@ -153,6 +162,7 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
           session: capDetailTools(session),
           models: getModels(),
           suggestedReviewer: defaultReviewerFor(session.model).id,
+          ...updatedAtField,
         };
       }
 
@@ -171,9 +181,13 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
         ...(q.get('headless') === '1' ? { headless: true } : {}),
         ...(q.get('all') === '1' ? { hidden: true } : {}),
       });
-      return { ...list, models: getModels() };
+      return { ...list, models: getModels(), ...updatedAtField };
     },
     async act(action, body) {
+      if (action === 'refreshModels') {
+        const snapshot = await refreshLiveModelCatalog({ userHome, force: true });
+        return { ok: true, models: getModels(), updatedAt: snapshot.updatedAt, sources: snapshot.sources };
+      }
       return { ok: true, ...(await hub.act(action, body)) };
     },
   };
@@ -360,18 +374,26 @@ export function createModelsView(hub: DevHub, userHome = os.homedir()): DaemonVi
   return {
     name: 'models',
     version: 1,
-    async read() {
+    async read(q) {
+      let snapshot = getLiveModelCatalog();
+      if (q.get('fresh') === '1') {
+        snapshot = await refreshLiveModelCatalog({ userHome, force: true });
+      }
       const codexEnabled = typeof hub.isCodexEnabled === 'function' ? hub.isCodexEnabled() : undefined;
       const codexModel = typeof hub.codexConfiguredModel === 'function' ? hub.codexConfiguredModel() : undefined;
       const models = devModels(userHome, {
         ...(codexEnabled !== undefined ? { codexEnabled } : {}),
         ...(codexModel !== undefined ? { codexModel } : {}),
       });
+      const nowIso = new Date().toISOString();
       return {
         models,
         accounts: MODEL_ACCOUNTS,
         purposeLabels: {},
-        generatedAt: new Date().toISOString(),
+        updatedAt: snapshot?.updatedAt ?? nowIso,
+        dynamic: true,
+        ...(snapshot ? { sources: snapshot.sources } : {}),
+        generatedAt: nowIso,
       };
     },
   };

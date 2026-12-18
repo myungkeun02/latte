@@ -6,6 +6,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { installedOptionalAcpVendors } from './agents/acp-registry.js';
+import { formatModelDisplayName, getLiveModelCatalog } from './model-catalog.js';
 import { codexHomeDir } from '../llm/codex-auth.js';
 
 /** ACP-speaking coding CLIs registered in `src/dev-studio/agents/acp-registry.ts`. */
@@ -28,20 +29,43 @@ export interface DevModelOption {
 export const DEV_MODELS: readonly DevModelOption[] = [
   { id: 'claude:opus', label: 'Claude Opus 5.5', vendor: 'claude', model: 'claude-opus-5-5', summary: '깊은 설계 · 복잡한 구현 · 정밀 검토' },
   { id: 'claude:sonnet', label: 'Claude Sonnet 5.5', vendor: 'claude', model: 'claude-sonnet-5-5', summary: '빠른 구현 · 리팩터링 · 일반 작업' },
+  { id: 'claude:haiku', label: 'Claude Haiku 5.5', vendor: 'claude', model: 'claude-haiku-5-5', summary: '초고속 응답 · 간단한 수정 · 경량 작업' },
   { id: 'agy:gemini-4-neon-high', label: 'Gemini 4 Neon High (agy)', vendor: 'agy', model: 'gemini-4-neon-high', summary: '교차 검토 · 넓은 맥락 분석 · 구현' },
+  { id: 'agy:gemini-4-neon-xhigh', label: 'Gemini 4 Neon XHigh (agy)', vendor: 'agy', model: 'gemini-4-neon-xhigh', summary: '최고 수준 추론 · 복잡한 아키텍처 설계' },
   { id: 'agy:gemini-4-neon-medium', label: 'Gemini 4 Neon Med (agy)', vendor: 'agy', model: 'gemini-4-neon-medium', summary: '빠른 분석 · 수정 · 교차 검토' },
-  { id: 'agy:claude-opus-5-5-high', label: 'Claude Opus High (agy)', vendor: 'agy', model: 'claude-opus-5-5-high', summary: 'agy 경유 Claude Opus 고성능 실행' },
+  { id: 'agy:gemini-4-carbon-high', label: 'Gemini 4 Carbon High (agy)', vendor: 'agy', model: 'gemini-4-carbon-high', summary: '균형 잡힌 고성능 분석 · 구현' },
+  { id: 'agy:gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen High (agy)', vendor: 'agy', model: 'gemini-4-hydrogen-high', summary: '경량 고속 · 빠른 반복 작업' },
+  { id: 'agy:gemini-pro-orchestrator-neon', label: 'Orchestrator Neon (agy)', vendor: 'agy', model: 'gemini-pro-orchestrator-neon', summary: '멀티 에이전트 조율 · 오케스트레이션' },
+  { id: 'agy:claude-opus-5-5-high', label: 'Claude Opus 5.5 High (agy)', vendor: 'agy', model: 'claude-opus-5-5-high', summary: 'agy 경유 Claude Opus 5.5 고성능 실행' },
+  { id: 'agy:claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 High (agy)', vendor: 'agy', model: 'claude-sonnet-5-5-high', summary: 'agy 경유 Claude Sonnet 5.5 빠른 구현' },
   { id: 'codex:default', label: 'Codex (기본 모델)', vendor: 'codex', model: '', summary: 'OpenAI Codex · 구현 · 교차 검토' },
 ];
 
 /** OpenCode CLI (ACP) models exposed when `opencode` is installed on the host. */
-// Model IDs verified against `opencode models` (OpenCode v2.1.2).
+// Flagship model IDs verified against `opencode models` (`opencode-go/*`).
 export const OPENCODE_DEV_MODELS: readonly DevModelOption[] = [
   { id: 'opencode:default', label: 'OpenCode (기본 모델)', vendor: 'opencode', model: '', summary: 'OpenCode CLI · ACP 코딩 에이전트' },
+  { id: 'opencode:opencode-go/gpt-6-luna', label: 'OpenCode · GPT-6 Luna', vendor: 'opencode', model: 'opencode-go/gpt-6-luna', summary: 'OpenCode 구독 · OpenAI GPT-6 Luna 플래그십 코딩·설계' },
   { id: 'opencode:opencode-go/deepseek-v4.1-flash', label: 'OpenCode · DeepSeek V4.1 Flash', vendor: 'opencode', model: 'opencode-go/deepseek-v4.1-flash', summary: 'OpenCode 구독 · DeepSeek 최신 · 파일을 직접 읽고 고치는 코딩·전수 검토' },
-  { id: 'opencode:opencode-go/deepseek-v4-pro', label: 'OpenCode · DeepSeek V4 Pro', vendor: 'opencode', model: 'opencode-go/deepseek-v4-pro', summary: 'OpenCode 구독 · DeepSeek V4 Pro 코딩·교차 검토' },
-  { id: 'opencode:opencode-go/kimi-k3.1-pro', label: 'OpenCode · Kimi K3.1 Pro', vendor: 'opencode', model: 'opencode-go/kimi-k3.1-pro', summary: 'OpenCode 구독 · Kimi K3.1 Pro 코딩·교차 검토' },
+  { id: 'opencode:opencode-go/deepseek-v4-pro', label: 'OpenCode · DeepSeek V4 Pro', vendor: 'opencode', model: 'opencode-go/deepseek-v4-pro', summary: 'OpenCode 구독 · DeepSeek V4 Pro 고성능 추론·교차 검토' },
+  { id: 'opencode:opencode-go/kimi-k3.1-pro', label: 'OpenCode · Kimi K3.1 Pro', vendor: 'opencode', model: 'opencode-go/kimi-k3.1-pro', summary: 'OpenCode 구독 · Moonshot Kimi K3.1 Pro 코딩·교차 검토' },
+  { id: 'opencode:opencode-go/qwen4-max', label: 'OpenCode · Qwen 4 Max', vendor: 'opencode', model: 'opencode-go/qwen4-max', summary: 'OpenCode 구독 · Alibaba Qwen 4 Max 플래그십 코딩·분석' },
+  { id: 'opencode:opencode-go/glm-5.4', label: 'OpenCode · GLM 5.4', vendor: 'opencode', model: 'opencode-go/glm-5.4', summary: 'OpenCode 구독 · Zhipu GLM 5.4 최신 코딩·추론' },
+  { id: 'opencode:opencode-go/grok-4.7', label: 'OpenCode · Grok 4.7', vendor: 'opencode', model: 'opencode-go/grok-4.7', summary: 'OpenCode 구독 · xAI Grok 4.7 코딩·교차 검토' },
+  { id: 'opencode:opencode-go/minimax-m4', label: 'OpenCode · MiniMax M4', vendor: 'opencode', model: 'opencode-go/minimax-m4', summary: 'OpenCode 구독 · MiniMax M4 고속 코딩·리팩터링' },
+  { id: 'opencode:opencode-go/claude-haiku-5-5', label: 'OpenCode · Claude Haiku 5.5', vendor: 'opencode', model: 'opencode-go/claude-haiku-5-5', summary: 'OpenCode 구독 · Anthropic Claude Haiku 5.5 초고속 실행' },
 ];
+
+const CLAUDE_OPUS = DEV_MODELS.find((m) => m.id === 'claude:opus')!;
+const CLAUDE_SONNET = DEV_MODELS.find((m) => m.id === 'claude:sonnet')!;
+const CLAUDE_HAIKU = DEV_MODELS.find((m) => m.id === 'claude:haiku')!;
+const AGY_NEON_HIGH = DEV_MODELS.find((m) => m.id === 'agy:gemini-4-neon-high')!;
+const AGY_NEON_MED = DEV_MODELS.find((m) => m.id === 'agy:gemini-4-neon-medium')!;
+const CODEX_DEFAULT = DEV_MODELS.find((m) => m.id === 'codex:default')!;
+const OPENCODE_DEFAULT = OPENCODE_DEV_MODELS.find((m) => m.id === 'opencode:default')!;
+const OPENCODE_DEEPSEEK_FLASH = OPENCODE_DEV_MODELS.find((m) => m.id === 'opencode:opencode-go/deepseek-v4.1-flash')!;
+const OPENCODE_DEEPSEEK_PRO = OPENCODE_DEV_MODELS.find((m) => m.id === 'opencode:opencode-go/deepseek-v4-pro')!;
+const OPENCODE_KIMI_PRO = OPENCODE_DEV_MODELS.find((m) => m.id === 'opencode:opencode-go/kimi-k3.1-pro')!;
 
 /** Optional ACP CLI default models shown automatically when the corresponding CLI binary is installed. */
 export const ACP_CLI_DEV_MODELS: Readonly<Partial<Record<AcpVendor, readonly DevModelOption[]>>> = {
@@ -123,13 +147,14 @@ export function readCodexConfiguredModel(userHome = os.homedir(), env: NodeJS.Pr
   }
 }
 
-/** The model `codex` uses by default (`model = "…"` in ~/.codex/config.toml), read once for the default host env. */
-let codexDefaultCache: string | null | undefined;
+/** The model `codex` uses by default (`model = "…"` in ~/.codex/config.toml), freshly read on each lookup. */
 export function codexConfiguredModel(userHome = os.homedir(), env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env !== process.env || userHome !== os.homedir()) return readCodexConfiguredModel(userHome, env);
-  if (codexDefaultCache !== undefined) return codexDefaultCache;
-  codexDefaultCache = readCodexConfiguredModel(userHome, env);
-  return codexDefaultCache;
+  return readCodexConfiguredModel(userHome, env);
+}
+
+function codexLabelFor(modelName: string): string {
+  const formatted = formatModelDisplayName(modelName);
+  return formatted ? `Codex · ${formatted}` : `Codex ${modelName}`;
 }
 
 export interface DevModelsOpts {
@@ -143,24 +168,61 @@ export interface DevModelsOpts {
   codexModel?: string | null;
 }
 
-/** The model list served to apps: core models + installed ACP CLIs + configured direct API chat models. */
+/** The model list served to apps: dynamically probed live CLI models merged with curated defaults + installed ACP CLIs + configured direct API chat models. */
 export function devModels(userHome?: string, opts?: DevModelsOpts): DevModelOption[] {
-  const codexOn = opts?.codexEnabled !== false;
-  const codex = codexOn ? (opts?.codexModel !== undefined ? opts.codexModel : codexConfiguredModel(userHome)) : null;
-  const out: DevModelOption[] = DEV_MODELS
-    .filter((m) => codexOn || m.vendor !== 'codex')
-    .map((m) => (m.id === 'codex:default' && codex
-      ? { ...m, id: `codex:${codex}`, label: `Codex ${codex}`, model: codex }
-      : { ...m }));
-  const seen = new Set(out.map((m) => m.id));
+  const effectiveHome = userHome ?? os.homedir();
+  const snapshot = getLiveModelCatalog();
+  const live = snapshot && snapshot.userHome === effectiveHome ? snapshot : null;
+
+  const out: DevModelOption[] = [];
+  const seen = new Set<string>();
   const add = (list: readonly DevModelOption[] | undefined) => {
     for (const m of list ?? []) {
-      if (!seen.has(m.id)) { seen.add(m.id); out.push({ ...m }); }
+      if (!seen.has(m.id)) {
+        seen.add(m.id);
+        out.push({ ...m });
+      }
     }
   };
-  const installed = opts?.installedAcp ?? installedOptionalAcpVendors(userHome);
-  for (const v of installed) add(ACP_CLI_DEV_MODELS[v]);
+
+  // 1. Claude models (live probed or curated latest 5.5 defaults)
+  add(live?.claudeModels.length ? live.claudeModels : DEV_MODELS.filter((m) => m.vendor === 'claude'));
+
+  // 2. Antigravity (`agy`) models (live `agy models` output or curated Gemini 4 / Claude 5.5 defaults)
+  add(live?.agyModels.length ? live.agyModels : DEV_MODELS.filter((m) => m.vendor === 'agy'));
+
+  // 3. Codex (always reads ~/.codex/config.toml freshly unless explicitly overridden via opts.codexModel)
+  const codexOn = opts?.codexEnabled !== false;
+  if (codexOn) {
+    const codex = opts?.codexModel !== undefined
+      ? opts.codexModel
+      : (readCodexConfiguredModel(effectiveHome) ?? live?.codexModel ?? null);
+    if (codex) {
+      add([{
+        ...CODEX_DEFAULT,
+        id: `codex:${codex}`,
+        label: codexLabelFor(codex),
+        model: codex,
+      }]);
+    } else {
+      add([CODEX_DEFAULT]);
+    }
+  }
+
+  // 4. Installed optional ACP CLIs (`opencode`, `gemini`, `kimi`, `grok`, `cursor`, `copilot`, `qwen`)
+  const installed = opts?.installedAcp ?? (live ? live.installedOptionalAcp : installedOptionalAcpVendors(effectiveHome));
+  for (const v of installed) {
+    if (v === 'opencode') {
+      add([OPENCODE_DEFAULT]);
+      add(live?.opencodeModels.length ? live.opencodeModels : OPENCODE_DEV_MODELS.slice(1));
+    } else {
+      add(ACP_CLI_DEV_MODELS[v]);
+    }
+  }
+
+  // 5. Configured direct API chat models
   for (const v of opts?.apiVendors ?? []) add(API_CHAT_DEV_MODELS[v]);
+
   return out;
 }
 
@@ -178,7 +240,7 @@ export function resolveSpokenDevModel(raw: string | undefined): DevModelOption |
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   if (CANONICAL_DEEPSEEK_API_RE.test(trimmed)) return undefined;
-  if (DEEPSEEK_FLASH_ALIAS_RE.test(trimmed)) return /pro|프로/i.test(trimmed) ? OPENCODE_DEV_MODELS[2]! : OPENCODE_DEV_MODELS[1]!;
+  if (DEEPSEEK_FLASH_ALIAS_RE.test(trimmed)) return /pro|프로/i.test(trimmed) ? OPENCODE_DEEPSEEK_PRO : OPENCODE_DEEPSEEK_FLASH;
   return undefined;
 }
 
@@ -192,18 +254,35 @@ export function resolveSpokenDevModel(raw: string | undefined): DevModelOption |
  */
 function normalizeOpenCodeModel(name: string): DevModelOption | undefined {
   const lower = name.toLowerCase();
+  const liveOpenCode = getLiveModelCatalog()?.opencodeModels ?? [];
+  const exactLive = liveOpenCode.find((m) => m.model && m.model.toLowerCase() === lower);
+  if (exactLive) return exactLive;
   const exact = OPENCODE_DEV_MODELS.find((m) => m.model && m.model.toLowerCase() === lower);
   if (exact) return exact;
-  if (/kimi|moonshot/i.test(lower)) return OPENCODE_DEV_MODELS[3]!;
-  if (/deepseek/i.test(lower)) return /pro/i.test(lower) ? OPENCODE_DEV_MODELS[2]! : OPENCODE_DEV_MODELS[1]!;
+  if (/kimi|moonshot/i.test(lower)) return OPENCODE_KIMI_PRO;
+  if (/deepseek/i.test(lower)) return /pro/i.test(lower) ? OPENCODE_DEEPSEEK_PRO : OPENCODE_DEEPSEEK_FLASH;
   return undefined;
 }
 
 export function resolveDevModel(id: string | undefined): DevModelOption {
-  if (!id) return DEV_MODELS[0]!;
+  if (!id) return CLAUDE_OPUS;
   // Backward-compatible aliases for earlier model ids
-  if (id === 'agy:gemini-3.5-pro') return DEV_MODELS[2]!;
-  if (id === 'agy:gemini-3.5-flash') return DEV_MODELS[3]!;
+  if (id === 'agy:gemini-3.5-pro') return AGY_NEON_HIGH;
+  if (id === 'agy:gemini-3.5-flash') return AGY_NEON_MED;
+  // Special handling for `codex:default` so it carries the live configured model label when available
+  if (id === 'codex:default') {
+    const codex = readCodexConfiguredModel();
+    return codex ? { ...CODEX_DEFAULT, label: codexLabelFor(codex) } : CODEX_DEFAULT;
+  }
+  // Exact live-probed model match wins so dynamically discovered models keep rich labels & summaries
+  const live = getLiveModelCatalog();
+  if (live) {
+    const liveHit =
+      live.claudeModels.find((m) => m.id === id) ??
+      live.agyModels.find((m) => m.id === id) ??
+      live.opencodeModels.find((m) => m.id === id);
+    if (liveHit) return liveHit;
+  }
   // Exact known canonical ids win over spoken aliases (e.g. explicit API ids `deepseek:deepseek-flash` stay API).
   const known = ALL_KNOWN_DEV_MODELS.find((m) => m.id === id);
   if (known) return known;
@@ -215,33 +294,42 @@ export function resolveDevModel(id: string | undefined): DevModelOption {
     const vendor = m[1] as Vendor;
     const name = m[2]!;
     if (vendor === 'claude') {
-      // claude:<cli model name> (e.g. claude:claude-opus-5-5) maps onto the two known tiers
-      return name.includes('sonnet') ? DEV_MODELS[1]! : DEV_MODELS[0]!;
+      // claude:<cli model name> (e.g. claude:claude-opus-5-5) maps onto the known tiers
+      if (name.includes('haiku')) return CLAUDE_HAIKU;
+      return name.includes('sonnet') ? CLAUDE_SONNET : CLAUDE_OPUS;
     }
-    if (vendor === 'codex' && name === 'default') return DEV_MODELS[5]!;
+    if (vendor === 'codex') {
+      if (name === 'default') {
+        const codex = readCodexConfiguredModel();
+        return codex ? { ...CODEX_DEFAULT, label: codexLabelFor(codex) } : CODEX_DEFAULT;
+      }
+      return { id, label: codexLabelFor(name), vendor: 'codex', model: name, summary: CODEX_DEFAULT.summary };
+    }
     if (vendor === 'opencode') {
       const normalized = normalizeOpenCodeModel(name);
       if (normalized) return normalized;
+      if (name === 'default') return OPENCODE_DEFAULT;
+      return { id, label: `OpenCode · ${formatModelDisplayName(name)}`, vendor: 'opencode', model: name, summary: 'OpenCode CLI · ACP 코딩 에이전트' };
     }
     if (name === 'default') return defaultModelForVendor(vendor);
     return { id, label: `${VENDOR_PREFIX_LABEL[vendor]} ${name}`, vendor, model: name, summary: '' };
   }
-  return DEV_MODELS[0]!;
+  return CLAUDE_OPUS;
 }
 
 export function defaultModelForVendor(vendor: Vendor): DevModelOption {
-  if (vendor === 'claude') return DEV_MODELS[0]!;
-  if (vendor === 'agy') return DEV_MODELS[2]!;
+  if (vendor === 'claude') return CLAUDE_OPUS;
+  if (vendor === 'agy') return AGY_NEON_HIGH;
   if (vendor === 'codex') {
     const codex = codexConfiguredModel();
-    return codex ? resolveDevModel(`codex:${codex}`) : DEV_MODELS[5]!;
+    return codex ? resolveDevModel(`codex:${codex}`) : CODEX_DEFAULT;
   }
-  if (vendor === 'opencode') return OPENCODE_DEV_MODELS[0]!;
+  if (vendor === 'opencode') return OPENCODE_DEFAULT;
   if (vendor === 'deepseek') return API_CHAT_DEV_MODELS.deepseek[0]!;
   if (vendor === 'kimi') return API_CHAT_DEV_MODELS.kimi[0]!;
   const cli = ACP_CLI_DEV_MODELS[vendor]?.[0];
   if (cli) return cli;
-  return DEV_MODELS[0]!;
+  return CLAUDE_OPUS;
 }
 
 /** True when `model` runs via direct HTTPS API (`deepseek:*`, `kimi:kimi-k2.5`) rather than a local CLI/ACP (`kimi:default`). */
@@ -252,7 +340,7 @@ export function isDirectApiModel(model: Pick<DevModelOption, 'vendor' | 'model'>
 /** Suggests a different vendor for cross-model review (Claude <-> Gemini/agy, others -> Claude). */
 export function defaultReviewerFor(executorId: string | undefined): DevModelOption {
   const exec = resolveDevModel(executorId);
-  return exec.vendor === 'claude' ? DEV_MODELS[2]! : DEV_MODELS[0]!;
+  return exec.vendor === 'claude' ? AGY_NEON_HIGH : CLAUDE_OPUS;
 }
 
 export type DevHostHealth = 'healthy' | 'degraded' | 'offline';

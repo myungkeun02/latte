@@ -15,6 +15,8 @@ import {
   DEVNODE_PORT,
   DevProjectStore,
   LocalDevService,
+  MODEL_CATALOG_TTL_MS,
+  refreshLiveModelCatalog,
   startDevNodeServer,
 } from '@ax-devstudio/core';
 import {
@@ -22,6 +24,13 @@ import {
   LatteService,
   LocalCliLlmExecutor,
 } from '@ax-devstudio/latte';
+import {
+  checkCliUpdates,
+  MANAGED_CLI_IDS,
+  updateAllCliTools,
+  updateCliTool,
+  type ManagedCliId,
+} from './cli-updater.js';
 import { runDoctor } from './doctor.js';
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
@@ -329,6 +338,13 @@ export function createCli(): Command {
       const addr = await daemonServer.listen(port, opts.host);
       console.log(`[ax-devstudio] listening on http://${addr.address}:${addr.port} (hostId=${hostId}, home=${axHome})`);
 
+      // Non-blocking background live model catalog probe on startup + 10-minute refresh cycle
+      void refreshLiveModelCatalog({ userHome }).catch(() => undefined);
+      const modelCatalogTimer = setInterval(() => {
+        void refreshLiveModelCatalog({ userHome, force: true }).catch(() => undefined);
+      }, MODEL_CATALOG_TTL_MS);
+      modelCatalogTimer.unref?.();
+
       const alerts = new DevAlertMonitor({
         hub,
         devices,
@@ -352,6 +368,7 @@ export function createCli(): Command {
 
       const shutdown = async () => {
         console.log('\n[ax-devstudio] shutting down...');
+        clearInterval(modelCatalogTimer);
         alerts.stop();
         activity.stop();
         latteService.stop();
@@ -517,6 +534,54 @@ export function createCli(): Command {
         console.log(`  ${mark} ${t.name.padEnd(10)} ${t.installed ? (t.version ?? t.bin) : 'not found'}${login}`);
       }
       console.log(`\nLocal Repos: ${report.repos.total}, Local Sessions: ${report.sessions.total}`);
+    });
+
+  /* --------------------------- cli-updates ------------------------------ */
+  const cliCmd = program.command('cli').description('Check and safely update installed AI coding CLIs (claude, codex, opencode, gemini, agy)');
+
+  cliCmd
+    .command('status')
+    .description('Check installed vs latest versions of coding CLIs')
+    .option('--json', 'Output JSON')
+    .action(async (opts: { json?: boolean }) => {
+      const snap = await checkCliUpdates({ fresh: true });
+      if (opts.json) {
+        console.log(JSON.stringify(snap, null, 2));
+        return;
+      }
+      for (const t of snap.tools) {
+        const ver = t.installed ? (t.currentVersion ?? 'installed') : 'not installed';
+        const latest = t.latestVersion ? ` (latest ${t.latestVersion})` : '';
+        const flag = t.updateAvailable ? ' [UPDATE AVAILABLE]' : '';
+        console.log(`  ${t.installed ? '✓' : '✗'} ${t.id.padEnd(10)} ${ver}${latest}${flag}${t.updateCommandPreview ? ` · ${t.updateCommandPreview}` : ''}`);
+      }
+    });
+
+  cliCmd
+    .command('update [tool]')
+    .description('Upgrade one coding CLI (claude|codex|opencode|gemini) or all outdated CLIs')
+    .option('--all', 'Update all installed auto-updatable CLIs even if already current')
+    .action(async (tool: string | undefined, opts: { all?: boolean }) => {
+      const target = (tool ?? 'all').trim().toLowerCase();
+      if (target === 'all') {
+        const results = await updateAllCliTools({ onlyOutdated: !opts.all });
+        if (results.length === 0) {
+          console.log('All installed coding CLIs are already up to date.');
+          return;
+        }
+        for (const r of results) {
+          console.log(`${r.ok ? '✓' : '✗'} ${r.id}: ${r.message}`);
+        }
+        return;
+      }
+      if (!MANAGED_CLI_IDS.includes(target as ManagedCliId)) {
+        console.error(`Unknown CLI tool: ${target}. Expected one of: ${MANAGED_CLI_IDS.join(', ')}`);
+        process.exitCode = 1;
+        return;
+      }
+      const res = await updateCliTool(target as ManagedCliId);
+      console.log(`${res.ok ? '✓' : '✗'} ${res.id}: ${res.message}`);
+      if (!res.ok) process.exitCode = 1;
     });
 
   return program;

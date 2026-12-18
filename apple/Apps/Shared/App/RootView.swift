@@ -225,7 +225,7 @@ struct TabRoot: View {
     @Environment(\.verticalSizeClass) private var vSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.usageSceneId) private var usageSceneId
-    @State private var loaded: Set<AppSection> = [.latte]
+    @State private var loaded: Set<AppSection> = [.dev]
     @State private var keyboardUp = false
     @State private var showQuickOpenLocal = false
     @State private var pendingQuickOpen: QuickOpenItem.Destination?
@@ -571,6 +571,8 @@ extension EnvironmentValues {
     @Entry var tabBarInset: CGFloat = 0
     /// False while this screen sits in a hidden iPhone tab (kept alive, not shown): polling pauses.
     @Entry var isActiveTab = true
+    /// macOS-only: opens the in-window iPhone pairing sheet. Nil on iOS/iPadOS (callers fall back to `router.showPairing`).
+    @Entry var openMacPairingSheet: (() -> Void)? = nil
 }
 
 private struct TabBarMargins: ViewModifier {

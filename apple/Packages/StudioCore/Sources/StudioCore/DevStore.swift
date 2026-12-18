@@ -2467,6 +2467,21 @@ public final class DevStore {
         cachedPurposeLabels = labels
     }
 
+    /// Forces a fresh model catalog & purpose-label reload from the daemon (`views/devstudio` + `views/models`).
+    public func refreshModels() async {
+        guard let client = client() else { return }
+        async let listReload: () = reload()
+        async let modelView: JSONValue? = try? client.view("models", query: ["fresh": "1"])
+        let (_, m) = await (listReload, modelView)
+        if let m {
+            var map: [String: String] = [:]
+            for p in m["purposes"]?.array ?? [] {
+                if let k = p["prefix"]?.string, let l = p["label"]?.string { map[k] = l }
+            }
+            if !map.isEmpty { cachedPurposeLabels = map }
+        }
+    }
+
     /// Ingests an already-fetched daily `views/usage?period=day` report (e.g. from UsageScreen) to avoid duplicate requests.
     /// Bumps `usageChipsGen` so any older in-flight `loadUsageChips` request cannot overwrite this newer snapshot or set an error.
     public func ingestDailyUsageReport(_ report: UsageReport, now: Date = .now) {

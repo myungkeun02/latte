@@ -17,6 +17,7 @@
 		0FB37E1F8199D02953EF7F2C /* AgentLogo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85194309B5761CBBC10C3C41 /* AgentLogo.swift */; };
 		10B95988B163621353D55934 /* StudioCore in Frameworks */ = {isa = PBXBuildFile; productRef = 8A08EA019A30FA6DD8E84B6E /* StudioCore */; };
 		1BF6DA9D3918A1897AB5D8FC /* LOGOS.md in Resources */ = {isa = PBXBuildFile; fileRef = 7891EBFE3272F910A299F4D4 /* LOGOS.md */; };
+		1F33D53EEAFCB54D861870E9 /* CliUpdatesSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D2F0DFCC1335ADC196BBE1D /* CliUpdatesSection.swift */; };
 		1FF6BDA03E78E4646C5CA08D /* DiffAnnotatorViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29096390DF0DDB093F2D6A4A /* DiffAnnotatorViews.swift */; };
 		2238001E57E8499B91396B14 /* Composer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B74D879C94DC10ECBA5A422 /* Composer.swift */; };
 		234C50E396C4969565648FFF /* PDFViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE07825F0D9D274F954AAD63 /* PDFViewerView.swift */; };
@@ -65,6 +66,7 @@
 		77574430701E6CEB845BAE99 /* ComposerReturnKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8D32B303327B3F7F80E5A0E /* ComposerReturnKey.swift */; };
 		77A70B74BFE401AF92E4EA1B /* TextCodeViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D878F2BEB24892019CACD8C /* TextCodeViewer.swift */; };
 		7A35319880377BA8C2FDB5A7 /* MediaViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B25BF171F889D3CD3BF62BC /* MediaViewerView.swift */; };
+		8007B3BB8201AEFD980D9B3C /* CliUpdatesSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D2F0DFCC1335ADC196BBE1D /* CliUpdatesSection.swift */; };
 		823E603817321583C85A9CC4 /* InboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884797AF57A1F5568A07471 /* InboxView.swift */; };
 		82FD7A616BA237535158E905 /* OnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53DCA52D947F4EEC6A83CD2E /* OnboardingView.swift */; };
 		844C20C079C32120CF6C8F39 /* UsageScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D46854B3E7AC5FD4D1DC35 /* UsageScreen.swift */; };
@@ -199,6 +201,7 @@
 		85194309B5761CBBC10C3C41 /* AgentLogo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentLogo.swift; sourceTree = "<group>"; };
 		89700423017C0DE3780BD29A /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		8B74D879C94DC10ECBA5A422 /* Composer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Composer.swift; sourceTree = "<group>"; };
+		8D2F0DFCC1335ADC196BBE1D /* CliUpdatesSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CliUpdatesSection.swift; sourceTree = "<group>"; };
 		8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
 		96CB8D6F6E68F4C0A630C0A1 /* AIScreenKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIScreenKit.swift; sourceTree = "<group>"; };
 		9B25BF171F889D3CD3BF62BC /* MediaViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaViewerView.swift; sourceTree = "<group>"; };
@@ -462,6 +465,7 @@
 		BCBFDA352BCCF21355814564 /* Fleet */ = {
 			isa = PBXGroup;
 			children = (
+				8D2F0DFCC1335ADC196BBE1D /* CliUpdatesSection.swift */,
 				0A2EBD50742BF90AAC278AC2 /* FleetView.swift */,
 				7884797AF57A1F5568A07471 /* InboxView.swift */,
 				336DCD115C1FE98625C063E8 /* PairView.swift */,
@@ -625,6 +629,7 @@
 				EB36980875F8298F37260A14 /* AppModel.swift in Sources */,
 				711176D16B089A830DD22C12 /* ArchiveViewerView.swift in Sources */,
 				01DD3FE69624F548A04B4030 /* CardView.swift in Sources */,
+				1F33D53EEAFCB54D861870E9 /* CliUpdatesSection.swift in Sources */,
 				68F11FF83E8D92384E06FD6F /* Common.swift in Sources */,
 				2238001E57E8499B91396B14 /* Composer.swift in Sources */,
 				77574430701E6CEB845BAE99 /* ComposerReturnKey.swift in Sources */,
@@ -682,6 +687,7 @@
 				FEA611F552BD9C035A29CFFC /* AppModel.swift in Sources */,
 				F0F8C3B4EA2B7632E88CEABB /* ArchiveViewerView.swift in Sources */,
 				FC23E82BEBA3718F2942F943 /* CardView.swift in Sources */,
+				8007B3BB8201AEFD980D9B3C /* CliUpdatesSection.swift in Sources */,
 				BCFE526144ABB00DAAB2D4EC /* Common.swift in Sources */,
 				94750BBA5A735B364D9E753B /* Composer.swift in Sources */,
 				DC4EA5DDEF8CC310FD598E91 /* ComposerReturnKey.swift in Sources */,

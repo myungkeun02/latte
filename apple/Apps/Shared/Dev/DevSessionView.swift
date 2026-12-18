@@ -1603,6 +1603,8 @@ struct DevComposer: View {
     @State private var fileHits: [String] = []
     @State private var fileQuery: Task<Void, Never>?
     @State private var clipboardImage = false
+    /// The 옵션 popover (thinking depth, approvals, collaboration, context).
+    @State private var showOptions = false
     @FocusState private var focused: Bool
     @State private var voice = VoiceInputController()
     @AppStorage(VoiceInputSettings.autoSendKey) private var autoSendVoice = VoiceInputSettings.defaultAutoSend
@@ -1801,40 +1803,227 @@ struct DevComposer: View {
 
     // MARK: the row under the field
 
+    /// Model chip, then only the settings that differ from the defaults (progressive disclosure), then 옵션.
     var controls: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                if !multi {
-                    Menu {
-                        // a session can run a model the server no longer offers (an older Codex, a CLI default): show it checked
-                        if dev.model(currentModel) == nil, !currentModel.isEmpty {
-                            Button {} label: { Label(plainModelName(currentModel), systemImage: "checkmark") }
-                        }
-                        ForEach(dev.models) { m in
-                            Button { picked = m.id } label: { Label(m.label, systemImage: m.id == currentModel ? "checkmark" : "cpu") }
-                        }
-                        Divider()
-                        Button("여러 AI에게 맡기기", systemImage: "person.3") { withAnimation(.snappy) { multi = true; targets = [currentModel] } }
-                    } label: {
-                        HStack(spacing: 4) {
-                            AgentLogo(vendor: dev.model(currentModel)?.vendor ?? Vendor.of(model: currentModel), size: 13)
-                            Text(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel))
-                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                        }
-                        .controlChip()
-                    }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-                } else {
-                    Button { withAnimation(.snappy) { multi = false; targets = [] } } label: {
-                        Label("한 AI로", systemImage: "person").controlChip()
-                    }.buttonStyle(.plain)
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if multi { multiPill } else { modelChip }
+                    // non-default approval mode only (계획만 · 모두 묻기); 자동 lives in 옵션
+                    if (session.approvalMode ?? "auto") != "auto" { modeMenu }
+                    // fixed thinking depth only; 자동 lives in 옵션 (effortMenu already hides itself for Antigravity)
+                    if !EffortDisplay.isAuto(session.effort) { effortMenu }
+                    if let fill = session.contextFill, Self.contextPercent(fill) >= 80 { contextMeter(fill) }
                 }
-                effortMenu
-                modeMenu
-                if let fill = session.contextFill { contextMeter(fill) }
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            optionsButton
         }
+        .padding(.trailing, 4)
+        .animation(.snappy, value: multi)
+        .animation(.snappy, value: session.approvalMode)
+        .animation(.snappy, value: session.effort)
+    }
+
+    private var currentVendor: Vendor { dev.model(currentModel)?.vendor ?? Vendor.of(model: currentModel) }
+
+    private func setMulti(_ on: Bool) {
+        withAnimation(.snappy) {
+            if on { multi = true; targets = [currentModel] } else { multi = false; targets = [] }
+        }
+    }
+
+    /// One AI: logo + short name; the menu picks the model (or hands the work to several AIs).
+    var modelChip: some View {
+        Menu {
+            // a session can run a model the server no longer offers (an older Codex, a CLI default): show it checked
+            if dev.model(currentModel) == nil, !currentModel.isEmpty {
+                Button {} label: { Label(plainModelName(currentModel), systemImage: "checkmark") }
+            }
+            ForEach(dev.models) { m in
+                Button { picked = m.id } label: { Label(m.label, systemImage: m.id == currentModel ? "checkmark" : "cpu") }
+            }
+            Divider()
+            Button("여러 AI에게 맡기기", systemImage: "person.3") { setMulti(true) }
+        } label: {
+            HStack(spacing: 4) {
+                AgentLogo(vendor: currentVendor, size: 13)
+                Text(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel)).lineLimit(1)
+            }
+            .controlChip()
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .accessibilityLabel("모델: \(dev.model(currentModel)?.chipLabel ?? plainModelName(currentModel))")
+    }
+
+    /// Several AIs: a compact pill; tap opens 옵션 (mode and participants), the context menu goes back to one AI.
+    var multiPill: some View {
+        Button { showOptions = true } label: {
+            Label("협업 · \(mode.title) (\(effectiveTargets.count))", systemImage: "person.3.fill")
+                .monospacedDigit()
+                .lineLimit(1)
+                .controlChip(tint: .accentColor)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("한 AI로", systemImage: "person") { setMulti(false) }
+        }
+    }
+
+    var optionsButton: some View {
+        Button { showOptions.toggle() } label: {
+            Label("옵션", systemImage: "slider.horizontal.3")
+                .controlChip(tint: showOptions ? .accentColor : nil)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showOptions, arrowEdge: .top) {
+            optionsPanel
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    // MARK: 옵션 popover
+
+    var optionsPanel: some View {
+        // grows to its content; scrolls only when the window is too short for it
+        ViewThatFits(in: .vertical) {
+            optionsContent
+            ScrollView { optionsContent }
+        }
+        .frame(width: 320)
+    }
+
+    private var optionsContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if currentVendor != .agy { effortSection }
+            approvalSection
+            collabSection
+            if let fill = session.contextFill { contextSection(fill) }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func optionHeader(_ title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private func optionButton(_ title: String, systemImage: String, selected: Bool, tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        let button = Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+        }
+        .controlSize(.small)
+        if selected {
+            button.buttonStyle(.glassProminent).tint(tint ?? .accentColor)
+        } else {
+            button.buttonStyle(.glass)
+        }
+    }
+
+    private var effortSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            optionHeader("추론 깊이", systemImage: "brain")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 6)], spacing: 6) {
+                ForEach(Self.efforts, id: \.1) { e in
+                    let selected = EffortDisplay.isAuto(e.0) ? EffortDisplay.isAuto(session.effort) : session.effort == e.0
+                    optionButton(e.1, systemImage: EffortDisplay.isAuto(e.0) ? "sparkles" : "brain",
+                                 selected: selected, tint: EffortDisplay.isAuto(e.0) ? .teal : nil) {
+                        Task { await dev.setEffort(session.id, e.0) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var approvalSection: some View {
+        let cur = session.approvalMode ?? "auto"
+        let m = Self.modes.first { $0.0 == cur } ?? Self.modes[0]
+        return VStack(alignment: .leading, spacing: 8) {
+            optionHeader("승인 모드", systemImage: "checkmark.shield")
+            HStack(spacing: 6) {
+                ForEach(Self.modes, id: \.0) { x in
+                    optionButton(x.1, systemImage: x.2, selected: x.0 == m.0,
+                                 tint: x.0 == "plan" ? .blue : x.0 == "ask" ? .orange : nil) {
+                        Task { await dev.setMode(session.id, x.0) }
+                    }
+                }
+            }
+            Text(m.3).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var collabSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(get: { multi }, set: { setMulti($0) })) {
+                optionHeader("멀티 AI 협업", systemImage: "person.3")
+            }
+            .toggleStyle(.switch).controlSize(.small)
+            if multi {
+                Picker("협업 방식", selection: $mode) {
+                    ForEach(CollabMode.allCases) { m in Label(m.title, systemImage: m.symbol).tag(m) }
+                }
+                .pickerStyle(.menu)
+                Text(mode.detail).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("답할 AI").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(chipModels, id: \.self) { m in
+                        let order = targets.firstIndex(of: m)
+                        Toggle(isOn: Binding(get: { targets.contains(m) }, set: { _ in toggle(m) })) {
+                            HStack(spacing: 6) {
+                                AgentLogo(vendor: dev.model(m)?.vendor ?? Vendor.of(model: m), size: 14)
+                                Text(dev.model(m)?.chipLabel ?? plainModelName(m)).font(.callout).lineLimit(1)
+                                if let order, targets.count > 1 {
+                                    Text("\(order + 1)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.white)
+                                        .frame(width: 16, height: 16).background(Circle().fill(Color.accentColor))
+                                }
+                            }
+                        }
+                        .toggleStyle(.switch).controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .animation(.snappy, value: multi)
+    }
+
+    private func contextSection(_ f: (used: Int, window: Int)) -> some View {
+        let pct = Self.contextPercent(f)
+        let claude = currentVendor == .claude
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                optionHeader("대화 맥락", systemImage: "gauge.with.dots.needle.50percent")
+                Spacer()
+                Text("\(pct)%").font(.caption.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(pct >= 80 ? .orange : .secondary)
+            }
+            ProgressView(value: Double(pct), total: 100)
+                .tint(pct >= 80 ? .orange : .accentColor)
+            Text("\(f.used / 1000)k / \(f.window / 1000)k").font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                if claude {
+                    optionButton("/compact", systemImage: "arrow.down.right.and.arrow.up.left", selected: false) {
+                        showOptions = false
+                        compact()
+                    }
+                }
+                optionButton("/clear", systemImage: "sparkles", selected: false) {
+                    showOptions = false
+                    Task { await dev.clearContext(session.id) }
+                }
+            }
+        }
+    }
+
+    static func contextPercent(_ f: (used: Int, window: Int)) -> Int {
+        guard f.window > 0 else { return 0 }
+        return min(100, Int((Double(f.used) / Double(f.window) * 100).rounded()))
     }
 
     /// Same words as the model tier chart (가볍게 · 보통 · 깊게 …) so 생각 강도 reads alike everywhere.
@@ -1885,8 +2074,8 @@ struct DevComposer: View {
     }
 
     func contextMeter(_ f: (used: Int, window: Int)) -> some View {
-        let pct = min(100, Int((Double(f.used) / Double(f.window) * 100).rounded()))
-        let claude = (dev.model(currentModel)?.vendor ?? Vendor.of(model: currentModel)) == .claude
+        let pct = Self.contextPercent(f)
+        let claude = currentVendor == .claude
         return Menu {
             Text("대화가 \(pct)% 찼어요 (\(f.used / 1000)k / \(f.window / 1000)k)")
             if claude { Button("대화 요약해서 줄이기 (/compact)", systemImage: "arrow.down.right.and.arrow.up.left") { compact() } }
@@ -1894,7 +2083,7 @@ struct DevComposer: View {
         } label: {
             HStack(spacing: 4) {
                 Gauge(value: Double(pct), in: 0...100) {}.gaugeStyle(.accessoryCircularCapacity).scaleEffect(0.32).frame(width: 14, height: 14)
-                Text("맥락 \(pct)%")
+                Text("맥락 \(pct)%").monospacedDigit()
             }
             .controlChip(tint: pct >= 80 ? .orange : nil)
         }

@@ -79,6 +79,8 @@ private struct FleetHostsTab: View {
                     }
                 }
 
+                CliUpdatesSection()
+
                 PairedDevicesSection()
             }
             .padding(.horizontal, 16)

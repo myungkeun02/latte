@@ -303,13 +303,13 @@ final class Router {
 
     // MARK: Launch
 
-    /// Debug builds only: `-ax.section inbox` opens straight on a screen (screenshots on simulators nobody can tap).
+    /// First run lands on 개발. Debug builds only: `-ax.section inbox` opens straight on a screen (screenshots on simulators nobody can tap).
     static var launchSection: AppSection {
         #if DEBUG
         (debugArgValue("-ax.section") ?? UserDefaults.standard.string(forKey: "ax.section"))
-            .flatMap { AppSection(sectionKey: $0) } ?? .latte
+            .flatMap { AppSection(sectionKey: $0) } ?? .dev
         #else
-        .latte
+        .dev
         #endif
     }
 

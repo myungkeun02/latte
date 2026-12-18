@@ -308,7 +308,10 @@ export class LocalDevService implements DevBackend {
   readonly axHome: string;
   readonly hostId: HostId;
   readonly codexEnabled: boolean;
-  readonly codexModel: string | null;
+  /** Freshly reads `~/.codex/config.toml` so model changes take effect without restarting the daemon. */
+  get codexModel(): string | null {
+    return this.codexEnabled ? readCodexConfiguredModel(this.userHome) : null;
+  }
   readonly projectStore: DevProjectStore;
   readonly bus = new DevBus();
   readonly runner: DevRunner;
@@ -338,7 +341,6 @@ export class LocalDevService implements DevBackend {
     this.hostId = o.hostId ?? 'local';
     this.userHome = o.userHome ?? os.homedir();
     this.codexEnabled = o.codexEnabled ?? (o.invoke ? true : hasCodexLogin(this.userHome));
-    this.codexModel = this.codexEnabled ? readCodexConfiguredModel(this.userHome) : null;
     this.projectStore = o.projectStore ?? new DevProjectStore(path.join(o.axHome, 'dev-studio', 'projects.json'), { seedIfMissing: false });
     this.sshKeys = new SshAuthorizedKeysStore({ userHome: this.userHome, axHome: o.axHome });
     this.scanner = new ExternalScanner(this.userHome, o.persistCache === false || o.readOnly ? undefined : path.join(o.axHome, 'dev-studio', 'scan-cache.json'));
