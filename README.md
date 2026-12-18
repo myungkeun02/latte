@@ -129,8 +129,8 @@ flowchart TB
 ### 1. Clone, Build & Test the Backend
 
 ```bash
-git clone https://github.com/ax-devstudio/ax-devstudio.git
-cd ax-devstudio
+git clone https://github.com/myungkeun02/latte.git
+cd latte
 pnpm install
 pnpm build
 pnpm test
