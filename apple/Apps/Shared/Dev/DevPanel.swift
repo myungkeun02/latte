@@ -309,7 +309,7 @@ struct PRPanel: View {
                 Haptics.tap()
                 ask(about: nil, all: prs)
             } label: {
-                Label("라떼에게 묻기", systemImage: "pawprint.fill").font(.caption.weight(.semibold))
+                Label("라떼에게 묻기", systemImage: "sparkles").font(.caption.weight(.semibold))
             }
             .buttonStyle(.glass)
             .controlSize(.small)
@@ -424,7 +424,7 @@ struct PRCard: View {
                     Button("GitHub에서 열기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small)
                 }
                 if let onAskLatte {
-                    Button("라떼에게 묻기", systemImage: "pawprint.fill") { onAskLatte(pr) }
+                    Button("라떼에게 묻기", systemImage: "sparkles") { onAskLatte(pr) }
                         .buttonStyle(.glass).controlSize(.small)
                 }
                 if let sid = sessionId, pr.state == "OPEN", pr.checks?.state == "failure" {

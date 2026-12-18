@@ -88,7 +88,7 @@ export interface DevBackend {
   /** afterSeq undefined = live events only; a number = replay everything after that event id first. onEnd: upstream closed. */
   subscribe(sessionId: string, afterSeq: number | undefined, onEvent: (e: SeqEvent) => void, onEnd?: () => void): () => void;
   subscribeSummaries(onSummary: (s: DevSessionSummary) => void, onEnd?: () => void): () => void;
-  attachPut(bytes: Buffer, contentType: string, name: string): Promise<{ id: string; url: string; name: string }>;
+  attachPut(bytes: Buffer, contentType: string, name: string): Promise<{ id: string; url: string; name: string; contentType?: string; size?: number }>;
   attachGet(id: string): Promise<{ bytes: Buffer; contentType: string; name: string } | undefined>;
   preview(): Promise<{ simulators: DevSimulator[]; web: DevWebPreview[] }>;
   simShot(udid: string): Promise<Buffer>;

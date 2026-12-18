@@ -55,7 +55,7 @@ struct AXMacApp: App {
     var body: some Scene {
         // The one main window: 라떼 · 개발 · 확인 필요 · 플릿 (⌘1…⌘4). A single `Window` so notifications, the menu bar
         // and `axstudio://` links always bring the same window forward instead of stacking duplicates.
-        Window("AX DevStudio", id: "main") {
+        Window("Latte", id: "main") {
             RootView()
                 .background(MacLaunchTasks())
                 .environment(store)
@@ -101,7 +101,7 @@ struct AXMacApp: App {
         }
 
         // Detached secondary windows (a Dev session, a section or a Latte room on its own).
-        WindowGroup("AX DevStudio 창", id: "detached", for: DetachedWindowTarget.self) { $target in
+        WindowGroup("Latte 창", id: "detached", for: DetachedWindowTarget.self) { $target in
             DetachedWindowView(target: Binding(
                 get: { target ?? .room("") },
                 set: { target = $0 }

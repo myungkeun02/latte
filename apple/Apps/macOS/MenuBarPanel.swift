@@ -46,9 +46,16 @@ struct MenuBarPanel: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            LatteCorgiAvatar(size: 20, animated: false)
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tint)
+            }
+            .frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text("AX DevStudio").font(.headline)
+                Text("Latte").font(.headline)
                 HStack(spacing: 5) {
                     ConnectionBadge(size: 7)
                     Text(store.connection.label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -189,7 +196,7 @@ struct MenuBarPanel: View {
             }
             HStack(spacing: 8) {
                 Button { openMain {} } label: {
-                    Label("AX DevStudio 열기", systemImage: "macwindow")
+                    Label("Latte 열기", systemImage: "macwindow")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.glassProminent)

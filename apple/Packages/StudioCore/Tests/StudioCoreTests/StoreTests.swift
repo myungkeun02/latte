@@ -5,8 +5,16 @@ import XCTest
 final class StoreTests: XCTestCase {
     func event(_ json: String) -> AppEvent { try! AXJSON.decoder.decode(AppEvent.self, from: Data(json.utf8)) }
 
+    private func isolatedCache() -> (EventCache, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("store-test-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (EventCache(directory: dir), dir)
+    }
+
     func testIngestOrdersDedupesAndClosesCards() {
-        let s = AppStore(cache: EventCache(groupId: nil))
+        let (cache, dir) = isolatedCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let s = AppStore(cache: cache)
         s.ingest(event(#"{"type":"message","seq":3,"at":"2026-12-02T01:00:00Z","role":"assistant","text":"b"}"#), live: false)
         s.ingest(event(#"{"type":"message","seq":1,"at":"2026-12-02T00:00:00Z","role":"assistant","text":"a"}"#), live: false)
         s.ingest(event(#"{"type":"message","seq":3,"at":"2026-12-02T01:00:00Z","role":"assistant","text":"b"}"#), live: false)
@@ -19,7 +27,9 @@ final class StoreTests: XCTestCase {
     }
 
     func testReadSyncClearsUnread() {
-        let s = AppStore(cache: EventCache(groupId: nil))
+        let (cache, dir) = isolatedCache()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let s = AppStore(cache: cache)
         s.ingest(event(#"{"type":"message","seq":10,"at":"2026-12-02T01:00:00Z","role":"assistant","text":"x","channel":"개발"}"#), live: false)
         XCTAssertEqual(s.unread("개발"), 1)
         s.ingest(event(#"{"type":"read","seq":11,"at":"2026-12-02T01:00:00Z","channel":"개발","upTo":10}"#), live: false)
@@ -47,8 +57,16 @@ final class StoreTests: XCTestCase {
         var s = try! AXJSON.decoder.decode(DevSession.self, from: Data(json.utf8))
         s.turns = [DevTurn(id: "t1", role: "assistant", text: "hi")]
         dev.details[s.id] = s
-        await dev.send(s.id, prompt: "다음", targets: [], mode: "relay", images: [])
+        let optImg = DevImageRef(id: "img1", url: "dev/attach/img1", name: "shot.png", contentType: "image/png", size: 4, kind: "image", localData: Data([0x89, 0x50, 0x4E, 0x47]))
+        await dev.send(s.id, prompt: "다음", targets: [], mode: "relay", images: ["img1"], optimisticImages: [optImg])
         XCTAssertEqual(dev.details[s.id]?.turns?.map(\.text), ["hi", "다음"])
+        XCTAssertEqual(dev.details[s.id]?.turns?.last?.images?.first?.id, "img1")
+        XCTAssertEqual(dev.details[s.id]?.turns?.last?.images?.first?.localData, Data([0x89, 0x50, 0x4E, 0x47]))
+        // Simulate an older server echoing the user turn without `images`: optimistic images stay visible.
+        let echoed = DevTurn(id: "srv-user-1", role: "user", text: "다음")
+        dev.apply(.turn(echoed), to: s.id)
+        XCTAssertEqual(dev.details[s.id]?.turns?.last?.id, "srv-user-1")
+        XCTAssertEqual(dev.details[s.id]?.turns?.last?.images?.first?.id, "img1")
         XCTAssertEqual(dev.details[s.id]?.status, "running")
         dev.close(s.id)
     }

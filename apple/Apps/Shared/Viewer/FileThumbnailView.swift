@@ -318,3 +318,107 @@ struct FileAttachmentCard: View {
         }
     }
 }
+
+/// Renders one image thumbnail from any `FileSource` (`.remote`, `.data`, or `.local`) cleanly.
+struct AttachmentImageTile: View {
+    var descriptor: FileDescriptor
+    var contentMode: ContentMode = .fill
+
+    var body: some View {
+        switch descriptor.source {
+        case .remote(let ref):
+            RemoteImage(ref: ref, contentMode: contentMode)
+        case .data(let data):
+            if let img = PlatformImage(data: data) {
+                Image(platformImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder
+            }
+        case .local(let url):
+            if let img = PlatformImage(contentsOfFile: url.path) {
+                Image(platformImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder
+            }
+        case .macFile:
+            placeholder
+        }
+    }
+
+    private var placeholder: some View {
+        Rectangle()
+            .fill(.quaternary)
+            .overlay(Image(systemName: "photo").font(.title3).foregroundStyle(.secondary))
+    }
+}
+
+/// Crisp rounded image thumbnail grid/strip + interactive file chips for sent & optimistic messages
+/// across Dev sessions and Latte chat. Tapping images opens `ImageGalleryViewer`; tapping files opens `FileViewer`.
+struct MessageAttachmentGallery: View {
+    @Environment(\.openFile) private var openFile
+    var images: [FileDescriptor]
+    var files: [FileDescriptor]
+    var alignment: HorizontalAlignment = .trailing
+    /// Optional custom image-tap handler (e.g. RoomView's room-wide swipeable gallery).
+    var onTapImage: ((Int, FileDescriptor) -> Void)? = nil
+
+    var body: some View {
+        if !images.isEmpty || !files.isEmpty {
+            VStack(alignment: alignment, spacing: 6) {
+                if !images.isEmpty {
+                    imageGrid
+                }
+                if !files.isEmpty {
+                    VStack(alignment: alignment, spacing: 6) {
+                        ForEach(files) { desc in
+                            FileAttachmentCard(descriptor: desc, compact: files.count > 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var imageGrid: some View {
+        if images.count == 1, let first = images.first {
+            imageButton(for: first, index: 0, width: 220, height: 164, cornerRadius: 14)
+        } else {
+            let cols = images.count == 2 ? 2 : 3
+            let tileSize: CGFloat = images.count == 2 ? 116 : 94
+            let gridItems = Array(repeating: GridItem(.fixed(tileSize), spacing: 6), count: cols)
+            LazyVGrid(columns: gridItems, alignment: alignment, spacing: 6) {
+                ForEach(Array(images.enumerated()), id: \.offset) { idx, desc in
+                    imageButton(for: desc, index: idx, width: tileSize, height: tileSize, cornerRadius: 12)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    private func imageButton(for desc: FileDescriptor, index: Int, width: CGFloat, height: CGFloat, cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return Button {
+            Haptics.tap()
+            if let onTapImage {
+                onTapImage(index, desc)
+            } else {
+                openFile(.gallery(images, startAt: index))
+            }
+        } label: {
+            AttachmentImageTile(descriptor: desc, contentMode: .fill)
+                .frame(width: width, height: height)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .desktopHoverLift(cornerRadius: cornerRadius)
+        .accessibilityLabel(desc.name)
+        .accessibilityHint("눌러서 이미지 크게 보기")
+    }
+}

@@ -159,4 +159,30 @@ describe('@ax-devstudio/core', () => {
     expect(card.prNumber).toBe(42);
     expect(card.cardId).toBe(`dsc:local:${'a'.repeat(24)}`);
   });
+
+  it('stores and retrieves images, PDFs, code, and archives in AttachStore with safe extension & metadata', async () => {
+    const axHome = await makeTempDir('ax-core-attach-');
+    const userHome = await makeTempDir('ax-core-attach-home-');
+    const service = new LocalDevService({ axHome, userHome, hostId: 'local' });
+
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const putImg = await service.attachPut(png, 'image/png', 'diagram.png');
+    expect(putImg.url).toBe(`dev/attach/${putImg.id}`);
+    expect(putImg.size).toBe(png.length);
+    expect(putImg.contentType).toBe('image/png');
+
+    const zip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+    const putZip = await service.attachPut(zip, 'application/zip', 'bundle.zip');
+    expect(putZip.name).toBe('bundle.zip');
+    expect(putZip.size).toBe(zip.length);
+
+    const swift = Buffer.from('import Foundation\n');
+    const putSwift = await service.attachPut(swift, 'application/octet-stream', 'Model.swift');
+    expect(putSwift.name).toBe('Model.swift');
+    const fetchedSwift = await service.attachGet(putSwift.id);
+    expect(fetchedSwift?.bytes.toString('utf8')).toBe('import Foundation\n');
+
+    await expect(service.attachPut(Buffer.from('bin'), 'application/octet-stream', 'bad.dmg')).rejects.toMatchObject({ status: 415 });
+    expect(await service.attachGet('../etc/passwd')).toBeUndefined();
+  });
 });

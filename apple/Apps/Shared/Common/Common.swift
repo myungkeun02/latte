@@ -26,6 +26,12 @@ final class ImageLoader {
 
     func cached(_ key: String) -> PlatformImage? { cache.object(forKey: key as NSString) }
 
+    /// Pre-populates the in-memory cache from local bytes so newly uploaded attachments render with zero flicker.
+    func seed(_ ref: String, data: Data) {
+        guard !ref.isEmpty, let img = PlatformImage(data: data) else { return }
+        cache.setObject(img, forKey: ref as NSString)
+    }
+
     func load(_ ref: String, client: APIClient?) async -> PlatformImage? {
         if let hit = cached(ref) { return hit }
         let data: Data?
@@ -94,6 +100,27 @@ struct Avatar: View {
         let palette: [Color] = [.blue, .indigo, .purple, .pink, .orange, .teal, .green, .mint, .cyan, .brown]
         let h = name.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff }
         return palette[h % palette.count]
+    }
+}
+
+/// Minimal native Apple SF Symbol badge for the Latte assistant.
+struct LatteAvatar: View {
+    var size: CGFloat = 30
+    var thinking: Bool = false
+    var tint: Color = .accentColor
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(0.14))
+                .overlay(Circle().strokeBorder(tint.opacity(0.24), lineWidth: 0.75))
+            Image(systemName: "sparkles")
+                .font(.system(size: size * 0.48, weight: .semibold))
+                .foregroundStyle(tint)
+                .symbolEffect(.pulse, options: .repeating, isActive: thinking)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 

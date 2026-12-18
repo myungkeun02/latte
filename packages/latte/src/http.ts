@@ -17,8 +17,13 @@
 
 import type http from 'node:http';
 import { AskValidationError } from './latte-ask.js';
-import type { LatteService } from './service.js';
-import type { AppEvent, CardAnswerBody } from './types.js';
+import {
+  LATTE_ATTACH_ID_RE,
+  LatteAttachmentError,
+  MAX_LATTE_ATTACH_BYTES,
+  type LatteService,
+} from './service.js';
+import type { AppEvent, CardAnswerBody, MessageAttachment } from './types.js';
 
 export interface LatteHttpHandlerOptions {
   /** Base URL prefix (default: `'/m/v1/app'`). */
@@ -39,6 +44,69 @@ export type LatteHttpHandler = (
 ) => Promise<boolean>;
 
 const ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
+const SAFE_ATTACHMENT_URL_RE = /^(?:latte\/files\/[A-Za-z0-9_-]{16,40}|dev\/attach\/(?:[a-z0-9][a-z0-9-]{0,30}\/)?[A-Za-z0-9_-]{16,40})$/;
+
+function decodeHeaderValue(raw: string | string[] | undefined): string {
+  const s = (Array.isArray(raw) ? raw[0] : raw) ?? '';
+  if (!s) return '';
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+async function readBinaryBody(
+  req: http.IncomingMessage,
+  maxBytes: number,
+): Promise<{ ok: true; value: Buffer } | { ok: false; status: number; error: string }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) throw new BodyTooLargeError();
+      chunks.push(buf);
+    }
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return { ok: false, status: 413, error: 'too_large' };
+    }
+    return { ok: false, status: 400, error: 'body_read_failed' };
+  }
+  return { ok: true, value: Buffer.concat(chunks) };
+}
+
+function parseAttachments(raw: unknown): MessageAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: MessageAttachment[] = [];
+  for (const item of raw.slice(0, 12)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const id = typeof o.id === 'string' ? o.id.trim() : '';
+    const name = typeof o.name === 'string' ? o.name.trim().slice(0, 160) : '';
+    const contentType = typeof o.contentType === 'string' ? o.contentType.trim().toLowerCase() : 'application/octet-stream';
+    const url = typeof o.url === 'string' ? o.url.trim() : '';
+    if (!id || !name || !SAFE_ATTACHMENT_URL_RE.test(url)) continue;
+    const size = typeof o.size === 'number' && Number.isFinite(o.size) && o.size >= 0 ? Math.floor(o.size) : undefined;
+    const kind: 'image' | 'file' =
+      o.kind === 'image' || o.kind === 'file'
+        ? o.kind
+        : contentType.startsWith('image/') && contentType !== 'image/svg+xml'
+          ? 'image'
+          : 'file';
+    out.push({
+      id,
+      name,
+      contentType: /^[\w.+-]+\/[\w.+-]+$/.test(contentType) ? contentType : 'application/octet-stream',
+      ...(size !== undefined ? { size } : {}),
+      url,
+      kind,
+    });
+  }
+  return out.length ? out : undefined;
+}
 
 function sendJson(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
   if (res.writableEnded) return;
@@ -359,6 +427,114 @@ export function createLatteHttpHandler(
     }
 
     /* ---------------------------------------------------------------------- */
+    /*  POST /m/v1/app/latte/attach — Upload Attachment for Latte Message      */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'latte/attach') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const raw = await readBinaryBody(req, MAX_LATTE_ATTACH_BYTES);
+      if (!raw.ok) {
+        sendJson(res, raw.status, { ok: false, error: raw.error });
+        return true;
+      }
+      const rawType = String(req.headers['content-type'] ?? '');
+      const contentType = /^[\w.+-]+\/[\w.+-]+/.exec(rawType.trim())?.[0]?.toLowerCase() ?? 'application/octet-stream';
+      const name = decodeHeaderValue(req.headers['x-file-name']) || 'file';
+      try {
+        const attachment = await service.saveAttachment(raw.value, contentType, name);
+        sendJson(res, 200, { ok: true, attachment, ...attachment });
+      } catch (err) {
+        if (err instanceof LatteAttachmentError) {
+          sendJson(res, err.status, { ok: false, error: err.code, message: err.message });
+          return true;
+        }
+        opts.onError?.('latte/attach', err);
+        sendJson(res, 500, { ok: false, error: 'internal' });
+      }
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/latte/files/<id> — Serve Stored Latte Attachment         */
+    /* ---------------------------------------------------------------------- */
+    if (rest.startsWith('latte/files/')) {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const id = rest.slice('latte/files/'.length);
+      if (!LATTE_ATTACH_ID_RE.test(id)) {
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return true;
+      }
+      const file = await service.getAttachment(id);
+      if (!file) {
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return true;
+      }
+      res.writeHead(200, {
+        'content-type': /^[\w.+-]+\/[\w.+-]+$/.test(file.contentType) ? file.contentType : 'application/octet-stream',
+        'content-length': file.bytes.length,
+        'cache-control': 'private, max-age=3600',
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+      });
+      res.end(file.bytes);
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  POST /m/v1/app/share — Upload Single File + Post to Latte Timeline     */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'share') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const raw = await readBinaryBody(req, MAX_LATTE_ATTACH_BYTES);
+      if (!raw.ok) {
+        sendJson(res, raw.status, { ok: false, error: raw.error });
+        return true;
+      }
+      const rawType = String(req.headers['content-type'] ?? '');
+      const contentType = /^[\w.+-]+\/[\w.+-]+/.exec(rawType.trim())?.[0]?.toLowerCase() ?? 'application/octet-stream';
+      const name = decodeHeaderValue(req.headers['x-file-name']) || 'file';
+      const channel = decodeHeaderValue(req.headers['x-channel']) || undefined;
+      const caption = decodeHeaderValue(req.headers['x-caption']);
+      const clientId = decodeHeaderValue(req.headers['x-client-id']) || undefined;
+      try {
+        const attachment = await service.saveAttachment(raw.value, contentType, name);
+        const result = await service.handleMessage({
+          text: caption,
+          channel,
+          clientId,
+          attachments: [attachment],
+        });
+        sendJson(res, 200, {
+          ok: true,
+          seq: result.ownerEvent.seq,
+          duplicate: result.duplicate ?? false,
+          attachment,
+          events: result.assistantEvents,
+        });
+      } catch (err) {
+        if (err instanceof LatteAttachmentError) {
+          sendJson(res, err.status, { ok: false, error: err.code, message: err.message });
+          return true;
+        }
+        opts.onError?.('share', err);
+        sendJson(res, 500, {
+          ok: false,
+          error: 'internal',
+          message: err instanceof Error ? err.message : 'Failed to share attachment',
+        });
+      }
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
     /*  POST /m/v1/app/messages — User Message / Choice / Next Action          */
     /* ---------------------------------------------------------------------- */
     if (rest === 'messages') {
@@ -383,8 +559,9 @@ export function createLatteHttpHandler(
       const clientId = typeof v.clientId === 'string' ? v.clientId : undefined;
       const channel = typeof v.channel === 'string' ? v.channel : undefined;
       const replyTo = typeof v.replyTo === 'number' && Number.isInteger(v.replyTo) ? v.replyTo : undefined;
+      const attachments = parseAttachments(v.attachments);
 
-      if (!text?.trim() && !choice?.trim() && !nextAction?.trim()) {
+      if (!text?.trim() && !choice?.trim() && !nextAction?.trim() && !attachments?.length) {
         sendJson(res, 400, { ok: false, error: 'shape' });
         return true;
       }
@@ -397,6 +574,7 @@ export function createLatteHttpHandler(
           clientId,
           channel,
           replyTo,
+          attachments,
         });
         sendJson(res, 200, {
           ok: true,

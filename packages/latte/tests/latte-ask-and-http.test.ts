@@ -463,4 +463,111 @@ describe('Latte HTTP/SSE routes & Inline LatteAsk', () => {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it('stores, persists, and safely serves Latte attachments via /latte/attach, /share, /messages, and /latte/files/<id>', async () => {
+    const seenPrompts: string[] = [];
+    const { baseUrl } = await startTestServer((req) => {
+      seenPrompts.push(req.prompt);
+      return {
+        text: JSON.stringify({
+          tool_calls: [],
+          reply: '첨부하신 이미지와 문서를 확인했어요.',
+          next_actions: [],
+        }),
+      };
+    });
+
+    // 1. Upload image + PDF via POST /m/v1/app/latte/attach
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    const imgUp = await fetch(`${baseUrl}/m/v1/app/latte/attach`, {
+      method: 'POST',
+      headers: { 'content-type': 'image/png', 'x-file-name': encodeURIComponent('screen shot.png') },
+      body: pngBytes,
+    });
+    expect(imgUp.status).toBe(200);
+    const imgJson = (await imgUp.json()) as {
+      ok: boolean;
+      attachment: { id: string; name: string; contentType: string; size: number; url: string; kind: string };
+    };
+    expect(imgJson.ok).toBe(true);
+    expect(imgJson.attachment).toMatchObject({
+      name: 'screen shot.png',
+      contentType: 'image/png',
+      size: pngBytes.length,
+      kind: 'image',
+    });
+    expect(imgJson.attachment.url).toBe(`latte/files/${imgJson.attachment.id}`);
+
+    const pdfBytes = Buffer.from('%PDF-1.4\n%test\n');
+    const pdfUp = await fetch(`${baseUrl}/m/v1/app/latte/attach`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/pdf', 'x-file-name': 'spec.pdf' },
+      body: pdfBytes,
+    });
+    expect(pdfUp.status).toBe(200);
+    const pdfJson = (await pdfUp.json()) as {
+      ok: boolean;
+      attachment: { id: string; name: string; contentType: string; size: number; url: string; kind: string };
+    };
+    expect(pdfJson.attachment.kind).toBe('file');
+
+    // 2. Reject blocked executable extensions & path traversal on GET
+    const blockedUp = await fetch(`${baseUrl}/m/v1/app/latte/attach`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream', 'x-file-name': 'malware.dmg' },
+      body: Buffer.from('binary'),
+    });
+    expect(blockedUp.status).toBe(415);
+
+    const traversal = await fetch(`${baseUrl}/m/v1/app/latte/files/..%2F..%2Fetc%2Fpasswd`);
+    expect(traversal.status).toBe(404);
+
+    // 3. Send message with multiple attachments via POST /m/v1/app/messages
+    const msgRes = await fetch(`${baseUrl}/m/v1/app/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        text: '이 두 개 확인해줘',
+        clientId: 'att-batch-1',
+        attachments: [imgJson.attachment, pdfJson.attachment],
+      }),
+    });
+    expect(msgRes.status).toBe(200);
+    expect(seenPrompts[0]).toContain('screen shot.png');
+    expect(seenPrompts[0]).toContain('spec.pdf');
+
+    // 4. Reload timeline via GET /m/v1/app/events and verify attachments persisted
+    const evRes = await fetch(`${baseUrl}/m/v1/app/events?after=0&limit=20`);
+    const evJson = (await evRes.json()) as {
+      events: Array<{ role?: string; text?: string; attachments?: Array<{ id: string; url: string; kind?: string }> }>;
+    };
+    const ownerMsg = evJson.events.find((e) => e.role === 'owner' && e.text === '이 두 개 확인해줘');
+    expect(ownerMsg?.attachments).toHaveLength(2);
+    expect(ownerMsg?.attachments?.[0]?.url).toBe(imgJson.attachment.url);
+    expect(ownerMsg?.attachments?.[1]?.kind).toBe('file');
+
+    // 5. Fetch stored attachment via GET /m/v1/app/latte/files/<id>
+    const fetchedImg = await fetch(`${baseUrl}/m/v1/app/${imgJson.attachment.url}`);
+    expect(fetchedImg.status).toBe(200);
+    expect(fetchedImg.headers.get('content-type')).toBe('image/png');
+    expect(Buffer.from(await fetchedImg.arrayBuffer())).toEqual(pngBytes);
+
+    // 6. Single-file POST /m/v1/app/share with caption persists attachment
+    const shareRes = await fetch(`${baseUrl}/m/v1/app/share`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain',
+        'x-file-name': 'notes.txt',
+        'x-caption': encodeURIComponent('로그 공유'),
+      },
+      body: Buffer.from('hello logs'),
+    });
+    expect(shareRes.status).toBe(200);
+    const shareJson = (await shareRes.json()) as { ok: boolean; seq: number; attachment: { url: string; name: string } };
+    expect(shareJson.ok).toBe(true);
+    expect(shareJson.attachment.name).toBe('notes.txt');
+    const fetchedTxt = await fetch(`${baseUrl}/m/v1/app/${shareJson.attachment.url}`);
+    expect(fetchedTxt.status).toBe(200);
+    expect(await fetchedTxt.text()).toBe('hello logs');
+  });
 });

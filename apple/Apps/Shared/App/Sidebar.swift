@@ -27,7 +27,7 @@ struct AppSidebar: View {
             sessionTreeList
             footer
         }
-        .navigationTitle("AX DevStudio")
+        .navigationTitle("Latte")
         .onChange(of: router.searchTrigger) { _, _ in
             if router.section == .dev { searchFocused = true }
         }
@@ -116,13 +116,12 @@ struct AppSidebar: View {
         let selected = router.section == .latte
         let unread = store.unread("")
         let assistantName = store.status?.assistant?.name ?? "라떼"
-        let mood: LatteCorgiMood = store.latteTyping ? .thinking : (unread > 0 ? .alert : .idle)
         return Button {
             Haptics.tap()
             router.open(room: "")
         } label: {
             HStack(spacing: 8) {
-                LatteCorgiAvatar(size: 22, mood: mood, animated: true)
+                LatteAvatar(size: 22, thinking: store.latteTyping)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(assistantName)
                         .font(.callout.weight(.semibold))

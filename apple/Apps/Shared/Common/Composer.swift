@@ -48,7 +48,7 @@ struct AttachMenu: View {
                 photoItems = []
             }
         }
-        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.image, .pdf, .plainText, .data], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $showFiles, allowedContentTypes: [.data, .content], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             Task.detached(priority: .userInitiated) {
                 var added: [OutgoingFile] = []
@@ -87,6 +87,45 @@ struct AttachMenu: View {
 extension OutgoingFile {
     var previewCacheKey: String { "outgoing-\(id.uuidString)" }
 
+    var isImage: Bool {
+        thumbnail != nil || FileTypeDetector.detect(fileName: name, contentType: contentType, data: data) == .image
+    }
+
+    var sizeLabel: String {
+        ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+    }
+
+    var fileDescriptor: FileDescriptor {
+        FileDescriptor(
+            id: previewCacheKey,
+            name: name,
+            contentType: contentType,
+            size: Int64(data.count),
+            source: .data(data)
+        )
+    }
+
+    #if os(macOS)
+    /// Loads pasted images or file URLs from `NSItemProvider`s on macOS.
+    static func loadFromPaste(_ providers: [NSItemProvider], onLoaded: @escaping @MainActor (OutgoingFile) -> Void) {
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url, let f = OutgoingFile.from(url: url) else { return }
+                    Task { @MainActor in onLoaded(f) }
+                }
+            } else {
+                p.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data, let img = PlatformImage(data: data), let jpeg = img.jpegData() else { return }
+                    Task { @MainActor in
+                        onLoaded(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img))
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
     static func evictPreviewCache(_ files: [OutgoingFile]) {
         let keys = files.map(\.previewCacheKey)
         guard !keys.isEmpty else { return }
@@ -114,9 +153,15 @@ extension OutgoingFile {
         let maxInputSize = isImage ? 50_000_000 : 12_000_000
         guard vals?.isRegularFile == true, let size = vals?.fileSize, size > 0, size <= maxInputSize else { return nil }
         guard let data = try? Data(contentsOf: url), data.count <= maxInputSize else { return nil }
-        if isImage, let img = PlatformImage(data: data), let jpeg = img.jpegData(), jpeg.count <= 12_000_000 {
-            let base = (displayName as NSString).deletingPathExtension
-            return OutgoingFile(data: jpeg, name: "\(base.isEmpty ? "image" : base).jpg", contentType: "image/jpeg", thumbnail: img)
+        if isImage, let img = PlatformImage(data: data) {
+            // Preserve GIF/WebP/PNG originals when ≤ 12 MB so transparency and animation survive, while downscaling huge photos.
+            if (ext.lowercased() == "gif" || ext.lowercased() == "webp" || ext.lowercased() == "png"), data.count <= 12_000_000 {
+                return OutgoingFile(data: data, name: displayName, contentType: type.preferredMIMEType ?? "image/png", thumbnail: img)
+            }
+            if let jpeg = img.jpegData(), jpeg.count <= 12_000_000 {
+                let base = (displayName as NSString).deletingPathExtension
+                return OutgoingFile(data: jpeg, name: "\(base.isEmpty ? "image" : base).jpg", contentType: "image/jpeg", thumbnail: img)
+            }
         }
         // Fallback for undecodable image formats (e.g. SVG, RAW, ICNS) or oversized re-encodes when original is ≤12MB.
         guard data.count <= 12_000_000 else { return nil }
@@ -158,53 +203,125 @@ struct AttachmentTray: View {
     var body: some View {
         Group {
             if !files.isEmpty {
+                let imageFiles = files.filter(\.isImage)
+                let imageDescriptors = imageFiles.map(\.fileDescriptor)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(files) { f in
-                            ZStack(alignment: .topTrailing) {
-                                Button {
-                                    previewBox.track(f.previewCacheKey)
-                                    openFile(.single(FileDescriptor(
-                                        id: f.previewCacheKey,
-                                        name: f.name,
-                                        contentType: f.contentType,
-                                        size: Int64(f.data.count),
-                                        source: .data(f.data)
-                                    )))
-                                } label: {
-                                    Group {
-                                        if let t = f.thumbnail { Image(platformImage: t).resizable().scaledToFill() }
-                                        else {
-                                            let kind = FileTypeDetector.detect(fileName: f.name, contentType: f.contentType)
-                                            VStack(spacing: 3) {
-                                                Image(systemName: kind.symbol).foregroundStyle(ViewerTheme.tint(for: kind))
-                                                Text(f.name).font(.caption2).lineLimit(2)
-                                            }
-                                            .padding(6)
-                                        }
-                                    }
-                                    .frame(width: 64, height: 64).clipShape(.rect(cornerRadius: 12))
-                                    .background(RoundedRectangle(cornerRadius: 12).fill(.quaternary))
-                                }
-                                .buttonStyle(.plain)
-                                Button {
-                                    let key = f.previewCacheKey
-                                    withAnimation { files.removeAll { $0.id == f.id } }
-                                    previewBox.evict(key)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.6))
-                                }
-                                .buttonStyle(.plain).offset(x: 5, y: -5)
+                            if f.isImage {
+                                imageThumb(for: f, allImageFiles: imageFiles, allImageDescriptors: imageDescriptors)
+                            } else {
+                                fileChip(for: f)
                             }
                         }
                     }
-                    .padding(.horizontal, 4).padding(.top, 6)
+                    .padding(.horizontal, 4)
+                    .padding(.top, 7)
+                    .padding(.trailing, 6)
+                    .padding(.bottom, 2)
                 }
             }
         }
         .onChange(of: files.map(\.id)) { _, _ in
             previewBox.prune(keeping: Set(files.map(\.previewCacheKey)))
         }
+    }
+
+    private func imageThumb(for f: OutgoingFile, allImageFiles: [OutgoingFile], allImageDescriptors: [FileDescriptor]) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let img = f.thumbnail ?? PlatformImage(data: f.data)
+        return ZStack(alignment: .topTrailing) {
+            Button {
+                Haptics.tap()
+                for item in allImageFiles { previewBox.track(item.previewCacheKey) }
+                let idx = allImageFiles.firstIndex(where: { $0.id == f.id }) ?? 0
+                openFile(.gallery(allImageDescriptors, startAt: idx))
+            } label: {
+                Group {
+                    if let img {
+                        Image(platformImage: img).resizable().scaledToFill()
+                    } else {
+                        Rectangle().fill(.quaternary)
+                            .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .desktopHoverLift(cornerRadius: 12)
+            .help("\(f.name) (\(f.sizeLabel)) · 눌러서 미리보기")
+            .accessibilityLabel("\(f.name) 이미지 미리보기")
+
+            removeButton(for: f)
+        }
+    }
+
+    private func fileChip(for f: OutgoingFile) -> some View {
+        let kind = FileTypeDetector.detect(fileName: f.name, contentType: f.contentType, data: f.data)
+        let tint = ViewerTheme.tint(for: kind)
+        let badge = FileTypeDetector.formatBadge(for: f.name, kind: kind)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return ZStack(alignment: .topTrailing) {
+            Button {
+                Haptics.tap()
+                previewBox.track(f.previewCacheKey)
+                openFile(.single(f.fileDescriptor))
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(tint.opacity(0.14))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: kind.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(tint)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(f.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("\(badge) · \(f.sizeLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .frame(minWidth: 132, maxWidth: 210, minHeight: 56, maxHeight: 56, alignment: .leading)
+                .background(.background.secondary, in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .desktopHoverLift(cornerRadius: 12)
+            .help("\(f.name) (\(f.sizeLabel)) · 눌러서 미리보기")
+            .accessibilityLabel("\(f.name) 파일 미리보기")
+
+            removeButton(for: f)
+        }
+    }
+
+    private func removeButton(for f: OutgoingFile) -> some View {
+        Button {
+            Haptics.tap()
+            let key = f.previewCacheKey
+            withAnimation(.snappy) { files.removeAll { $0.id == f.id } }
+            previewBox.evict(key)
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 16))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, Color.black.opacity(0.72))
+        }
+        .buttonStyle(.plain)
+        .offset(x: 6, y: -6)
+        .accessibilityLabel("\(f.name) 첨부 삭제")
     }
 }
 
@@ -258,6 +375,9 @@ struct Composer: View {
                         #if os(macOS)
                         .textFieldStyle(.plain)
                         .composerReturnKey(send: submit)
+                        .onPasteCommand(of: [.fileURL, .png, .tiff, .jpeg]) { providers in
+                            OutgoingFile.loadFromPaste(providers) { f in files.append(f) }
+                        }
                         #endif
                     VoiceMicButton(
                         voice: voice,
@@ -356,13 +476,10 @@ struct Composer: View {
         let reply = store.replyDraft[roomId]
         if files.isEmpty {
             store.send(t, in: roomId, replyTo: reply)
-        } else if let reply {
-            // a 댓글 goes as its own text line (a file caption cannot carry it)
-            for f in files { store.share(f.data, name: f.name, contentType: f.contentType, in: roomId) }
-            if !t.isEmpty { store.send(t, in: roomId, replyTo: reply) }
         } else {
-            for (i, f) in files.enumerated() {
-                store.share(f.data, name: f.name, contentType: f.contentType, in: roomId, caption: i == files.count - 1 ? t : "")
+            let pendingAtts = files.map { PendingAttachment(name: $0.name, contentType: $0.contentType, data: $0.data) }
+            store.sendWithAttachments(t, files: pendingAtts, in: roomId, replyTo: reply) { url, data in
+                ImageLoader.shared.seed(url, data: data)
             }
         }
         let sentFiles = files

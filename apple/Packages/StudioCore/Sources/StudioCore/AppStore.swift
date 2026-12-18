@@ -1,17 +1,54 @@
 import Foundation
 import Observation
 
+/// An image or file attached to a pending outgoing message (shown optimistically before server echo).
+public struct PendingAttachment: Identifiable, Hashable, Sendable, Codable {
+    public var id: String
+    public var name: String
+    public var contentType: String
+    public var data: Data
+    public var isImage: Bool {
+        FileTypeDetector.detect(fileName: name, contentType: contentType, data: data) == .image
+    }
+    public init(id: String = UUID().uuidString, name: String, contentType: String, data: Data) {
+        self.id = id; self.name = name; self.contentType = contentType; self.data = data
+    }
+}
+
 /// A message the owner wrote that the server has not echoed yet.
 public struct PendingMessage: Identifiable, Hashable, Sendable, Codable {
     public var id: String
     public var channel: String
     public var text: String
     public var imageData: Data?
+    public var attachments: [PendingAttachment]? = nil
     public var at: Date
     public var seq: Int?
     public var failed: Bool
     /// 댓글: the line this message answers (shown as a quote while it sends; resent with the message).
     public var replyTo: ReplyRef? = nil
+
+    public init(
+        id: String,
+        channel: String,
+        text: String,
+        imageData: Data? = nil,
+        attachments: [PendingAttachment]? = nil,
+        at: Date,
+        seq: Int? = nil,
+        failed: Bool,
+        replyTo: ReplyRef? = nil
+    ) {
+        self.id = id
+        self.channel = channel
+        self.text = text
+        self.imageData = imageData
+        self.attachments = attachments
+        self.at = at
+        self.seq = seq
+        self.failed = failed
+        self.replyTo = replyTo
+    }
 }
 
 public enum ConnectionState: Equatable, Sendable {
@@ -409,7 +446,7 @@ public final class AppStore {
     var pendingKey: String { "ax.studio.pending.\(cache.scope)" }
 
     func savePending() {
-        let textOnly = pending.filter { $0.imageData == nil && $0.seq == nil }
+        let textOnly = pending.filter { $0.imageData == nil && ($0.attachments?.isEmpty ?? true) && $0.seq == nil }
         if let data = try? JSONEncoder().encode(textOnly) { UserDefaults.standard.set(data, forKey: pendingKey) }
     }
 
@@ -451,8 +488,13 @@ public final class AppStore {
 
     public func retry(_ p: PendingMessage) {
         pending.removeAll { $0.id == p.id }
-        if let data = p.imageData { share(data, name: "image.jpg", contentType: "image/jpeg", in: p.channel, caption: p.text) }
-        else { send(p.text, in: p.channel, replyTo: p.replyTo) }
+        if let atts = p.attachments, !atts.isEmpty {
+            sendWithAttachments(p.text, files: atts, in: p.channel, replyTo: p.replyTo)
+        } else if let data = p.imageData {
+            share(data, name: "image.jpg", contentType: "image/jpeg", in: p.channel, caption: p.text)
+        } else {
+            send(p.text, in: p.channel, replyTo: p.replyTo)
+        }
     }
 
     public func choose(_ choice: Choice, in room: String) {
@@ -492,21 +534,134 @@ public final class AppStore {
         }
     }
 
+    /// Sends a message with one or more attached images/files in a single bubble when the server supports `latte-attachments`,
+    /// falling back to `share(...)` on older servers.
+    public func sendWithAttachments(
+        _ text: String,
+        files: [PendingAttachment],
+        in room: String,
+        replyTo: ReplyRef? = nil,
+        onUploaded: (@MainActor @Sendable (String, Data) -> Void)? = nil
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !files.isEmpty else {
+            if !trimmed.isEmpty { send(trimmed, in: room, replyTo: replyTo) }
+            return
+        }
+        guard let client else { return }
+        if !capabilities.has("latte-attachments") {
+            if let reply = replyTo {
+                for f in files { share(f.data, name: f.name, contentType: f.contentType, in: room) }
+                if !trimmed.isEmpty { send(trimmed, in: room, replyTo: reply) }
+            } else {
+                for (i, f) in files.enumerated() {
+                    share(f.data, name: f.name, contentType: f.contentType, in: room, caption: i == files.count - 1 ? trimmed : "")
+                }
+            }
+            return
+        }
+        let generation = lifecycle
+        let id = UUID().uuidString
+        let reply = capabilities.has("reply") ? replyTo : nil
+        pending.append(PendingMessage(
+            id: id,
+            channel: room,
+            text: trimmed,
+            imageData: files.first(where: \.isImage)?.data,
+            attachments: files,
+            at: .now,
+            failed: false,
+            replyTo: reply
+        ))
+        Task { [weak self] in
+            struct UploadResp: Decodable {
+                var attachment: Attachment?
+                var id: String?
+                var name: String?
+                var contentType: String?
+                var size: Int?
+                var url: String?
+                var kind: String?
+            }
+            do {
+                var uploaded: [Attachment] = []
+                for f in files {
+                    let resp: UploadResp = try await client.upload("latte/attach", data: f.data, contentType: f.contentType, fileName: f.name)
+                    let att: Attachment
+                    if let a = resp.attachment {
+                        att = a
+                    } else if let aid = resp.id, let url = resp.url {
+                        att = Attachment(
+                            id: aid,
+                            name: resp.name ?? f.name,
+                            contentType: resp.contentType ?? f.contentType,
+                            size: resp.size ?? f.data.count,
+                            url: url,
+                            kind: resp.kind
+                        )
+                    } else {
+                        throw APIError.decoding("Missing attachment response")
+                    }
+                    uploaded.append(att)
+                    onUploaded?(att.url, f.data)
+                }
+                guard let self, self.lifecycle == generation, self.client === client else { return }
+                var body: [String: JSONValue] = [
+                    "text": .string(trimmed),
+                    "clientId": .string(id),
+                    "attachments": .array(uploaded.map { a in
+                        var obj: [String: JSONValue] = [
+                            "id": .string(a.id),
+                            "name": .string(a.name),
+                            "contentType": .string(a.contentType),
+                            "url": .string(a.url),
+                            "kind": .string(a.kind ?? (a.isImage ? "image" : "file")),
+                        ]
+                        if let sz = a.size { obj["size"] = .number(Double(sz)) }
+                        return .object(obj)
+                    }),
+                ]
+                if !room.isEmpty { body["channel"] = .string(room) }
+                if let reply { body["replyTo"] = .number(Double(reply.seq)) }
+                let r: OKResponse = try await client.post("messages", json: body)
+                guard self.lifecycle == generation, self.client === client else { return }
+                if let i = self.pending.firstIndex(where: { $0.id == id }) {
+                    if let s = r.seq, self.seen.contains(s) { self.pending.remove(at: i) } else { self.pending[i].seq = r.seq }
+                }
+            } catch {
+                guard let self, self.lifecycle == generation, self.client === client else { return }
+                if let i = self.pending.firstIndex(where: { $0.id == id }) { self.pending[i].failed = true }
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
     /// Sends an image or file into a room (`share`, `x-channel` for team rooms). The caption goes only as `x-caption`:
     /// the server posts it as the owner's line (ax-devstudio #175), so sending it again would show it twice.
     public func share(_ data: Data, name: String, contentType: String, in room: String, caption: String = "") {
         guard let client else { return }
         let generation = lifecycle
         let id = UUID().uuidString
-        pending.append(PendingMessage(id: id, channel: room, text: caption.isEmpty ? name : caption, imageData: contentType.hasPrefix("image/") ? data : nil, at: .now, failed: false))
+        let att = PendingAttachment(name: name, contentType: contentType, data: data)
+        pending.append(PendingMessage(
+            id: id,
+            channel: room,
+            text: caption,
+            imageData: att.isImage ? data : nil,
+            attachments: [att],
+            at: .now,
+            failed: false
+        ))
         Task { [weak self] in
-            var headers: [String: String] = [:]
+            var headers: [String: String] = ["x-client-id": id]
             if !room.isEmpty { headers["x-channel"] = room.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? room }
             if !caption.isEmpty { headers["x-caption"] = caption.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "" }
             do {
                 let r: OKResponse = try await client.upload("share", data: data, contentType: contentType, fileName: name, headers: headers)
                 guard let self, self.lifecycle == generation, self.client === client else { return }
-                if let i = self.pending.firstIndex(where: { $0.id == id }) { self.pending[i].seq = r.seq }
+                if let i = self.pending.firstIndex(where: { $0.id == id }) {
+                    if let s = r.seq, self.seen.contains(s) { self.pending.remove(at: i) } else { self.pending[i].seq = r.seq }
+                }
                 try? await Task.sleep(for: .seconds(4))
                 guard self.lifecycle == generation, self.client === client else { return }
                 self.pending.removeAll { $0.id == id && $0.seq != nil }

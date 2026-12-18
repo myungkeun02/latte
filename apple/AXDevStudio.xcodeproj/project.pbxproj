@@ -11,7 +11,6 @@
 		0609B6328D4EE3D7C4EDFA92 /* AgentLogo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85194309B5761CBBC10C3C41 /* AgentLogo.swift */; };
 		0619EF33FDB68DBE882A2BB4 /* DevSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7ED9A1BC364A53817B7B218 /* DevSheets.swift */; };
 		06476ECBF995C8FF8FE8823E /* FileThumbnailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0099D15B775167657E0018 /* FileThumbnailView.swift */; };
-		084DFC0F03C05AD1C181CA8D /* LatteCorgiView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CD6E68D34ED351699699C89 /* LatteCorgiView.swift */; };
 		08D964AA0FC3E8CF5F4CF1A0 /* LOGOS.md in Resources */ = {isa = PBXBuildFile; fileRef = 7891EBFE3272F910A299F4D4 /* LOGOS.md */; };
 		0B39EC7DE4393049D976E6DB /* DevTerminalPaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F88286F2732030CDE037A38 /* DevTerminalPaneView.swift */; };
 		0C3C51C07EDB4B95E1B20864 /* DevFanoutCompareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA17D47768D0C767CB8FB205 /* DevFanoutCompareView.swift */; };
@@ -128,7 +127,6 @@
 		F0575B1DBFF6A400C7511EC5 /* PairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 336DCD115C1FE98625C063E8 /* PairView.swift */; };
 		F0F8C3B4EA2B7632E88CEABB /* ArchiveViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E81E637206D294E56A1C03F /* ArchiveViewerView.swift */; };
 		F38590A1D7D96E11B796C3D9 /* VoiceInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 464423263D652B03DBD07328 /* VoiceInputController.swift */; };
-		F584200728F06CF8A82B70DE /* LatteCorgiView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CD6E68D34ED351699699C89 /* LatteCorgiView.swift */; };
 		F65354489E4942D7CDEEF577 /* AXStudioWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AB6D24AA8F52AE9B9ACE515 /* AXStudioWidgets.swift */; };
 		F66615992271F0896012A01B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CA643ECB6280624716A604FE /* Assets.xcassets */; };
 		FB4389A57FABC2BB13301733 /* DetachedWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CBE70A76B08AA1BC480E545 /* DetachedWindowView.swift */; };
@@ -210,7 +208,6 @@
 		8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
 		96CB8D6F6E68F4C0A630C0A1 /* AIScreenKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIScreenKit.swift; sourceTree = "<group>"; };
 		9B25BF171F889D3CD3BF62BC /* MediaViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaViewerView.swift; sourceTree = "<group>"; };
-		9CD6E68D34ED351699699C89 /* LatteCorgiView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LatteCorgiView.swift; sourceTree = "<group>"; };
 		9E6EDA202C9BC91705BCAA73 /* ImageGalleryViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageGalleryViewer.swift; sourceTree = "<group>"; };
 		A1CA18C8FB5CB578E7074315 /* DevBrowserPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevBrowserPreview.swift; sourceTree = "<group>"; };
 		A34DA84805538E4BFEE4DF86 /* AXDevStudioWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = AXDevStudioWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -389,7 +386,6 @@
 				0B743E0F89A0EE86EDC9199D /* DesktopKit.swift */,
 				2D78B8BA5089A087316F3205 /* Intents.swift */,
 				4E702C29E600869DF2D7F770 /* LatteAsk.swift */,
-				9CD6E68D34ED351699699C89 /* LatteCorgiView.swift */,
 				8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */,
 				A41EC35377EA6C817F5BC33E /* TodoFlow.swift */,
 				53FF69813FEF2E007BAF6B77 /* UsageChipsView.swift */,
@@ -664,7 +660,6 @@
 				3754D7CBC7E706844E74ECD3 /* InboxView.swift in Sources */,
 				2938F10D852A9F6156E14B7E /* Intents.swift in Sources */,
 				88935B69F84C67D768572A72 /* LatteAsk.swift in Sources */,
-				F584200728F06CF8A82B70DE /* LatteCorgiView.swift in Sources */,
 				9642C3FF0DBB10E0F3B2316D /* MarkdownView.swift in Sources */,
 				7A35319880377BA8C2FDB5A7 /* MediaViewerView.swift in Sources */,
 				234C50E396C4969565648FFF /* PDFViewerView.swift in Sources */,
@@ -725,7 +720,6 @@
 				823E603817321583C85A9CC4 /* InboxView.swift in Sources */,
 				940BC3520D2CBFBC6F3032D4 /* Intents.swift in Sources */,
 				5E5C532E45DCDEADBA7F3A33 /* LatteAsk.swift in Sources */,
-				084DFC0F03C05AD1C181CA8D /* LatteCorgiView.swift in Sources */,
 				494AB303901E60A815D1281F /* MarkdownView.swift in Sources */,
 				3690C034EA72CBBA830E3811 /* MediaViewerView.swift in Sources */,
 				600808894B81EFA31EA9A6D3 /* MenuBarPanel.swift in Sources */,
@@ -847,7 +841,7 @@
 					"@executable_path/../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AX_MAC_BUNDLE_ID)";
-				PRODUCT_NAME = AXDevStudio;
+				PRODUCT_NAME = Latte;
 				SDKROOT = macosx;
 			};
 			name = Debug;
@@ -865,7 +859,7 @@
 					"@executable_path/../Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AX_MAC_BUNDLE_ID)";
-				PRODUCT_NAME = AXDevStudio;
+				PRODUCT_NAME = Latte;
 				SDKROOT = macosx;
 			};
 			name = Release;
@@ -883,7 +877,7 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AX_BUNDLE_ID)";
-				PRODUCT_NAME = AXDevStudio;
+				PRODUCT_NAME = Latte;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -936,7 +930,7 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(AX_BUNDLE_ID)";
-				PRODUCT_NAME = AXDevStudio;
+				PRODUCT_NAME = Latte;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};

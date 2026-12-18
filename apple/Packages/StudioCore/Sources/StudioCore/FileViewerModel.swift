@@ -459,11 +459,30 @@ public struct FileDescriptor: Identifiable, Hashable, Sendable {
     public static func from(devImage: DevImageRef) -> FileDescriptor {
         let hasName = devImage.name?.isEmpty == false
         let name = hasName ? devImage.name! : "attachment-\(devImage.id).png"
+        let contentType = devImage.contentType ?? (hasName ? nil : "image/png")
+        let size = devImage.size.map(Int64.init) ?? devImage.localData.map { Int64($0.count) }
+        let source: FileSource = {
+            if let data = devImage.localData { return .data(data) }
+            let trimmed = devImage.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("file://"), let u = URL(string: trimmed), FileManager.default.fileExists(atPath: u.path) {
+                return .local(u)
+            }
+            if trimmed.hasPrefix("/"), FileManager.default.fileExists(atPath: trimmed) {
+                return .local(URL(fileURLWithPath: trimmed))
+            }
+            return .remote(ref: devImage.url)
+        }()
+        let kindOverride: ViewerFileKind? = {
+            if devImage.kind == "image", contentType?.lowercased() != "image/svg+xml" { return .image }
+            return nil
+        }()
         return FileDescriptor(
             id: "dev-\(devImage.id)",
             name: name,
-            contentType: hasName ? nil : "image/png",
-            source: .remote(ref: devImage.url)
+            contentType: contentType,
+            size: size,
+            source: source,
+            kindOverride: kindOverride
         )
     }
 

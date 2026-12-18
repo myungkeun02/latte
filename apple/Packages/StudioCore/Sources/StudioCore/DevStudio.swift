@@ -1384,7 +1384,70 @@ public struct DevTool: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
-public struct DevImageRef: Codable, Sendable, Hashable, Identifiable { public var id: String; public var url: String; public var name: String? }
+public struct DevImageRef: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var url: String
+    public var name: String?
+    public var contentType: String?
+    public var size: Int?
+    public var kind: String?
+    /// Optional local bytes for instant optimistic rendering before server echo (never serialized).
+    public var localData: Data?
+
+    public init(
+        id: String,
+        url: String,
+        name: String? = nil,
+        contentType: String? = nil,
+        size: Int? = nil,
+        kind: String? = nil,
+        localData: Data? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.contentType = contentType
+        self.size = size
+        self.kind = kind
+        self.localData = localData
+    }
+
+    enum CodingKeys: String, CodingKey { case id, url, name, contentType, size, kind }
+
+    public init(from decoder: Decoder) throws {
+        // Backwards compatibility with older turns storing plain string paths/URLs (`images: string[]`).
+        if let single = try? decoder.singleValueContainer(), let raw = try? single.decode(String.self) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.id = trimmed
+            self.url = trimmed
+            let last = (trimmed as NSString).lastPathComponent
+            self.name = last.isEmpty ? nil : last
+            self.contentType = nil
+            self.size = nil
+            self.kind = nil
+            self.localData = nil
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        url = (try? c.decode(String.self, forKey: .url)) ?? ""
+        name = try? c.decodeIfPresent(String.self, forKey: .name)
+        contentType = try? c.decodeIfPresent(String.self, forKey: .contentType)
+        size = try? c.decodeIfPresent(Int.self, forKey: .size)
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        localData = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encodeIfPresent(name, forKey: .name)
+        try c.encodeIfPresent(contentType, forKey: .contentType)
+        try c.encodeIfPresent(size, forKey: .size)
+        try c.encodeIfPresent(kind, forKey: .kind)
+    }
+}
 public struct DevFrom: Codable, Sendable, Hashable { public var sessionId: String; public var title: String; public var host: String? }
 public struct DevReview: Codable, Sendable, Hashable {
     public struct Issue: Codable, Sendable, Hashable { public var severity: String; public var file: String?; public var detail: String }
@@ -1564,8 +1627,18 @@ public struct DevTurn: Codable, Sendable, Hashable, Identifiable {
         return out
     }
 
-    public init(id: String, role: String, model: String? = nil, text: String, at: Date = .now, status: String? = nil) {
+    public init(
+        id: String,
+        role: String,
+        model: String? = nil,
+        text: String,
+        at: Date = .now,
+        status: String? = nil,
+        images: [DevImageRef]? = nil,
+        attachments: [Attachment]? = nil
+    ) {
         self.id = id; self.role = role; self.model = model; self.text = text; self.at = at; self.status = status
+        self.images = images; self.attachments = attachments
     }
 
     enum CodingKeys: String, CodingKey { case id, role, model, vendor, text, at, status, diffStat, tools, images, attachments, from, review, usage, collabRole, to, permissions, proposals, ownerAsks, fromReport, interrupted, aborted
@@ -1808,7 +1881,13 @@ public struct DevPreview: Decodable, Sendable {
     }
 }
 
-public struct DevAttachResult: Decodable, Sendable { public var id: String; public var url: String }
+public struct DevAttachResult: Decodable, Sendable {
+    public var id: String
+    public var url: String
+    public var name: String?
+    public var contentType: String?
+    public var size: Int?
+}
 
 /// Events on `GET dev/stream`.
 public enum DevStreamEvent: Sendable {

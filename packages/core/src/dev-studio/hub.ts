@@ -775,6 +775,7 @@ export class DevHub {
     if (!this.remote(host)) return t;
     const out: DevTurn = { ...t };
     if (t.images?.length) out.images = t.images.map((i) => ({ ...i, id: `${host}/${i.id}`, url: `dev/attach/${host}/${i.id}` }));
+    if (t.attachments?.length) out.attachments = t.attachments.map((a) => ({ ...a, id: `${host}/${a.id}`, url: `dev/attach/${host}/${a.id}` }));
     if (t.from && t.from.sessionId && t.from.host === host) out.from = { ...t.from, sessionId: this.toGlobal(host, t.from.sessionId) };
     if (t.proposals?.length) out.proposals = t.proposals.map((p) => this.globalProposal(host, p));
     if (t.ownerAsks?.length) out.ownerAsks = t.ownerAsks.map((a) => this.globalAsk(host, a));

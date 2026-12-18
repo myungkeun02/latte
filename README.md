@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="./docs/assets/latte-corgi-icon.png" alt="AX DevStudio — Latte the Welsh Corgi" width="140" />
+<img src="./docs/assets/latte-corgi-icon.png" alt="Latte — Apple-Native Multi-AI Coding Studio" width="140" />
 
-# AX DevStudio
+# Latte
 
 ### Apple-Native Multi-AI Coding Orchestration Studio
 
-**Give one task to one session — AX DevStudio automatically fans out across different AI models, enforces cross-vendor code review, runs live Browser & iOS Simulator QA, and reports back to your Mac and iPhone.**
+**Give one task to one session — Latte automatically fans out across different AI models, enforces cross-vendor code review, runs live Browser & iOS Simulator QA, and reports back to your Mac and iPhone.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
@@ -20,18 +20,18 @@
 
 ---
 
-## ✨ Why AX DevStudio?
+## ✨ Why Latte?
 
-AI coding workflows today shatter across half a dozen terminals, separate vendor CLIs, manual git worktrees, unreviewed agent diffs, and tethered desks. **AX DevStudio** brings everything into one native, zero-Electron Apple studio built around a simple premise:
+AI coding workflows today shatter across half a dozen terminals, separate vendor CLIs, manual git worktrees, unreviewed agent diffs, and tethered desks. **Latte** brings everything into one native, zero-Electron Apple studio built around a simple premise:
 
 > **One prompt in. Multi-model execution, cross-vendor verification, and visual QA out.**
 
-| | What AX DevStudio Does Out of the Box |
+| | What Latte Does Out of the Box |
 |---|---|
 | 🤖 **Built-In Multi-Model Harness** | Enabled by default on every root session. Automatically splits multi-file work into parallel **git worktree subsessions** using the best **live-detected models** installed on your Mac (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Gemini`) and attaches mandatory **cross-family review** (`Anthropic` ↔ `OpenAI` ↔ `Google` / `DeepSeek`). |
-| 🐶 **Meet Latte (Dev Control Tower)** | Our animated Welsh Corgi engineering chief-of-staff monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
+| ⚡ **Latte Control Tower** | A dedicated engineering chief-of-staff that monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
 | 🧪 **Autonomous Browser & iOS Simulator QA** | Built-in right-side **Live iOS Simulator** (`xcrun simctl`) and **Browser Preview + Design Mode** (`aside` CLI / Chromium QA) let agents boot simulators, capture screenshots, test live DOM/UI, and verify visually before declaring done. |
-| 🗂️ **Familiar Session-First Workspace** | Clean developer sidebar with **Main-Session Working Rollup** (when subsessions work, the root session rises cleanly to the top; expand `>` to inspect nested worker trees), inline generated image previews, built-in `FileViewer`, PTY terminal, and diff annotator. |
+| 🗂️ **Familiar Session-First Workspace** | Clean developer sidebar with **Main-Session Working Rollup** (when subsessions work, the root session rises cleanly to the top; expand `>` to inspect nested worker trees), inline attached & generated image previews, built-in `FileViewer`, PTY terminal, and diff annotator. |
 | 📱 **Mac + iPhone Anywhere (Zero Tailscale)** | Pair your iPhone in 10 seconds via QR code using the self-hostable **Cloud Relay + APNs Push Server** — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
 | 🔄 **Live Model Discovery & Safe CLI Updater** | Dynamically probes installed CLIs for their latest models and checks/updates `claude`, `codex`, `opencode`, `gemini`, `agy`, and `aside` safely (allowlisted `execFile` only — never `curl \| sh`). |
 
@@ -69,9 +69,9 @@ flowchart LR
 
 Built 100% in **SwiftUI** for **macOS, iPadOS, and iOS 26.1+ (Liquid Glass)** — fast startup, low memory footprint, native gestures, keyboard shortcuts, and Widgets:
 
-- **Unified Session-First Sidebar**: `+ 새 세션`, animated Welsh Corgi **Latte** shortcut, attention badge, `작업 중` main-session rollup (`>` expandable subsession trees), session search, compact token/rate-limit footer, and 1-click Settings / CLI Updates / iPhone QR.
+- **Unified Session-First Sidebar**: `+ 새 세션`, **Latte** control-tower shortcut, attention badge, `작업 중` main-session rollup (`>` expandable subsession trees), session search, compact token/rate-limit footer, and 1-click Settings / CLI Updates / iPhone QR.
 - **Resizable Split Workspace**: Pair your session chat side-by-side with **Diff Annotator**, **Browser Preview + Design Mode** (DOM/React Fiber inspector), **Live iOS Simulator Pane**, **Embedded SwiftTerm PTY Terminal**, **PRs**, and **GitHub/Linear Issues**.
-- **Inline Media & Built-In File Viewer**: Generated PNG/JPG/WebP/GIF images render inline as tappable thumbnails opening the built-in `ImageGalleryViewer`; workspace file paths open directly in `FileViewer` (code, PDF, media, QuickLook).
+- **Inline Attachments, Generated Media & Built-In File Viewer**: Both user-attached and agent-generated images render inline as tappable rounded thumbnails opening the built-in `ImageGalleryViewer`; attached files and workspace paths open directly in `FileViewer` (code, PDF, media, QuickLook).
 - **Clean Token & Subscription Rate-Limit Monitor**: Track 5-hour / 7-day windows, burn rate, and per-session token usage across Claude, Codex, OpenCode, and Antigravity with automatic rate-limit wait & fallback.
 
 ---
@@ -81,7 +81,7 @@ Built 100% in **SwiftUI** for **macOS, iPadOS, and iOS 26.1+ (Liquid Glass)** �
 ```mermaid
 flowchart TB
     subgraph Apple["Apple Native Apps (SwiftUI · macOS / iPadOS / iOS 26.1+)"]
-        Shell["Session-First Sidebar · Animated Latte Corgi · Usage & CLI Updates"]
+        Shell["Session-First Sidebar · Latte Control Tower · Usage & CLI Updates"]
         Workspace["Dev Session · Diff Annotator · Browser Preview · Live iOS Simulator · PTY"]
     end
 
@@ -139,12 +139,12 @@ pnpm test
 ### 2. Build & Install the Native macOS App
 
 ```bash
-# Builds Release AXDevStudio.app with bundled local daemon launcher and installs to /Applications
+# Builds Release Latte.app with bundled local daemon launcher and installs to /Applications
 apple/scripts/mac-install.sh
-open /Applications/AXDevStudio.app
+open /Applications/Latte.app
 ```
 
-On first launch, **AXDevStudio** automatically starts the bundled local daemon, connects over `127.0.0.1`, discovers your installed AI CLIs and latest models, and greets you with a single-screen Latte onboarding sheet.
+On first launch, **Latte** automatically starts the bundled local daemon, connects over `127.0.0.1`, discovers your installed AI CLIs and latest models, and greets you with a single-screen onboarding sheet.
 
 ### 3. Pair Your iPhone / iPad (Optional)
 

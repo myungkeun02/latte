@@ -72,10 +72,18 @@ struct WelcomeSheetView: View {
     var body: some View {
         VStack(spacing: 0) {
             Spacer(minLength: 8)
-            LatteCorgiView(size: 76, mood: .happy)
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-                .accessibilityHidden(true)
-            Text("AX DevStudio")
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1))
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.tint)
+            }
+            .frame(width: 68, height: 68)
+            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            .accessibilityHidden(true)
+            Text("Latte")
                 .font(.title.weight(.semibold))
                 .padding(.top, 14)
             Text("맥과 iPhone에서 AI 개발 세션을 한곳에.")
@@ -651,7 +659,7 @@ struct PairingQRCard: View {
     private var instructions: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("iPhone에서 연결하기").font(.headline)
-            step(1, "iPhone에 AX DevStudio를 설치해요.")
+            step(1, "iPhone에 Latte를 설치해요.")
             step(2, "카메라나 앱의 ‘QR 스캔’으로 왼쪽 코드를 찍어요.")
             step(3, "앱에 아래 6자리 코드가 채워지면 ‘연결’을 눌러요.")
         }

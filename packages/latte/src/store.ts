@@ -359,7 +359,13 @@ export class LatteStore {
       lastAt = ev.at;
       lastAuthor = ev.author?.name ?? (ev.type === 'message' && ev.role === 'owner' ? 'Developer' : 'Latte');
       if (ev.type === 'message' || ev.type === 'notice') {
-        preview = ev.text.replace(/\s+/g, ' ').trim().slice(0, 140);
+        const cleaned = ev.text.replace(/\s+/g, ' ').trim();
+        if (cleaned) {
+          preview = cleaned.slice(0, 140);
+        } else if (ev.type === 'message' && ev.attachments?.length) {
+          const names = ev.attachments.map((a) => a.name).join(', ');
+          preview = `[첨부] ${names}`.slice(0, 140);
+        }
       } else if (ev.type === 'card') {
         preview = ev.summary.replace(/\s+/g, ' ').trim().slice(0, 140);
       }

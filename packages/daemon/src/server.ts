@@ -484,7 +484,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const features = ['devstudio', 'devorg', 'devprs', 'devissues', 'usage', 'models', 'pty', 'files', 'cli-updates', 'simulator', 'browser'];
       if (opts.push) features.push('push');
       if (opts.activity) features.push('liveactivity');
-      if (opts.latteRouter) features.push('latte', 'latte-ask', 'read-sync');
+      if (opts.latteRouter) features.push('latte', 'latte-ask', 'latte-attachments', 'read-sync');
       const actions: Record<string, string[]> = {};
       for (const [name, v] of Object.entries(views)) {
         if (v.actions?.length) actions[name] = v.actions;

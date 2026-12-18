@@ -284,10 +284,20 @@ struct DevOverview: View {
 
     private var hero: some View {
         let vendors = Vendor.activeHeaderVendors(from: dev.models)
-        let corgiMood: LatteCorgiMood = dev.running.isEmpty ? .idle : .working
+        let working = !dev.running.isEmpty
         return HStack(alignment: .center, spacing: 18) {
-            LatteCorgiView(size: 88, mood: corgiMood)
-                .help(dev.running.isEmpty ? "라떼가 새 작업을 기다리고 있어요" : "에이전트 \(dev.running.count)개가 열심히 일하고 있어요")
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1))
+                Image(systemName: working ? "sparkles" : "terminal.fill")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(.tint)
+                    .symbolEffect(.pulse, options: .repeating, isActive: working)
+            }
+            .frame(width: 68, height: 68)
+            .glassEffect(.regular, in: .rect(cornerRadius: 18))
+            .help(working ? "에이전트 \(dev.running.count)개가 열심히 일하고 있어요" : "새 개발 작업을 기다리고 있어요")
 
             VStack(alignment: .leading, spacing: 8) {
                 Button { showProvidersInfo.toggle() } label: {

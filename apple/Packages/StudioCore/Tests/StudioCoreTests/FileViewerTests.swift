@@ -100,6 +100,74 @@ final class FileViewerTests: XCTestCase {
         XCTAssertFalse(txtNamedImageMime.isImage)
     }
 
+    func testDevImageRefLegacyStringAndRichMetadataDecoding() throws {
+        let json = """
+        [
+          "dev/attach/legacy-img.png",
+          "/tmp/nonexistent-local-shot.jpg",
+          {
+            "id": "abc123",
+            "url": "dev/attach/abc123",
+            "name": "spec.pdf",
+            "contentType": "application/pdf",
+            "size": 4096,
+            "kind": "file"
+          },
+          {
+            "id": "img99",
+            "url": "dev/attach/img99",
+            "name": "preview.png",
+            "contentType": "image/png",
+            "size": 1234,
+            "kind": "image"
+          }
+        ]
+        """
+        let refs = try JSONDecoder().decode([DevImageRef].self, from: Data(json.utf8))
+        XCTAssertEqual(refs.count, 4)
+
+        // Legacy string refs keep URL and inferred filename
+        XCTAssertEqual(refs[0].url, "dev/attach/legacy-img.png")
+        XCTAssertEqual(refs[0].name, "legacy-img.png")
+        let d0 = FileDescriptor.from(devImage: refs[0])
+        XCTAssertEqual(d0.kind, .image)
+        XCTAssertEqual(d0.source, .remote(ref: "dev/attach/legacy-img.png"))
+
+        // Rich non-image file preserves MIME, size, and non-image kind
+        XCTAssertEqual(refs[2].contentType, "application/pdf")
+        XCTAssertEqual(refs[2].size, 4096)
+        XCTAssertEqual(refs[2].kind, "file")
+        let d2 = FileDescriptor.from(devImage: refs[2])
+        XCTAssertEqual(d2.kind, .pdf)
+        XCTAssertEqual(d2.size, 4096)
+        XCTAssertEqual(d2.source, .remote(ref: "dev/attach/abc123"))
+
+        // Optimistic localData yields `.data(...)` for immediate preview before remote reload
+        let bytes = Data([0x89, 0x50, 0x4E, 0x47])
+        let optimistic = DevImageRef(
+            id: "opt1",
+            url: "dev/attach/opt1",
+            name: "shot.png",
+            contentType: "image/png",
+            size: bytes.count,
+            kind: "image",
+            localData: bytes
+        )
+        let dOpt = FileDescriptor.from(devImage: optimistic)
+        XCTAssertEqual(dOpt.kind, .image)
+        XCTAssertEqual(dOpt.source, .data(bytes))
+
+        // Attachment decodes `kind` cleanly
+        let attJSON = """
+        {"id":"f1","name":"notes.md","contentType":"text/markdown","size":512,"url":"latte/files/f1","kind":"file"}
+        """
+        let att = try JSONDecoder().decode(Attachment.self, from: Data(attJSON.utf8))
+        XCTAssertEqual(att.id, "f1")
+        XCTAssertEqual(att.kind, "file")
+        XCTAssertFalse(att.isImage)
+        XCTAssertEqual(FileDescriptor.from(attachment: att).kind, .markdown)
+    }
+
     func testDataSlicesWithNonZeroStartIndexAndTruncatedKoreanUTF8() throws {
         // Non-zero startIndex Data slice for MPEG-TS detection.
         var paddedTS = Data([0xAA, 0xBB, 0xCC, 0xDD])

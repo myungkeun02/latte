@@ -23,10 +23,27 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
     public var contentType: String
     public var size: Int?
     public var url: String
-    public var isImage: Bool { FileTypeDetector.detect(fileName: name, contentType: contentType) == .image }
+    public var kind: String?
+    public var isImage: Bool {
+        if kind == "image" { return true }
+        if kind == "file" { return false }
+        return FileTypeDetector.detect(fileName: name, contentType: contentType) == .image
+    }
 
-    public init(id: String, name: String, contentType: String, size: Int? = nil, url: String) {
-        self.id = id; self.name = name; self.contentType = contentType; self.size = size; self.url = url
+    public init(id: String, name: String, contentType: String, size: Int? = nil, url: String, kind: String? = nil) {
+        self.id = id; self.name = name; self.contentType = contentType; self.size = size; self.url = url; self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, contentType, size, url, kind }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
+        name = (try? c.decode(String.self, forKey: .name)) ?? "file"
+        contentType = (try? c.decodeIfPresent(String.self, forKey: .contentType)) ?? "application/octet-stream"
+        size = try? c.decodeIfPresent(Int.self, forKey: .size)
+        url = (try? c.decode(String.self, forKey: .url)) ?? ""
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
     }
 }
 

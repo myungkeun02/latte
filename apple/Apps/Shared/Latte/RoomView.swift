@@ -546,7 +546,7 @@ struct LatteWelcomeHeader: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            LatteCorgiView(size: 86, mood: isThinking ? .thinking : .idle)
+            LatteAvatar(size: 58, thinking: isThinking)
                 .padding(8)
                 .glassEffect(.regular, in: .circle)
             VStack(spacing: 4) {
@@ -710,7 +710,7 @@ struct RoomHeader: View {
         let channel = store.channels.first { $0.id == roomId }
         HStack(spacing: 8) {
             if roomId.isEmpty {
-                LatteCorgiAvatar(size: 28, mood: store.latteTyping ? .thinking : .idle, animated: true)
+                LatteAvatar(size: 28, thinking: store.latteTyping)
             } else {
                 Avatar(name: channel?.label ?? roomId, emoji: channel?.emoji, size: 28, tint: nil)
             }
@@ -755,7 +755,7 @@ struct MessageBubble: View {
             if mine { Spacer(minLength: 48) }
             if !mine {
                 if roomId.isEmpty && event.author == nil {
-                    LatteCorgiAvatar(size: 30, animated: false)
+                    LatteAvatar(size: 30)
                 } else {
                     Avatar(name: speaker, emoji: speakerEmoji, size: 30, tint: nil)
                 }
@@ -775,6 +775,11 @@ struct MessageBubble: View {
                 if let t = event.thread, t.start == true {
                     Label(t.title, systemImage: "rectangle.stack").font(.caption2.weight(.semibold)).foregroundStyle(.tint)
                 }
+                if mine {
+                    MessageAttachmentGallery(images: imageDescriptors, files: fileDescriptors, alignment: .trailing) { _, desc in
+                        if case .remote(let ref) = desc.source { openImage(ref) }
+                    }
+                }
                 if let text = event.text, !text.isEmpty {
                     MarkdownView(text: text, compact: true)
                         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -792,30 +797,10 @@ struct MessageBubble: View {
                     if let id = event.devSession, !id.isEmpty {
                         LatteDevSessionLink(sessionId: id)
                     }
-                }
-                ForEach(images) { a in
-                    Button { openImage(a.url) } label: {
-                        RemoteImage(ref: a.url).frame(width: 220, height: 220).clipShape(.rect(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                    .desktopHoverLift(cornerRadius: 16)
-                    .contextMenu {
-                        Button("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right") { openImage(a.url) }
-                        menu
+                    MessageAttachmentGallery(images: imageDescriptors, files: fileDescriptors, alignment: .leading) { _, desc in
+                        if case .remote(let ref) = desc.source { openImage(ref) }
                     }
                 }
-                if let img = event.imageUrl {
-                    Button { openImage(img) } label: {
-                        RemoteImage(ref: img).frame(width: 240, height: 160).clipShape(.rect(cornerRadius: 16))
-                    }
-                    .buttonStyle(.plain)
-                    .desktopHoverLift(cornerRadius: 16)
-                    .contextMenu {
-                        Button("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right") { openImage(img) }
-                        menu
-                    }
-                }
-                ForEach(files) { a in FileAttachmentCard(descriptor: .from(attachment: a)) }
                 if let links = event.links, !links.isEmpty {
                     ForEach(links, id: \.url) { l in
                         if let u = URL(string: l.url) { Link(destination: u) { Label(l.label, systemImage: "link").font(.footnote) }.buttonStyle(.glass) }
@@ -850,6 +835,14 @@ struct MessageBubble: View {
     }
     var images: [Attachment] { (event.attachments ?? []).filter(\.isImage) }
     var files: [Attachment] { (event.attachments ?? []).filter { !$0.isImage } }
+    var imageDescriptors: [FileDescriptor] {
+        var list = images.map(FileDescriptor.from(attachment:))
+        if let img = event.imageUrl, !img.isEmpty, !list.contains(where: { $0.source == .remote(ref: img) }) {
+            list.append(.from(imageRef: img))
+        }
+        return list
+    }
+    var fileDescriptors: [FileDescriptor] { files.map(FileDescriptor.from(attachment:)) }
 
     @ViewBuilder var menu: some View {
         if !event.isOwner && store.capabilities.has("reply") && (store.channels.first { $0.id == roomId }?.canWrite ?? true) {
@@ -1199,23 +1192,49 @@ struct NoticeRow: View {
 struct PendingBubble: View {
     @Environment(AppStore.self) private var store
     var p: PendingMessage
+
+    private var pendingDescriptors: (images: [FileDescriptor], files: [FileDescriptor]) {
+        if let atts = p.attachments, !atts.isEmpty {
+            let all = atts.map { att in
+                FileDescriptor(
+                    id: "pending-\(p.id)-\(att.id)",
+                    name: att.name,
+                    contentType: att.contentType,
+                    size: Int64(att.data.count),
+                    source: .data(att.data)
+                )
+            }
+            return (all.filter { $0.kind == .image }, all.filter { $0.kind != .image })
+        }
+        if let d = p.imageData {
+            let desc = FileDescriptor(
+                id: "pending-\(p.id)-image",
+                name: "image.jpg",
+                contentType: "image/jpeg",
+                size: Int64(d.count),
+                source: .data(d)
+            )
+            return ([desc], [])
+        }
+        return ([], [])
+    }
+
     var body: some View {
+        let grouped = pendingDescriptors
+        let trimmed = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack {
             Spacer(minLength: 48)
-            VStack(alignment: .trailing, spacing: 4) {
-                #if os(iOS)
-                if let d = p.imageData, let img = UIImage(data: d) {
-                    Image(uiImage: img).resizable().scaledToFill().frame(width: 200, height: 200).clipShape(.rect(cornerRadius: 16)).opacity(0.7)
+            VStack(alignment: .trailing, spacing: 6) {
+                if !grouped.images.isEmpty || !grouped.files.isEmpty {
+                    MessageAttachmentGallery(images: grouped.images, files: grouped.files, alignment: .trailing)
+                        .opacity(0.82)
                 }
-                #else
-                if let d = p.imageData, let img = NSImage(data: d) {
-                    Image(nsImage: img).resizable().scaledToFill().frame(width: 200, height: 200).clipShape(.rect(cornerRadius: 16)).opacity(0.7)
-                }
-                #endif
                 if let r = p.replyTo { ReplyQuote(reply: r) }
-                Text(p.text).padding(.horizontal, 14).padding(.vertical, 10)
-                    .foregroundStyle(.white)
-                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.accentColor.opacity(0.6)))
+                if !trimmed.isEmpty {
+                    Text(p.text).padding(.horizontal, 14).padding(.vertical, 10)
+                        .foregroundStyle(.white)
+                        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.accentColor.opacity(0.6)))
+                }
                 if p.failed {
                     Button("다시 보내기", systemImage: "arrow.clockwise") { store.retry(p) }.font(.caption).foregroundStyle(.red)
                 } else {
@@ -1237,7 +1256,7 @@ struct TypingIndicator: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             if roomId.isEmpty {
-                LatteCorgiAvatar(size: 30, mood: .thinking, animated: true)
+                LatteAvatar(size: 30, thinking: true)
             } else {
                 Avatar(name: who, emoji: nil, size: 30, tint: nil)
             }

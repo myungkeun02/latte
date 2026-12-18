@@ -1231,7 +1231,12 @@ public final class DevStore {
             } else if t.role == "user",
                       let i = turns.lastIndex(where: { $0.isLocal && $0.role == "user" && Self.sameOwnerText($0.text, t.text) }) {
                 // the server's copy of a message sent from here: it takes the local one's place (never shown twice)
-                turns[i] = t
+                var mergedTurn = t
+                if (mergedTurn.images?.isEmpty ?? true) && (mergedTurn.attachments?.isEmpty ?? true),
+                   let localImgs = turns[i].images, !localImgs.isEmpty {
+                    mergedTurn.images = localImgs
+                }
+                turns[i] = mergedTurn
             } else if t.collabRole == "consult",
                       let asking = turns.lastIndex(where: { $0.role == "assistant" && $0.isRunning && $0.collabRole != "consult" }) {
                 // a consult (question and answer) happens inside the asking turn: show it before that turn's answer,
@@ -1553,7 +1558,16 @@ public final class DevStore {
     /// `collab`: "discuss" | "build" | "ship" runs the server's multi-AI harness with `targets` as members (order matters).
     /// Returns `true` when the server accepted the message/queue, `false` on network or server failure (rolling back optimistic UI).
     @discardableResult
-    public func send(_ id: String, prompt: String, targets: [String], mode: String, images: [String], collab: String? = nil, testCommand: String? = nil) async -> Bool {
+    public func send(
+        _ id: String,
+        prompt: String,
+        targets: [String],
+        mode: String,
+        images: [String],
+        collab: String? = nil,
+        testCommand: String? = nil,
+        optimisticImages: [DevImageRef]? = nil
+    ) async -> Bool {
         var body: [String: JSONValue] = ["sessionId": .string(id), "prompt": .string(prompt), "mode": .string(mode)]
         if let collab, targets.count >= 2 {
             var c: [String: JSONValue] = ["kind": .string(collab), "members": .array(targets.map { .string($0) })]
@@ -1571,8 +1585,14 @@ public final class DevStore {
             let q = (details[id]?.queue ?? []) + [DevQueuedMessage(id: localId, text: prompt, images: images.isEmpty ? nil : images, targets: targets.isEmpty ? nil : targets, mode: mode)]
             setQueue(id, q)
         } else {
-            // Optimistic owner turn so the screen answers at once.
-            let optimistic = DevTurn(id: localId, role: "user", text: prompt, status: "done")
+            // Optimistic owner turn so the screen answers at once (carrying attached images/files immediately).
+            let optimistic = DevTurn(
+                id: localId,
+                role: "user",
+                text: prompt,
+                status: "done",
+                images: (optimisticImages?.isEmpty == false) ? optimisticImages : nil
+            )
             // Read first, then write: `details[id]?.turns = …details…` opens the write before the right side reads
             // `details` again, which is an exclusivity violation (crashed the app on every send).
             let withOptimistic = (details[id]?.turns ?? []) + [optimistic]
@@ -1628,9 +1648,15 @@ public final class DevStore {
         // turns the stream already added after the server built its page
         let earlierIds = Set(earlier.map(\.id))
         turns += oldTurns.filter { !pageIds.contains($0.id) && !$0.isLocal && !earlierIds.contains($0.id) }
-        if let local = oldTurns.first(where: { $0.id == localId }),
-           !turns.contains(where: { $0.role == "user" && Self.sameOwnerText($0.text, local.text) }) {
-            turns.append(local)
+        if let local = oldTurns.first(where: { $0.id == localId }) {
+            if let idx = turns.lastIndex(where: { $0.role == "user" && Self.sameOwnerText($0.text, local.text) }) {
+                if (turns[idx].images?.isEmpty ?? true) && (turns[idx].attachments?.isEmpty ?? true),
+                   let localImgs = local.images, !localImgs.isEmpty {
+                    turns[idx].images = localImgs
+                }
+            } else {
+                turns.append(local)
+            }
         }
         merged.turns = turns
         if !earlier.isEmpty { merged.firstIndex = old.firstIndex; merged.hasMore = old.hasMore }
@@ -2735,16 +2761,23 @@ public final class DevStore {
         return r["sessionId"]?.string ?? r["session"]?["id"]?.string
     }
 
+    /// Uploads all draft attachments and returns their server metadata paired with local bytes.
     /// A partial upload must never be treated as a complete message attachment set.
-    public func attachAll(_ files: [DevDraftAttachment]) async -> [String]? {
+    public func attachAllWithResults(_ files: [DevDraftAttachment]) async -> [(file: DevDraftAttachment, result: DevAttachResult)]? {
         if !files.isEmpty { error = nil }
-        var ids: [String] = []
+        var out: [(file: DevDraftAttachment, result: DevAttachResult)] = []
         for file in files {
             guard !Task.isCancelled else { return nil }
             guard let result = await attach(file.data, name: file.name, contentType: file.contentType) else { return nil }
-            ids.append(result.id)
+            out.append((file, result))
         }
-        return Task.isCancelled ? nil : ids
+        return Task.isCancelled ? nil : out
+    }
+
+    /// A partial upload must never be treated as a complete message attachment set.
+    public func attachAll(_ files: [DevDraftAttachment]) async -> [String]? {
+        guard let uploaded = await attachAllWithResults(files) else { return nil }
+        return uploaded.map(\.result.id)
     }
 
     public func attach(_ data: Data, name: String, contentType: String) async -> DevAttachResult? {

@@ -2,7 +2,7 @@
 // Override AX_TEAM_ID in Local.xcconfig (gitignored) for local device signing.
 AX_BUNDLE_ID = dev.axstudio.app
 AX_MAC_BUNDLE_ID = dev.axstudio.mac
-AX_DISPLAY_NAME = AX DevStudio
+AX_DISPLAY_NAME = Latte
 AX_TEAM_ID =
 AX_MARKETING_VERSION = 0.1.0
 AX_BUILD = 1

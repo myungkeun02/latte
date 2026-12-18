@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds AXDevStudioMac (Release) and installs it to /Applications/AXDevStudio.app.
+# Builds Latte (macOS Release) and installs it to /Applications/Latte.app.
 # Usage: apple/scripts/mac-install.sh
 set -euo pipefail
 
@@ -29,7 +29,7 @@ fi
   AX_GIT_COMMIT="$COMMIT" \
   build | grep -E "error:|BUILD (SUCCEEDED|FAILED)"
 
-APP="build/mac/Build/Products/Release/AXDevStudio.app"
+APP="build/mac/Build/Products/Release/Latte.app"
 [ -d "$APP" ] || { echo "error: missing built app at $APP" >&2; exit 1; }
 
 # Bundle a lightweight launcher for the local workspace daemon so first-run "Start Daemon" works immediately.
@@ -49,16 +49,17 @@ if [ -z "${AX_TEAM_ID:-}" ]; then
   codesign --force --deep --sign - "$APP" >/dev/null 2>&1
 fi
 
+pkill -x Latte >/dev/null 2>&1 || true
 pkill -x AXDevStudio >/dev/null 2>&1 || true
 sleep 0.4
-rm -rf /Applications/AXDevStudio.app
-mv "$APP" /Applications/AXDevStudio.app
+rm -rf /Applications/AXDevStudio.app /Applications/Latte.app
+mv "$APP" /Applications/Latte.app
 rm -rf build/mac
-touch /Applications/AXDevStudio.app
+touch /Applications/Latte.app
 
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [ -x "$LSREG" ]; then
-  "$LSREG" -f /Applications/AXDevStudio.app >/dev/null 2>&1 || true
+  "$LSREG" -f /Applications/Latte.app >/dev/null 2>&1 || true
 fi
 
-echo "Installed /Applications/AXDevStudio.app (build $BUILD, commit $COMMIT)"
+echo "Installed /Applications/Latte.app (build $BUILD, commit $COMMIT)"

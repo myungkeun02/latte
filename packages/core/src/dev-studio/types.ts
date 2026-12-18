@@ -451,6 +451,15 @@ export type DevApprovalMode = 'auto' | 'ask' | 'plan';
 export const DEV_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type DevEffort = typeof DEV_EFFORTS[number];
 
+export interface DevTurnAttachment {
+  id: string;
+  name: string;
+  contentType: string;
+  size?: number;
+  url: string;
+  kind?: 'image' | 'file';
+}
+
 export interface DevTurn {
   id: string;
   role: 'user' | 'assistant' | 'review' | 'tool' | 'system' | 'message';
@@ -465,7 +474,8 @@ export interface DevTurn {
   interrupted?: boolean;
   diffStat?: string;
   tools?: DevTool[];
-  images?: { id: string; url: string; name?: string }[];
+  images?: { id: string; url: string; name?: string; contentType?: string; size?: number; kind?: 'image' | 'file' }[];
+  attachments?: DevTurnAttachment[];
   from?: { sessionId: string; title: string; host: HostId };
   review?: DevReviewPayload;
   usage?: DevTurnUsage;

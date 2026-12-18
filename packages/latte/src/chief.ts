@@ -33,6 +33,7 @@ import type {
   AppEvent,
   CardAnswerBody,
   CardState,
+  MessageAttachment,
   MessageEvent,
   ReplyRef,
 } from './types.js';
@@ -95,6 +96,7 @@ export interface IncomingMessageInput {
   clientId?: string;
   channel?: string;
   replyTo?: number;
+  attachments?: MessageAttachment[];
 }
 
 export interface HandleMessageResult {
@@ -180,8 +182,9 @@ export class ChiefEngine {
     }
 
     const rawText = (input.text ?? input.nextAction ?? input.choice ?? '').trim();
-    if (!rawText) {
-      throw new Error('Message must provide non-empty text, choice, or nextAction.');
+    const attachments = input.attachments?.length ? input.attachments.slice(0, 12) : undefined;
+    if (!rawText && !attachments?.length) {
+      throw new Error('Message must provide non-empty text, choice, nextAction, or attachments.');
     }
 
     let replyRef: ReplyRef | undefined;
@@ -201,11 +204,24 @@ export class ChiefEngine {
       type: 'message',
       role: 'owner',
       text: redactSecrets(rawText),
+      ...(attachments?.length ? { attachments } : {}),
       author: { id: 'owner', name: 'Developer' },
       channel: input.channel,
       clientId: input.clientId,
       replyTo: replyRef,
     }) as MessageEvent;
+
+    const attachmentContext = attachments?.length
+      ? attachments
+          .map((a) => `- [${a.kind === 'image' ? 'image' : 'file'}] ${a.name} (${a.contentType}${a.size ? `, ${a.size} bytes` : ''})`)
+          .join('\n')
+      : '';
+    const effectiveInput = [
+      rawText || 'Attached file(s) for review.',
+      attachmentContext ? `\n[Attached files]\n${attachmentContext}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const directive = detectModelDirective(rawText, { disabledVendors: this.disabledVendors });
     const toolCtx: ToolExecutionContext = {
@@ -222,12 +238,12 @@ export class ChiefEngine {
     let finalPlan: PlannerOutput | null = null;
     let usedModelLabel = directive && !directive.unsupported ? directive.label : undefined;
 
-    const systemPrompt = await this.buildSystemPrompt(rawText, directive, previousUserMsg);
+    const systemPrompt = await this.buildSystemPrompt(effectiveInput, directive, previousUserMsg);
     const historyBlock = this.buildHistoryBlock();
     const scratchpad: string[] = [];
 
     for (let round = 0; round <= this.maxToolRounds; round++) {
-      const prompt = this.buildRoundPrompt(rawText, historyBlock, scratchpad, round === this.maxToolRounds);
+      const prompt = this.buildRoundPrompt(effectiveInput, historyBlock, scratchpad, round === this.maxToolRounds);
       const llmRes = await this.llm.complete({
         system: systemPrompt,
         prompt,

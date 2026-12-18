@@ -765,7 +765,7 @@ struct DevSessionView: View {
             }
         }
         ToolbarItem(placement: .primaryAction) {
-            Button { askLatteAboutSession() } label: { Label("라떼에게 묻기", systemImage: "pawprint.fill") }
+            Button { askLatteAboutSession() } label: { Label("라떼에게 묻기", systemImage: "sparkles") }
                 .help("이 세션의 상태·최근 오류를 라떼에게 물어봐요")
                 .disabled(session == nil)
         }
@@ -1081,34 +1081,23 @@ struct DevTurnView: View {
             devImgs.map(FileDescriptor.from(devImage:)).filter { $0.kind != .image }
                 + turnAtts.filter { !$0.isImage }.map(FileDescriptor.from(attachment:))
         )
+        let text = cleanUserText
+        let long = text.count > 600
         return HStack {
             Spacer(minLength: 60)
             VStack(alignment: .trailing, spacing: 6) {
-                ForEach(Array(imageDescriptors.enumerated()), id: \.offset) { idx, desc in
-                    if case .remote(let ref) = desc.source {
-                        Button {
-                            Haptics.tap()
-                            openFile(.gallery(imageDescriptors, startAt: idx))
-                        } label: {
-                            RemoteImage(ref: ref).frame(width: 160, height: 120).clipShape(.rect(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
+                MessageAttachmentGallery(images: imageDescriptors, files: fileDescriptors, alignment: .trailing)
+                if !text.isEmpty {
+                    Text(long && !expanded ? String(text.prefix(420)) + "…" : text)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .foregroundStyle(.white)
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.accentColor.gradient))
+                        .frame(maxWidth: 620, alignment: .trailing)
+                    if long {
+                        Button(expanded ? "접기" : "전체 보기 (\(text.count)자)") { withAnimation(.snappy) { expanded.toggle() } }
+                            .font(.caption).buttonStyle(.borderless)
                     }
-                }
-                ForEach(fileDescriptors) { desc in
-                    FileAttachmentCard(descriptor: desc)
-                }
-                let text = cleanUserText
-                let long = text.count > 600
-                Text(long && !expanded ? String(text.prefix(420)) + "…" : text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .foregroundStyle(.white)
-                    .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.accentColor.gradient))
-                    .frame(maxWidth: 620, alignment: .trailing)
-                if long {
-                    Button(expanded ? "접기" : "전체 보기 (\(text.count)자)") { withAnimation(.snappy) { expanded.toggle() } }
-                        .font(.caption).buttonStyle(.borderless)
                 }
             }
         }
@@ -1170,20 +1159,7 @@ struct DevTurnView: View {
             if let atts = turn.attachments, !atts.isEmpty {
                 let imgs = Self.uniqueDescriptors(atts.filter(\.isImage).map(FileDescriptor.from(attachment:)))
                 let files = Self.uniqueDescriptors(atts.filter { !$0.isImage }.map(FileDescriptor.from(attachment:)))
-                ForEach(Array(imgs.enumerated()), id: \.offset) { idx, desc in
-                    if case .remote(let ref) = desc.source {
-                        Button {
-                            Haptics.tap()
-                            openFile(.gallery(imgs, startAt: idx))
-                        } label: {
-                            RemoteImage(ref: ref).frame(width: 220, height: 160).clipShape(.rect(cornerRadius: 12))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                ForEach(files) { desc in
-                    FileAttachmentCard(descriptor: desc)
-                }
+                MessageAttachmentGallery(images: imgs, files: files, alignment: .leading)
             }
             let perms = turn.permissions ?? []
             let autos = perms.filter(\.isAuto)
@@ -2401,18 +2377,8 @@ struct DevComposer: View {
 
     #if os(macOS)
     func attach(_ providers: [NSItemProvider]) {
-        for p in providers {
-            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, let f = OutgoingFile.from(url: url) else { return }
-                    Task { @MainActor in files.append(f) }
-                }
-            } else {
-                p.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data, let img = PlatformImage(data: data), let jpeg = img.jpegData() else { return }
-                    Task { @MainActor in files.append(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
-                }
-            }
+        OutgoingFile.loadFromPaste(providers) { f in
+            files.append(f)
         }
     }
     #else
@@ -2502,17 +2468,43 @@ struct DevComposer: View {
         sending = true
         Haptics.tap()
         Task {
-            guard let ids = await dev.attachAll(pending.map {
+            guard let uploaded = await dev.attachAllWithResults(pending.map {
                 DevDraftAttachment(data: $0.data, name: $0.name, contentType: $0.contentType)
             }) else {
                 restoreFailedSend(savedText: savedText, prompt: prompt, pending: pending)
                 sending = false
                 return
             }
+            var ids: [String] = []
+            var optimisticRefs: [DevImageRef] = []
+            for (draft, item) in zip(pending, uploaded) {
+                let res = item.result
+                ids.append(res.id)
+                if draft.isImage {
+                    ImageLoader.shared.seed(res.url, data: draft.data)
+                }
+                optimisticRefs.append(DevImageRef(
+                    id: res.id,
+                    url: res.url,
+                    name: res.name ?? draft.name,
+                    contentType: res.contentType ?? draft.contentType,
+                    size: res.size ?? draft.data.count,
+                    kind: draft.isImage ? "image" : "file",
+                    localData: draft.data
+                ))
+            }
             // An AI not in the session yet is invited first, so it shares the transcript.
             for m in t where !currentSession.participants.contains(m) { await dev.invite(currentSession.id, model: m) }
             let several = t.count > 1
-            let ok = await dev.send(currentSession.id, prompt: prompt, targets: t, mode: several ? (mode.harness == nil ? mode.rawValue : "relay") : "each", images: ids, collab: several ? mode.harness : nil)
+            let ok = await dev.send(
+                currentSession.id,
+                prompt: prompt,
+                targets: t,
+                mode: several ? (mode.harness == nil ? mode.rawValue : "relay") : "each",
+                images: ids,
+                collab: several ? mode.harness : nil,
+                optimisticImages: optimisticRefs.isEmpty ? nil : optimisticRefs
+            )
             if ok {
                 OutgoingFile.evictPreviewCache(pending)
             } else {
@@ -3232,7 +3224,7 @@ struct QueuedMessages: View {
                                 .frame(width: 16, height: 16).background(Circle().fill(Color.primary.opacity(0.08)))
                             Text(item.text).font(.footnote).lineLimit(2).multilineTextAlignment(.leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            if let n = item.images?.count, n > 0 { Label("\(n)", systemImage: "photo").font(.caption2).foregroundStyle(.secondary) }
+                            if let n = item.images?.count, n > 0 { Label("\(n)", systemImage: "paperclip").font(.caption2).foregroundStyle(.secondary) }
                             if item.isLocal { ProgressView().controlSize(.mini) } else { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.secondary) }
                         }
                         .padding(.horizontal, 12).padding(.vertical, 8)

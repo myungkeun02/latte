@@ -96,10 +96,21 @@ export interface AppEventBase {
   pushTitle?: string;
 }
 
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  contentType: string;
+  size?: number;
+  url: string;
+  kind?: 'image' | 'file';
+}
+
 export interface MessageEvent extends AppEventBase {
   type: 'message';
   role: 'assistant' | 'owner';
   text: string;
+  /** Attached images or files persisted on this message. */
+  attachments?: MessageAttachment[];
   /** Optional plain-text mirror (summary + sections + structuredCard) for minimal text-only clients. */
   fallbackText?: string;
   /** Optional analytical sections for rich structured replies. */

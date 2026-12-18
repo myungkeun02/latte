@@ -137,7 +137,7 @@ struct NewSessionSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("시작") { Task { await start() } }
-                        .disabled(repo == nil || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || models.isEmpty || busy)
+                        .disabled(repo == nil || (prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty) || models.isEmpty || busy)
                 }
             }
             .onAppear {
@@ -192,13 +192,15 @@ struct NewSessionSheet: View {
             busy = false
             return
         }
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrompt = trimmedPrompt.isEmpty ? "첨부한 파일을 봐 주세요." : trimmedPrompt
         let baseOpt = baseRef.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixOpt = branchPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
         if fanoutMode && models.count >= 2 {
             if let res = await dev.fanoutCreate(
                 host: host,
                 repoPath: repo.path,
-                prompt: prompt,
+                prompt: effectivePrompt,
                 models: models,
                 images: ids,
                 baseRef: baseOpt.isEmpty ? nil : baseOpt,
@@ -217,7 +219,7 @@ struct NewSessionSheet: View {
         } else if let id = await dev.create(
             host: host,
             repoPath: repo.path,
-            prompt: prompt,
+            prompt: effectivePrompt,
             models: models,
             images: ids,
             worktree: worktree,

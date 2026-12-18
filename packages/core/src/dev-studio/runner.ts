@@ -34,7 +34,7 @@ import { warmSandboxExecAvailability } from './agents/policy-python-sandbox.js';
 import type { DevApprovalMode, DevEffort, DevIssueRef, DevOwnerAsk } from './types.js';
 import { expandSlashCommand, loadRepoPluginManifest } from './plugin-manifest.js';
 import type { AgentConnection, AgentTurnResult, PermissionAsk, PermissionDecision, SelfTurnSink } from './agents/types.js';
-import type { AttachStore } from './attach.js';
+import { isImageAttachment, type AttachStore } from './attach.js';
 import { DevBus } from './bus.js';
 import { interruptedResumePrompt, isSessionResumable, LiveTurnJournal, MAX_RESUME_ATTEMPTS } from './live-journal.js';
 import { CollabRunner, type CollabExec } from './collab.js';
@@ -1647,18 +1647,22 @@ export class DevRunner {
     };
   }
 
-  async imageRefs(ids: string[] | undefined): Promise<{ paths: string[]; refs: NonNullable<DevTurn['images']> }> {
+  async imageRefs(ids: string[] | undefined): Promise<{ paths: string[]; refs: NonNullable<DevTurn['images']>; attachments: NonNullable<DevTurn['attachments']> }> {
     const paths: string[] = [];
     const refs: NonNullable<DevTurn['images']> = [];
-    if (!ids?.length || !this.deps.attach) return { paths, refs };
+    const attachments: NonNullable<DevTurn['attachments']> = [];
+    if (!ids?.length || !this.deps.attach) return { paths, refs, attachments };
     for (const id of ids.slice(0, 8)) {
       const meta = await this.deps.attach.meta(id);
       const p = await this.deps.attach.pathOf(id);
       if (!meta || !p) continue;
       paths.push(p);
-      refs.push({ id, url: `dev/attach/${id}`, name: meta.name });
+      const kind: 'image' | 'file' = isImageAttachment(meta.contentType, meta.name) ? 'image' : 'file';
+      const url = `dev/attach/${id}`;
+      refs.push({ id, url, name: meta.name, contentType: meta.contentType, size: meta.size, kind });
+      attachments.push({ id, name: meta.name, contentType: meta.contentType, size: meta.size, url, kind });
     }
-    return { paths, refs };
+    return { paths, refs, attachments };
   }
 
   checkRepo(repoPath: string): void {
@@ -1906,7 +1910,7 @@ export class DevRunner {
     targets = [...new Set(targets)].slice(0, 4);
     const mode = input.mode === 'relay' ? 'relay' : 'each';
     const prompt = mention.prompt || input.prompt.trim();
-    const { paths, refs } = await this.imageRefs(input.images);
+    const { paths, refs, attachments } = await this.imageRefs(input.images);
 
     const controller = run.controller;
     // Only an owner-written turn clears `needs_owner` — automated wakes (child reports, inter-agent sends,
@@ -1935,6 +1939,7 @@ export class DevRunner {
         const turn: DevTurn = {
           id: `u-${crypto.randomUUID().slice(0, 8)}`, role: 'user', text: prompt, at: now, status: 'done',
           ...(refs.length ? { images: refs } : {}),
+          ...(attachments.length ? { attachments } : {}),
           ...(fromReport ? { fromReport: true } : {}),
           ...((fromAgent || fromAutoContinue) ? { automated: true } : {}),
         };

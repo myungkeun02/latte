@@ -13,12 +13,40 @@ export const ATTACH_ID_RE = /^[A-Za-z0-9_-]{16,40}$/;
 
 const EXT: Record<string, string> = {
   'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'image/heic': '.heic',
-  'image/heif': '.heif', 'application/pdf': '.pdf', 'text/plain': '.txt', 'text/markdown': '.md', 'application/json': '.json',
-  'text/csv': '.csv', 'text/html': '.html',
+  'image/heif': '.heif', 'image/tiff': '.tiff', 'image/bmp': '.bmp', 'image/svg+xml': '.svg',
+  'application/pdf': '.pdf', 'text/plain': '.txt', 'text/markdown': '.md', 'application/json': '.json',
+  'text/csv': '.csv', 'text/html': '.html', 'text/css': '.css', 'text/javascript': '.js', 'application/javascript': '.js',
+  'application/typescript': '.ts', 'application/xml': '.xml', 'text/xml': '.xml', 'application/x-yaml': '.yaml', 'text/yaml': '.yaml',
+  'application/zip': '.zip', 'application/x-zip-compressed': '.zip', 'application/gzip': '.gz', 'application/x-tar': '.tar',
+  'application/msword': '.doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.ms-excel': '.xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+  'application/vnd.ms-powerpoint': '.ppt', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+  'application/rtf': '.rtf', 'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm',
+  'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/ogg': '.ogg',
 };
 
-export function attachAllowed(contentType: string): boolean {
-  return contentType in EXT || /^text\/[\w.+-]+$/.test(contentType);
+const BLOCKED_BINARY_EXT = new Set(['.exe', '.dll', '.so', '.dylib', '.dmg', '.pkg', '.msi', '.app', '.bat', '.cmd', '.com', '.scr']);
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|heic|heif|tiff?|bmp|ico|avif)$/i;
+const SAFE_EXT_RE = /^\.[a-z0-9]{1,12}$/;
+
+export function isImageAttachment(contentType: string, name?: string): boolean {
+  const ct = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (ct === 'image/svg+xml') return false;
+  if (ct.startsWith('image/')) return true;
+  return typeof name === 'string' && IMAGE_EXT_RE.test(name.trim());
+}
+
+export function attachAllowed(contentType: string, name?: string): boolean {
+  const ct = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (ct in EXT || /^text\/[\w.+-]+$/.test(ct) || /^image\/[\w.+-]+$/.test(ct) || /^audio\/[\w.+-]+$/.test(ct) || /^video\/[\w.+-]+$/.test(ct)) {
+    return true;
+  }
+  if (ct === 'application/octet-stream' || ct === 'binary/octet-stream' || ct === 'application/x-sh' || ct === 'application/toml' || ct === 'application/x-7z-compressed') {
+    const ext = typeof name === 'string' ? path.extname(name.trim()).toLowerCase() : '';
+    if (ext && BLOCKED_BINARY_EXT.has(ext)) return false;
+    return true;
+  }
+  return false;
 }
 
 export interface AttachMeta { id: string; name: string; contentType: string; size: number; createdAt: string; file: string }
@@ -29,19 +57,24 @@ export class AttachStore {
     this.dir = path.join(axHome, 'dev-studio', 'attach');
   }
 
-  async put(bytes: Buffer, contentType: string, name: string): Promise<{ id: string; url: string; name: string }> {
+  async put(bytes: Buffer, contentType: string, name: string): Promise<{ id: string; url: string; name: string; contentType: string; size: number }> {
     if (!bytes.length) throw Object.assign(new Error('empty'), { status: 400, code: 'shape' });
     if (bytes.length > MAX_ATTACH_BYTES) throw Object.assign(new Error('too_large'), { status: 413, code: 'too_large' });
-    if (!attachAllowed(contentType)) throw Object.assign(new Error('type'), { status: 415, code: 'unsupported_type' });
+    const normalizedType = contentType.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream';
+    if (!attachAllowed(normalizedType, name)) throw Object.assign(new Error('type'), { status: 415, code: 'unsupported_type' });
     await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
     void this.prune().catch(() => undefined);
     const id = randomBytes(12).toString('base64url');
-    const file = `${id}${EXT[contentType] ?? '.txt'}`;
-    const cleanName = name.replace(/[/\\]/g, '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) || file;
+    const cleanName = name.replace(/[/\\]/g, '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) || `${id}${EXT[normalizedType] ?? '.bin'}`;
+    const rawExt = path.extname(cleanName).toLowerCase();
+    const ext = (rawExt && SAFE_EXT_RE.test(rawExt) && !BLOCKED_BINARY_EXT.has(rawExt))
+      ? rawExt
+      : (EXT[normalizedType] ?? '.bin');
+    const file = `${id}${ext}`;
     await fs.writeFile(path.join(this.dir, file), bytes, { mode: 0o600 });
-    const meta: AttachMeta = { id, name: cleanName, contentType, size: bytes.length, createdAt: this.now().toISOString(), file };
+    const meta: AttachMeta = { id, name: cleanName, contentType: normalizedType, size: bytes.length, createdAt: this.now().toISOString(), file };
     await fs.writeFile(path.join(this.dir, `${id}.json`), JSON.stringify(meta), { mode: 0o600 });
-    return { id, url: `dev/attach/${id}`, name: cleanName };
+    return { id, url: `dev/attach/${id}`, name: cleanName, contentType: normalizedType, size: bytes.length };
   }
 
   async meta(id: string): Promise<AttachMeta | undefined> {
