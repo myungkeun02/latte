@@ -25,6 +25,7 @@ import path from 'node:path';
 import {
   bootSimulator,
   captureSimulatorScreenshot,
+  detectAgyImageBin,
   detectBrowserEngines,
   HOST_ID_RE,
   isAllowedRepoPath,
@@ -322,9 +323,12 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || process.env.NANOBANANA_API_KEY?.trim(),
     );
     const hasSavedKey = Boolean(savedKey?.trim());
+    const hasAgyImageGen = Boolean(detectAgyImageBin());
     return {
       settings: {
         ...publicSettings,
+        hasAgyImageGen,
+        imageGenEngine: hasAgyImageGen ? 'agy' : (hasSavedKey || hasEnvKey) ? 'api' : 'none',
         hasGeminiApiKey: hasSavedKey || hasEnvKey,
         geminiApiKeySource: hasSavedKey ? 'settings' : hasEnvKey ? 'env' : 'none',
         imageModel: settings.imageModel ?? 'gemini-nano-banana-3',

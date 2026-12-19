@@ -1087,61 +1087,73 @@ private struct ModelsAndCLISettingsCategoryView: View {
             CliUpdatesSection()
 
             SettingsGlassCard {
+                let agyReady = settings.hasAgyImageGen
+                let anyReady = agyReady || settings.hasGeminiApiKey
                 HStack(spacing: 8) {
                     Image(systemName: "wand.and.stars")
                         .font(.title3)
                         .foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("이미지 · 로고 자동 생성 (Nano Banana 3)").font(.headline)
-                        Text("이미지·로고·아이콘 생성 요청 시 에이전트가 자동으로 Nano Banana 3(\(settings.imageModel))를 호출해 인라인 렌더링해요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            agyReady
+                                ? "설치된 Antigravity(`agy`) 로그인 계정으로 별도 API 키 없이 Nano Banana 3 이미지를 자동 생성해요."
+                                : "이미지·로고·아이콘 생성 요청 시 Nano Banana 3(\(settings.imageModel))를 호출해 인라인 렌더링해요."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                     Pill(
-                        text: settings.hasGeminiApiKey ? "사용 가능" : "API 키 필요",
-                        symbol: settings.hasGeminiApiKey ? "checkmark.circle.fill" : "key.fill",
-                        tint: settings.hasGeminiApiKey ? .green : .orange
+                        text: agyReady ? "agy 연동됨" : (anyReady ? "API 키 연동됨" : "설정 필요"),
+                        symbol: anyReady ? "checkmark.circle.fill" : "key.fill",
+                        tint: anyReady ? .green : .orange
                     )
                 }
 
                 Divider().opacity(0.5)
 
-                HStack(spacing: 8) {
-                    SecureField(
-                        settings.hasGeminiApiKey
-                            ? "새 Gemini API 키로 교체 (저장됨: \(settings.geminiApiKeySource == "env" ? "환경 변수" : "로컬 설정"))"
-                            : "Gemini API 키 입력 (GEMINI_API_KEY)",
-                        text: $geminiKeyDraft
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .font(.callout.monospaced())
+                DisclosureGroup(agyReady ? "선택: agy 미사용 시 Gemini API 키 폴백" : "Gemini API 키 설정 (agy 미설치 환경)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            SecureField(
+                                settings.hasGeminiApiKey
+                                    ? "새 Gemini API 키로 교체 (저장됨: \(settings.geminiApiKeySource == "env" ? "환경 변수" : "로컬 설정"))"
+                                    : "Gemini API 키 입력 (선택)",
+                                text: $geminiKeyDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.callout.monospaced())
 
-                    Button("저장") {
-                        let trimmed = geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        Task {
-                            if await onPatch(["geminiApiKey": .string(trimmed)]) {
-                                geminiKeyDraft = ""
+                            Button("저장") {
+                                let trimmed = geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !trimmed.isEmpty else { return }
+                                Task {
+                                    if await onPatch(["geminiApiKey": .string(trimmed)]) {
+                                        geminiKeyDraft = ""
+                                    }
+                                }
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                            .disabled(saving || geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            if settings.geminiApiKeySource == "settings" {
+                                Button("삭제", role: .destructive) {
+                                    Task { _ = await onPatch(["geminiApiKey": .null]) }
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                .disabled(saving)
                             }
                         }
+                        Text("`agy`가 로그인되어 있으면 API 키 없이 자동 동작해요. 키는 ~/.ax-devstudio/settings.json (0600)에만 보관돼요.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .disabled(saving || geminiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if settings.geminiApiKeySource == "settings" {
-                        Button("삭제", role: .destructive) {
-                            Task { _ = await onPatch(["geminiApiKey": .null]) }
-                        }
-                        .buttonStyle(.glass)
-                        .controlSize(.small)
-                        .disabled(saving)
-                    }
+                    .padding(.top, 6)
                 }
-                Text("키는 ~/.ax-devstudio/settings.json (권한 0600)에만 안전하게 보관되며 응답으로 노출되지 않아요.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                .font(.caption.weight(.medium))
             }
 
             SettingsGlassCard {

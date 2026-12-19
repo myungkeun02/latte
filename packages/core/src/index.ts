@@ -84,12 +84,16 @@ export {
 } from './dev-studio/simulator.js';
 export {
   DEFAULT_IMAGE_MODEL,
+  DEFAULT_AGY_IMAGE_DRIVER_MODEL,
   FALLBACK_IMAGE_MODELS,
   VALID_ASPECT_RATIOS,
+  detectAgyImageBin,
   resolveConfinedImagePath,
   resolveImageApiKey,
   buildModelChain,
   generateNanoBananaImage,
+  type ImageGenEngine,
+  type ImageGenExec,
   type ImageGenInput,
   type ImageGenOptions,
   type ImageGenResult,

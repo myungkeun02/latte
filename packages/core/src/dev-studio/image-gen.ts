@@ -1,21 +1,36 @@
 /**
  * Built-in Nano Banana 3 Image & Logo Generation Engine (`generate_image` MCP tool).
  *
- * Calls Google's Gemini image generation REST API (`generateContent` with `responseModalities: ["IMAGE", "TEXT"]`)
- * defaulting to Nano Banana 3 (`gemini-nano-banana-3`) with clean fallback to compatible Gemini image models
- * (`gemini-3-pro-image-preview`, `gemini-2.5-flash-image`) if a model alias is unavailable on the caller's key.
+ * Engine resolution order:
+ * 1. **Antigravity CLI (`agy`) — Zero API key required**: When `agy` is installed and signed in,
+ *    invokes `agy --print` in an isolated headless temp workspace (`AX_HEADLESS_MARKER` + `ax-agy-*`)
+ *    so it runs its built-in Nano Banana 3 image generator directly with the user's logged-in account
+ *    and never clutters the session list.
+ * 2. **Gemini Image REST API (optional fallback)**: When `agy` is not installed (or unavailable) and
+ *    a `GEMINI_API_KEY` / settings key is configured, calls Gemini `generateContent` with
+ *    `responseModalities: ["IMAGE", "TEXT"]` (`gemini-nano-banana-3` → `gemini-3-pro-image-preview`
+ *    → `gemini-2.5-flash-image`).
  *
  * Security invariants:
- * - API key is sent exclusively via `x-goog-api-key` header (never URL query strings, logs, or returned payloads).
- * - Output paths and optional reference image paths are strictly confined inside the session workspace or
- *   `<axHome>/dev-studio/generated` using canonical `realpath` containment checks (blocking symlink escapes).
+ * - No shell interpolation (`execFile` argv arrays only).
+ * - API keys are sent exclusively via `x-goog-api-key` header (never URL query strings, logs, or replies).
+ * - Output paths and optional reference image paths are strictly confined inside the session workspace
+ *   or `<axHome>/dev-studio/generated` using canonical `realpath` containment checks.
  */
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { resolveAgyBin } from '../llm/agy.js';
+import { AX_AGY_WORKDIR_PREFIX, AX_HEADLESS_MARKER } from './headless.js';
+
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_IMAGE_MODEL = 'gemini-nano-banana-3';
+export const DEFAULT_AGY_IMAGE_DRIVER_MODEL = 'gemini-4-neon-low';
 export const FALLBACK_IMAGE_MODELS: readonly string[] = [
   'gemini-nano-banana-3',
   'gemini-3-pro-image-preview',
@@ -27,7 +42,15 @@ const SAFE_MODEL_RE = /^[a-zA-Z0-9._-]{2,80}$/;
 const MAX_PROMPT_CHARS = 4_000;
 const MAX_REFERENCE_IMAGES = 4;
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
-const DEFAULT_TIMEOUT_MS = 90_000;
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+export type ImageGenEngine = 'agy' | 'api';
+
+export type ImageGenExec = (
+  bin: string,
+  args: string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+) => Promise<{ stdout: string; stderr: string }>;
 
 export interface ImageGenInput {
   prompt: string;
@@ -35,12 +58,14 @@ export interface ImageGenInput {
   outputPath?: string;
   referenceImagePaths?: string[];
   model?: string;
+  /** Optional engine override: `'auto'` (default: `agy` first, then API), `'agy'`, or `'api'`. */
+  engine?: 'auto' | ImageGenEngine;
 }
 
 export interface ImageGenOptions {
-  /** Preferred API key (e.g. from `~/.ax-devstudio/settings.json`). Falls back to env vars. */
+  /** Preferred Gemini API key fallback (e.g. from `~/.ax-devstudio/settings.json`). Not needed when `agy` is installed. */
   apiKey?: string;
-  /** Default image model (defaults to `AX_IMAGE_MODEL` or `gemini-nano-banana-3`). */
+  /** Default REST image model (defaults to `AX_IMAGE_MODEL` or `gemini-nano-banana-3`). */
   defaultModel?: string;
   /** Default directory for auto-named outputs (e.g. `<axHome>/dev-studio/generated`). */
   outputDir: string;
@@ -48,11 +73,15 @@ export interface ImageGenOptions {
   allowedRoots: string[];
   /** Optional session repoPath used to resolve relative `outputPath` / `referenceImagePaths`. */
   workspaceRoot?: string;
-  /** Optional `fetch` override for testing. */
+  /** Optional `fetch` override for testing the Gemini REST API fallback. */
   fetchImpl?: typeof fetch;
+  /** Optional `execFile` override for testing the `agy` CLI primary path. */
+  execImpl?: ImageGenExec;
+  /** Optional `agy` binary path override for testing (`null` simulates `agy` not installed). */
+  agyBin?: string | null;
   /** Optional API base URL override for testing (defaults to Gemini v1beta endpoint). */
   apiBaseUrl?: string;
-  /** Request timeout per model attempt in ms (default 90_000). */
+  /** Request timeout in ms (default 120_000). */
   timeoutMs?: number;
   /** Optional process env override for testing. */
   env?: NodeJS.ProcessEnv;
@@ -60,6 +89,7 @@ export interface ImageGenOptions {
 
 export interface ImageGenResult {
   ok: boolean;
+  engine?: ImageGenEngine;
   path?: string;
   model?: string;
   mimeType?: string;
@@ -122,6 +152,31 @@ export function buildModelChain(requested?: string, defaultModel?: string, env: 
   return [...new Set(candidates)];
 }
 
+/** Returns an executable path to the local `agy` CLI when installed, or `undefined` when unavailable. */
+export function detectAgyImageBin(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const candidate = resolveAgyBin({ env });
+  if (!candidate) return undefined;
+  if (path.isAbsolute(candidate)) {
+    try {
+      fsSync.accessSync(candidate, fsSync.constants.X_OK);
+      return candidate;
+    } catch {
+      return undefined;
+    }
+  }
+  const pathDirs = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const full = path.join(dir, candidate);
+    try {
+      if (fsSync.statSync(full).isFile()) {
+        fsSync.accessSync(full, fsSync.constants.X_OK);
+        return full;
+      }
+    } catch { /* next */ }
+  }
+  return undefined;
+}
+
 function extensionForMime(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('jpeg') || lower.includes('jpg')) return '.jpg';
@@ -137,6 +192,19 @@ function mimeForExtension(filePath: string): string {
   return 'image/png';
 }
 
+function detectImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
 function isModelNotFoundResponse(status: number, bodyText: string): boolean {
   if (status === 404) return true;
   if (status === 400 && /model.*not found|not supported for generateContent|does not support.*image/i.test(bodyText)) {
@@ -148,6 +216,146 @@ function isModelNotFoundResponse(status: number, bodyText: string): boolean {
 function redactSecret(text: string, secret: string): string {
   if (!secret) return text;
   return text.split(secret).join('[REDACTED]');
+}
+
+function extractImagePathsFromText(text: string): string[] {
+  const matches = text.match(/\/[^\s"'`<>()[\]]+\.(?:png|jpe?g|webp)/gi) ?? [];
+  return [...new Set(matches)];
+}
+
+const defaultExec: ImageGenExec = async (bin, args, opts) => {
+  const { stdout, stderr } = await execFileAsync(bin, args, {
+    cwd: opts.cwd,
+    env: opts.env,
+    timeout: opts.timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+};
+
+async function generateViaAgyCli(params: {
+  agyBin: string;
+  prompt: string;
+  aspectRatio?: string;
+  savePath: string;
+  referencePaths: string[];
+  timeoutMs: number;
+  env: NodeJS.ProcessEnv;
+  execImpl: ImageGenExec;
+}): Promise<ImageGenResult> {
+  await fs.mkdir(path.dirname(params.savePath), { recursive: true, mode: 0o700 });
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), `${AX_AGY_WORKDIR_PREFIX}img-`));
+  const workDir = path.join(tempRoot, 'work');
+  await fs.mkdir(workDir, { recursive: true, mode: 0o700 });
+
+  const addDirs = [...new Set([path.dirname(params.savePath), ...params.referencePaths.map((p) => path.dirname(p))])];
+  const promptLines = [
+    AX_HEADLESS_MARKER,
+    'Use your built-in Nano Banana 3 image generation tool (image-generator) to generate or edit the requested image.',
+    `Prompt: ${params.prompt}`,
+    ...(params.aspectRatio ? [`Aspect ratio: ${params.aspectRatio}`] : []),
+    ...(params.referencePaths.length
+      ? [`Reference image files to edit or match style:\n${params.referencePaths.map((p) => `- ${p}`).join('\n')}`]
+      : []),
+    `Save or copy the final generated image file directly to this exact path: ${params.savePath}`,
+    'Do NOT create SVG code or ask follow-up questions. Reply ONLY with the saved file path once the image file is written.',
+  ];
+
+  const driverModel = params.env.AX_AGY_IMAGE_MODEL?.trim() || DEFAULT_AGY_IMAGE_DRIVER_MODEL;
+  const timeoutSec = Math.max(30, Math.min(240, Math.round(params.timeoutMs / 1000)));
+  const args: string[] = [
+    '--dangerously-skip-permissions',
+    '--output-format',
+    'json',
+    '--model',
+    driverModel,
+    '--print-timeout',
+    `${timeoutSec}s`,
+    ...addDirs.flatMap((dir) => ['--add-dir', dir]),
+    '--print',
+    promptLines.join('\n\n'),
+  ];
+
+  try {
+    const { stdout, stderr } = await params.execImpl(params.agyBin, args, {
+      cwd: workDir,
+      env: params.env,
+      timeoutMs: params.timeoutMs + 10_000,
+    });
+
+    let responseText = stdout;
+    try {
+      const parsed = JSON.parse(stdout) as { status?: string; response?: string; error?: string };
+      if (parsed.status === 'ERROR' || parsed.error) {
+        return {
+          ok: false,
+          engine: 'agy',
+          error: `agy Nano Banana 3 호출 실패: ${parsed.error || parsed.response || stderr || 'unknown error'}`,
+        };
+      }
+      if (typeof parsed.response === 'string') responseText = parsed.response;
+    } catch {
+      // Plain text stdout fallback
+    }
+
+    // Check if the image was written directly to `savePath`; otherwise check paths mentioned in `responseText`.
+    let finalPath = params.savePath;
+    let buf: Buffer | undefined;
+    try {
+      buf = await fs.readFile(params.savePath);
+    } catch {
+      for (const candidate of extractImagePathsFromText(responseText)) {
+        try {
+          const data = await fs.readFile(candidate);
+          if (detectImageMime(data)) {
+            const tmpPath = `${params.savePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+            await fs.writeFile(tmpPath, data);
+            await fs.rename(tmpPath, params.savePath);
+            buf = data;
+            finalPath = params.savePath;
+            break;
+          }
+        } catch { /* try next candidate */ }
+      }
+    }
+
+    if (!buf || !buf.length) {
+      return {
+        ok: false,
+        engine: 'agy',
+        error: `agy가 이미지 파일을 생성하지 못했어요.${responseText.trim() ? ` (${responseText.trim().slice(0, 180)})` : ''}`,
+      };
+    }
+
+    const mimeType = detectImageMime(buf);
+    if (!mimeType) {
+      return {
+        ok: false,
+        engine: 'agy',
+        error: '생성된 파일이 유효한 이미지 형식(PNG/JPEG/WebP)이 아니에요.',
+      };
+    }
+
+    const safeAlt = params.prompt.replace(/[\[\]\r\n]+/g, ' ').trim().slice(0, 60) || 'Generated image';
+    return {
+      ok: true,
+      engine: 'agy',
+      path: finalPath,
+      model: 'nano-banana-3 (agy)',
+      mimeType,
+      bytes: buf.length,
+      markdown: `![${safeAlt}](${finalPath})`,
+    };
+  } catch (err) {
+    const msg = (err as Error)?.message ?? String(err);
+    return {
+      ok: false,
+      engine: 'agy',
+      error: `agy Nano Banana 3 실행 오류: ${msg.slice(0, 240)}`,
+    };
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 interface GeminiPart {
@@ -165,7 +373,9 @@ interface GeminiResponse {
 }
 
 /**
- * Generates or edits an image using Nano Banana 3 (Gemini image generation API) and writes it to disk.
+ * Generates or edits an image using Nano Banana 3:
+ * - Prefers local signed-in `agy` CLI (zero API key needed).
+ * - Falls back to Gemini Image REST API when `agy` is unavailable and an API key is configured.
  */
 export async function generateNanoBananaImage(
   input: ImageGenInput,
@@ -174,16 +384,6 @@ export async function generateNanoBananaImage(
   const prompt = (input.prompt ?? '').trim().slice(0, MAX_PROMPT_CHARS);
   if (!prompt) {
     return { ok: false, error: '이미지 생성 프롬프트(prompt)를 입력해 주세요.' };
-  }
-
-  const env = opts.env ?? process.env;
-  const apiKey = resolveImageApiKey(opts.apiKey, env);
-  if (!apiKey) {
-    return {
-      ok: false,
-      error:
-        'Nano Banana 3 이미지 생성을 위해 Gemini API 키가 필요해요. 설정 → AI 모델 & CLI에서 Gemini API 키를 입력하거나 GEMINI_API_KEY 환경 변수를 설정해 주세요.',
-    };
   }
 
   const aspectRatio = input.aspectRatio?.trim();
@@ -204,7 +404,7 @@ export async function generateNanoBananaImage(
     explicitOutputPath = confined;
   }
 
-  const parts: Array<Record<string, unknown>> = [];
+  const confinedRefPaths: string[] = [];
   const refPaths = Array.isArray(input.referenceImagePaths) ? input.referenceImagePaths.slice(0, MAX_REFERENCE_IMAGES) : [];
   for (const rawRef of refPaths) {
     if (typeof rawRef !== 'string' || !rawRef.trim()) continue;
@@ -217,23 +417,64 @@ export async function generateNanoBananaImage(
       if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_REFERENCE_BYTES) {
         return { ok: false, error: `참조 이미지를 읽을 수 없거나 10MB를 넘어요: ${path.basename(confinedRef)}` };
       }
-      const data = await fs.readFile(confinedRef);
-      parts.push({
-        inlineData: {
-          mimeType: mimeForExtension(confinedRef),
-          data: data.toString('base64'),
-        },
-      });
+      confinedRefPaths.push(confinedRef);
     } catch {
       return { ok: false, error: `참조 이미지를 찾지 못했어요: ${rawRef}` };
     }
+  }
+
+  const env = opts.env ?? process.env;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const requestedEngine = input.engine ?? 'auto';
+  const resolvedAgyBin = opts.agyBin === undefined ? detectAgyImageBin(env) : (opts.agyBin ?? undefined);
+  const apiKey = resolveImageApiKey(opts.apiKey, env);
+
+  // 1. Primary path: local signed-in `agy` CLI (no API key required!)
+  let agyError: string | undefined;
+  if (requestedEngine !== 'api' && resolvedAgyBin) {
+    const savePath = explicitOutputPath
+      ?? path.join(opts.outputDir, `nanobanana3-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}.png`);
+    const agyRes = await generateViaAgyCli({
+      agyBin: resolvedAgyBin,
+      prompt,
+      ...(aspectRatio ? { aspectRatio } : {}),
+      savePath,
+      referencePaths: confinedRefPaths,
+      timeoutMs,
+      env,
+      execImpl: opts.execImpl ?? defaultExec,
+    });
+    if (agyRes.ok) return agyRes;
+    agyError = agyRes.error;
+    if (requestedEngine === 'agy' || !apiKey) {
+      return agyRes;
+    }
+  }
+
+  // 2. Fallback path: Gemini REST API (when `agy` is not installed or failed and an API key is configured)
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: agyError
+        ?? 'Nano Banana 3 이미지 생성을 위해 Antigravity CLI(`agy login`)에 로그인하거나, 설정 → AI 모델 & CLI에서 Gemini API 키를 입력해 주세요.',
+    };
+  }
+
+  const parts: Array<Record<string, unknown>> = [];
+  for (const confinedRef of confinedRefPaths) {
+    const data = await fs.readFile(confinedRef);
+    parts.push({
+      inlineData: {
+        mimeType: mimeForExtension(confinedRef),
+        data: data.toString('base64'),
+      },
+    });
   }
   parts.push({ text: prompt });
 
   const models = buildModelChain(input.model, opts.defaultModel, env);
   const fetchFn = opts.fetchImpl ?? fetch;
   const apiBase = (opts.apiBaseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const requestBody: Record<string, unknown> = {
     contents: [{ role: 'user', parts }],
@@ -243,7 +484,7 @@ export async function generateNanoBananaImage(
     },
   };
 
-  let lastError = '이미지 생성에 실패했어요.';
+  let lastError = agyError ?? '이미지 생성에 실패했어요.';
   for (let i = 0; i < models.length; i++) {
     const model = models[i]!;
     const endpoint = `${apiBase}/models/${encodeURIComponent(model)}:generateContent`;
@@ -274,6 +515,7 @@ export async function generateNanoBananaImage(
         }
         return {
           ok: false,
+          engine: 'api',
           model,
           error: `Nano Banana 3 API 오류 (HTTP ${res.status}): ${safeMsg}`,
         };
@@ -283,7 +525,7 @@ export async function generateNanoBananaImage(
       try {
         parsed = JSON.parse(rawText) as GeminiResponse;
       } catch {
-        return { ok: false, model, error: '이미지 API 응답 JSON을 해석하지 못했어요.' };
+        return { ok: false, engine: 'api', model, error: '이미지 API 응답 JSON을 해석하지 못했어요.' };
       }
 
       const candidateParts = parsed.candidates?.[0]?.content?.parts ?? [];
@@ -305,12 +547,12 @@ export async function generateNanoBananaImage(
         const captionMsg = captions.join(' ').slice(0, 200);
         lastError = `이미지가 반환되지 않았어요${reason ? ` (${reason})` : ''}${captionMsg ? `: ${captionMsg}` : '.'}`;
         if (i + 1 < models.length) continue;
-        return { ok: false, model, error: lastError };
+        return { ok: false, engine: 'api', model, error: lastError };
       }
 
       const bytes = Buffer.from(imageBase64, 'base64');
       if (!bytes.length) {
-        return { ok: false, model, error: '빈 이미지 데이터가 반환됐어요.' };
+        return { ok: false, engine: 'api', model, error: '빈 이미지 데이터가 반환됐어요.' };
       }
 
       const ext = extensionForMime(mimeType);
@@ -327,6 +569,7 @@ export async function generateNanoBananaImage(
       const caption = captions.join('\n').trim() || undefined;
       return {
         ok: true,
+        engine: 'api',
         path: savePath,
         model,
         mimeType,
@@ -337,9 +580,9 @@ export async function generateNanoBananaImage(
     } catch (err) {
       const msg = redactSecret((err as Error)?.message ?? String(err), apiKey);
       if ((err as { name?: string })?.name === 'AbortError') {
-        return { ok: false, model, error: `Nano Banana 3 이미지 생성 시간이 초과됐어요 (${Math.round(timeoutMs / 1000)}초).` };
+        return { ok: false, engine: 'api', model, error: `Nano Banana 3 이미지 생성 시간이 초과됐어요 (${Math.round(timeoutMs / 1000)}초).` };
       }
-      return { ok: false, model, error: `Nano Banana 3 이미지 생성 요청 실패: ${msg}` };
+      return { ok: false, engine: 'api', model, error: `Nano Banana 3 이미지 생성 요청 실패: ${msg}` };
     } finally {
       clearTimeout(timer);
     }

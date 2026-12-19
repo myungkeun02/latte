@@ -140,6 +140,8 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
     public var defaultWorktree: Bool
     public var workspaceRoot: String?
     public var notifications: NotificationSettingsPayload
+    public var hasAgyImageGen: Bool
+    public var imageGenEngine: String
     public var hasGeminiApiKey: Bool
     public var geminiApiKeySource: String
     public var imageModel: String
@@ -159,6 +161,8 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         defaultWorktree: Bool = true,
         workspaceRoot: String? = nil,
         notifications: NotificationSettingsPayload = NotificationSettingsPayload(),
+        hasAgyImageGen: Bool = false,
+        imageGenEngine: String = "none",
         hasGeminiApiKey: Bool = false,
         geminiApiKeySource: String = "none",
         imageModel: String = "gemini-nano-banana-3"
@@ -177,6 +181,8 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         self.defaultWorktree = defaultWorktree
         self.workspaceRoot = workspaceRoot
         self.notifications = notifications
+        self.hasAgyImageGen = hasAgyImageGen
+        self.imageGenEngine = imageGenEngine
         self.hasGeminiApiKey = hasGeminiApiKey
         self.geminiApiKeySource = geminiApiKeySource
         self.imageModel = imageModel
@@ -195,6 +201,8 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         var notifyApprovals: Bool?
         var notifyCards: Bool?
         var notifySessionDone: Bool?
+        var hasAgyImageGen: Bool?
+        var imageGenEngine: String?
         var hasGeminiApiKey: Bool?
         var geminiApiKeySource: String?
         var imageModel: String?
@@ -222,7 +230,7 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
         case tailscaleUrl, tailscale, localUrl
         case defaultAutoOrchestrate, defaultWorktree, workspaceRoot
         case notifications, notifyChat, notifyApprovals, notifyCards, notifySessionDone
-        case hasGeminiApiKey, geminiApiKeySource, imageModel
+        case hasAgyImageGen, imageGenEngine, hasGeminiApiKey, geminiApiKeySource, imageModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -270,6 +278,12 @@ public struct AppSettingsPayload: Decodable, Hashable, Sendable {
             ?? true
         workspaceRoot = nested?.workspaceRoot
             ?? (try? c.decodeIfPresent(String.self, forKey: .workspaceRoot))
+        hasAgyImageGen = nested?.hasAgyImageGen
+            ?? (try? c.decodeIfPresent(Bool.self, forKey: .hasAgyImageGen))
+            ?? false
+        imageGenEngine = nested?.imageGenEngine
+            ?? (try? c.decodeIfPresent(String.self, forKey: .imageGenEngine))
+            ?? (hasAgyImageGen ? "agy" : "none")
         hasGeminiApiKey = nested?.hasGeminiApiKey
             ?? (try? c.decodeIfPresent(Bool.self, forKey: .hasGeminiApiKey))
             ?? false
