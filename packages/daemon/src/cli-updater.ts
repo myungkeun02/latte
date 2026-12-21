@@ -61,6 +61,7 @@ export interface CliUpdaterDeps {
     opts?: { timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
   ) => Promise<{ stdout: string; stderr: string }>;
   fetchImpl?: typeof fetch;
+  refreshCatalog?: (opts: { userHome: string; force: boolean }) => Promise<unknown>;
   userHome?: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -91,11 +92,31 @@ const BREW_FORMULAS: Partial<Record<ManagedCliId, { name: string; cask?: boolean
 };
 
 const CACHE_TTL_MS = 30 * 60_000;
-let cachedSnapshot: { at: number; value: CliToolsSnapshot } | null = null;
+const cachedSnapshots = new Map<string, { at: number; value: CliToolsSnapshot }>();
 const activeUpdates = new Map<ManagedCliId, Promise<CliUpdateResult>>();
+const packageManagerLocks = new Map<string, Promise<void>>();
+
+async function withPackageManagerLock<T>(pmKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = packageManagerLocks.get(pmKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.catch(() => undefined).then(() => current);
+  packageManagerLocks.set(pmKey, tail);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (packageManagerLocks.get(pmKey) === tail) {
+      packageManagerLocks.delete(pmKey);
+    }
+  }
+}
 
 export function resetCliUpdateCache(): void {
-  cachedSnapshot = null;
+  cachedSnapshots.clear();
 }
 
 /** Extracts a normalized `X.Y.Z` (or `X.Y.Z.W`, with optional prerelease) version token from CLI `--version` output. */
@@ -234,7 +255,13 @@ async function fetchNpmLatestVersion(pkg: string, fetchImpl: typeof fetch): Prom
   const timer = setTimeout(() => controller.abort(), 4000);
   timer.unref?.();
   try {
-    const encoded = pkg.startsWith('@') ? `@${encodeURIComponent(pkg.slice(1)).replace(/%2F/gi, '%2F')}` : encodeURIComponent(pkg);
+    // Scoped packages on npm registry MUST keep the literal `/` before `/latest` (`/@scope/name/latest`).
+    const encoded = pkg.startsWith('@')
+      ? pkg
+          .split('/')
+          .map((part, idx) => (idx === 0 ? `@${encodeURIComponent(part.slice(1))}` : encodeURIComponent(part)))
+          .join('/')
+      : encodeURIComponent(pkg);
     const res = await fetchImpl(`https://registry.npmjs.org/${encoded}/latest`, {
       headers: { Accept: 'application/json' },
       signal: controller.signal,
@@ -242,6 +269,39 @@ async function fetchNpmLatestVersion(pkg: string, fetchImpl: typeof fetch): Prom
     if (!res.ok) return undefined;
     const json = (await res.json()) as { version?: unknown };
     return typeof json.version === 'string' ? extractSemver(json.version) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAsideLatestVersion(
+  binPath: string,
+  runExec: NonNullable<CliUpdaterDeps['execFile']>,
+  fetchImpl: typeof fetch,
+  env: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  // Prefer the CLI's own non-mutating check flag if supported, then fallback to GitHub releases API.
+  try {
+    const { stdout, stderr } = await runExec(binPath, ['update', '--check'], { timeout: 4000, env });
+    const parsed = extractSemver(`${stdout}\n${stderr}`);
+    if (parsed) return parsed;
+  } catch {
+    /* fallback */
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  timer.unref?.();
+  try {
+    const res = await fetchImpl('https://api.github.com/repos/aside-sh/aside/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return undefined;
+    const json = (await res.json()) as { tag_name?: unknown; name?: unknown };
+    const raw = typeof json.tag_name === 'string' ? json.tag_name : typeof json.name === 'string' ? json.name : '';
+    return raw ? extractSemver(raw) : undefined;
   } catch {
     return undefined;
   } finally {
@@ -308,6 +368,7 @@ async function probeSingleCli(id: ManagedCliId, deps: CliUpdaterDeps): Promise<C
     note = 'Antigravity 앱 업데이트를 통해 자동 갱신돼요.';
   } else if (id === 'aside') {
     note = '웹 브라우저 자율 QA 및 스크린샷 검증에 사용해요.';
+    latestVersion = await fetchAsideLatestVersion(found.binPath, runExec, fetchImpl, env);
   } else if (method === 'brew' || method === 'brew-cask') {
     const formula = BREW_FORMULAS[id];
     if (formula) {
@@ -339,13 +400,17 @@ async function probeSingleCli(id: ManagedCliId, deps: CliUpdaterDeps): Promise<C
   };
 }
 
-/** Checks installed & latest versions across all supported coding CLIs (30-min cache unless `fresh: true`). */
+/** Checks installed & latest versions across all supported coding CLIs (30-min cache per userHome unless `fresh: true`). */
 export async function checkCliUpdates(
   opts: { fresh?: boolean } & CliUpdaterDeps = {},
 ): Promise<CliToolsSnapshot> {
-  const useCache = !opts.fresh && !opts.execFile && !opts.fetchImpl && !opts.userHome;
-  if (useCache && cachedSnapshot && Date.now() - cachedSnapshot.at < CACHE_TTL_MS) {
-    return cachedSnapshot.value;
+  const cacheKey = path.resolve(opts.userHome ?? os.homedir());
+  const cacheEligible = !opts.execFile && !opts.fetchImpl && !opts.env;
+  if (!opts.fresh && cacheEligible) {
+    const hit = cachedSnapshots.get(cacheKey);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+      return hit.value;
+    }
   }
 
   const tools = await Promise.all(MANAGED_CLI_IDS.map((id) => probeSingleCli(id, opts)));
@@ -353,8 +418,8 @@ export async function checkCliUpdates(
     checkedAt: new Date().toISOString(),
     tools,
   };
-  if (!opts.execFile && !opts.fetchImpl && !opts.userHome) {
-    cachedSnapshot = { at: Date.now(), value: snapshot };
+  if (cacheEligible) {
+    cachedSnapshots.set(cacheKey, { at: Date.now(), value: snapshot });
   }
   return snapshot;
 }
@@ -402,17 +467,21 @@ export async function updateCliTool(
     }
 
     try {
-      const { stdout, stderr } = await runExec(spec.cmd, spec.args, {
-        timeout: 180_000,
-        env,
-        maxBuffer: 4 * 1024 * 1024,
-      });
+      const pmLockKey = spec.cmd === 'brew' || spec.cmd === 'npm' ? spec.cmd : `tool:${id}`;
+      const { stdout, stderr } = await withPackageManagerLock(pmLockKey, () =>
+        runExec(spec.cmd, spec.args, {
+          timeout: 180_000,
+          env,
+          maxBuffer: 4 * 1024 * 1024,
+        }),
+      );
       const combinedOut = `${stdout}\n${stderr}`.trim().slice(-2000);
       resetCliUpdateCache();
       const after = await probeSingleCli(id, deps);
       let modelsRefreshed = false;
       try {
-        await refreshLiveModelCatalog({ userHome, force: true });
+        const refreshFn = deps.refreshCatalog ?? refreshLiveModelCatalog;
+        await refreshFn({ userHome, force: true });
         modelsRefreshed = true;
       } catch {
         /* non-fatal */

@@ -62,19 +62,33 @@ export async function inspectWorktree(worktreePath: string): Promise<WorktreeIns
     if (b && b !== 'HEAD') branch = b;
   } catch { /* detached */ }
   try {
-    // Prefer upstream tracking branch; otherwise compare against origin/HEAD or origin/main when present.
+    // Prefer upstream tracking branch; otherwise compare against origin/HEAD, origin/main, or origin/master.
     const up = await git(norm, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).catch(() => '');
-    const base = up || (await git(norm, ['rev-parse', '--verify', '--quiet', 'origin/HEAD']).then(() => 'origin/HEAD').catch(() => ''))
-      || (await git(norm, ['rev-parse', '--verify', '--quiet', 'origin/main']).then(() => 'origin/main').catch(() => ''));
+    const base = up
+      || (await git(norm, ['rev-parse', '--verify', '--quiet', 'origin/HEAD']).then(() => 'origin/HEAD').catch(() => ''))
+      || (await git(norm, ['rev-parse', '--verify', '--quiet', 'origin/main']).then(() => 'origin/main').catch(() => ''))
+      || (await git(norm, ['rev-parse', '--verify', '--quiet', 'origin/master']).then(() => 'origin/master').catch(() => ''));
     if (base) {
       const ahead = await git(norm, ['rev-list', '--count', `${base}..HEAD`]);
       unpushed = Number(ahead) > 0;
     } else {
-      // No remote ref at all: compare against primary repo's default local branch if available.
+      // No remote ref at all: compare against primary repo's actual default local branch (HEAD / main / master).
       const parent = parentRepoOfWorktree(norm);
-      const localMain = parent ? await git(parent, ['rev-parse', '--verify', '--quiet', 'main']).then(() => 'main').catch(() => '') : '';
-      if (localMain) {
-        const ahead = await git(norm, ['rev-list', '--count', `${localMain}..HEAD`]);
+      let localBase = '';
+      if (parent) {
+        const parentHead = await git(parent, ['symbolic-ref', '--short', 'HEAD']).catch(() => '');
+        const candidates = [parentHead, 'main', 'master'].filter((b): b is string => Boolean(b && b !== branch));
+        for (const cand of candidates) {
+          const ok = await git(parent, ['rev-parse', '--verify', '--quiet', `refs/heads/${cand}`]).then(() => true, () => false);
+          if (ok) { localBase = cand; break; }
+        }
+        if (!localBase) {
+          const headOk = await git(parent, ['rev-parse', '--verify', '--quiet', 'HEAD']).then(() => true, () => false);
+          if (headOk) localBase = await git(parent, ['rev-parse', 'HEAD']).catch(() => '');
+        }
+      }
+      if (localBase) {
+        const ahead = await git(norm, ['rev-list', '--count', `${localBase}..HEAD`]);
         unpushed = Number(ahead) > 0;
       }
     }
@@ -107,6 +121,10 @@ export async function removeSessionWorktree(
   try {
     await git(parent, ['worktree', 'remove', ...(opts.force ? ['--force'] : []), norm], 30_000);
     await git(parent, ['worktree', 'prune']).catch(() => undefined);
+    // Clean up temporary `ax/*` local branch created for this worktree once the worktree is removed.
+    if (info.branch && info.branch.startsWith('ax/') && info.branch !== 'main' && info.branch !== 'master') {
+      await git(parent, ['branch', opts.force ? '-D' : '-d', info.branch]).catch(() => undefined);
+    }
     return { removed: true };
   } catch {
     return { removed: false, reason: 'failed' };

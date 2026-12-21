@@ -170,13 +170,22 @@ function pickBest<T>(items: readonly T[], scoreFn: (item: T) => number): T | und
   return best;
 }
 
+export interface RecommendOrchestrationRolesOpts extends DevModelsOpts {
+  userHome?: string;
+  /** Vendors, model families, or model IDs currently unhealthy/unavailable to avoid when healthy alternatives exist. */
+  unhealthyVendors?: ReadonlySet<string> | readonly string[];
+  /** Vendors, model families, or model IDs currently rate-limited to avoid when healthy alternatives exist. */
+  rateLimitedVendors?: ReadonlySet<string> | readonly string[];
+}
+
 /**
  * Dynamically recommends multi-model orchestration roles (`coordinator`, `ui`, `backend`, `review`)
- * from the installed/available `DevModelOption` catalog, maximizing cross-vendor diversity.
+ * from the installed/available `DevModelOption` catalog, maximizing cross-vendor diversity while
+ * excluding unhealthy or rate-limited vendors whenever healthy alternatives exist.
  */
 export function recommendOrchestrationRoles(
   models?: readonly DevModelOption[],
-  opts?: DevModelsOpts & { userHome?: string },
+  opts?: RecommendOrchestrationRolesOpts,
 ): DevProjectRoles {
   const source = models !== undefined ? models : devModels(opts?.userHome, opts);
   const deduped: DevModelOption[] = [];
@@ -197,7 +206,21 @@ export function recommendOrchestrationRoles(
 
   // Drop generic `opencode:default` placeholder whenever concrete named `opencode:*` models exist.
   const hasNamedOpenCode = deduped.some((m) => m.vendor === 'opencode' && m.id !== 'opencode:default' && Boolean(m.model.trim()));
-  const pool = hasNamedOpenCode ? deduped.filter((m) => m.id !== 'opencode:default') : deduped;
+  const basePool = hasNamedOpenCode ? deduped.filter((m) => m.id !== 'opencode:default') : deduped;
+
+  const avoid = new Set<string>();
+  for (const v of opts?.unhealthyVendors ?? []) {
+    const clean = v.trim().toLowerCase();
+    if (clean) avoid.add(clean);
+  }
+  for (const v of opts?.rateLimitedVendors ?? []) {
+    const clean = v.trim().toLowerCase();
+    if (clean) avoid.add(clean);
+  }
+  const healthyPool = avoid.size
+    ? basePool.filter((m) => !avoid.has(m.vendor.toLowerCase()) && !avoid.has(m.id.toLowerCase()) && !avoid.has(modelFamily(m.id)))
+    : basePool;
+  const pool = healthyPool.length > 0 ? healthyPool : basePool;
 
   // Group best representative per distinct model family.
   const byFamily = new Map<ModelFamily, DevModelOption[]>();
@@ -278,7 +301,7 @@ export function recommendOrchestrationRoles(
 /** Convenience wrapper returning the JSON-serializable `RecommendedOrchestrationTeam` summary shape. */
 export function recommendOrchestrationTeam(
   models?: readonly DevModelOption[],
-  opts?: DevModelsOpts & { userHome?: string },
+  opts?: RecommendOrchestrationRolesOpts,
 ): RecommendedOrchestrationTeam {
   const { coordinator, ui, backend, review } = recommendOrchestrationRoles(models, opts);
   return { coordinator, ui, backend, review };
@@ -326,9 +349,11 @@ export function defaultCoordinatorBlock(
     ? '3. 모든 구현 작업 뒤에는 구현 모델과 **다른 회사(model family) 모델**로 `role: "review"` 교차 검토 작업을 의존성(`deps`)으로 반드시 붙여 서로 검수하게 한다(구현자와 같은 회사 모델 금지; 교차 검토 목록에서 구현자와 다른 회사 모델을 선택).'
     : '3. 현재 단일 회사 모델만 설치되어 있으므로, 구현 완료 뒤에는 `consult_agent` 도구로 독립 검토를 받거나 빌드·테스트를 직접 실행해 철저히 자체 검증한다(추가 AI CLI를 설치하면 자동으로 다른 회사 모델 간 교차 검토가 활성화된다).';
 
-  const webQaHint = opts.hasAside
+  const webQaHint = opts.hasAside === true
     ? '웹/프론트엔드 변경은 `aside` CLI(우선) 또는 내장 `browser_qa` / `browser_show`(오른쪽 브라우저 패널)로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다.'
-    : '웹/프론트엔드 변경은 `aside` CLI(설치된 경우) 또는 내장 `browser_qa` / `browser_show`(오른쪽 브라우저 패널)로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다.';
+    : opts.hasAside === false
+      ? '웹/프론트엔드 변경은 내장 `browser_qa`(헤드리스 Chromium) 또는 `browser_show`(오른쪽 브라우저 패널)로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다(이 호스트에는 `aside` CLI가 미설치).'
+      : '웹/프론트엔드 변경은 `aside` CLI(설치된 경우) 또는 내장 `browser_qa` / `browser_show`(오른쪽 브라우저 패널)로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다.';
 
   const lines: string[] = [
     '## 기본 멀티모델 자동 오케스트레이션 지침',

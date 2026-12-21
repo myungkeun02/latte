@@ -22,6 +22,7 @@ import { isAllowedRepoPath } from '@ax-devstudio/core';
 
 export interface PtyWsBridgeOptions {
   authenticate: (req: http.IncomingMessage) => Promise<{ deviceId: string; deviceName: string; local: boolean } | undefined>;
+  validateOrigin?: (req: http.IncomingMessage) => boolean;
   userHome?: string;
   extraRoots?: string[];
   shell?: string;
@@ -40,7 +41,7 @@ const DEFAULT_IDLE_MS = 30 * 60_000;
  * - fd 3 -> newline-delimited "cols rows\n" resize commands -> TIOCSWINSZ + SIGWINCH
  */
 const PYTHON_PTY_SHIM = `
-import fcntl, os, pty, select, signal, struct, sys, termios
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, time
 cols, rows, shell = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 pid, fd = pty.fork()
 if pid == 0:
@@ -48,50 +49,116 @@ if pid == 0:
 def set_size(c, r):
     try:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', r, c, 0, 0))
-        os.kill(pid, signal.SIGWINCH)
+        try:
+            os.killpg(pid, signal.SIGWINCH)
+        except OSError:
+            os.kill(pid, signal.SIGWINCH)
     except OSError:
         pass
 set_size(cols, rows)
-watch = [fd, 0]
 has_ctl = False
 try:
     os.fstat(3)
     os.set_blocking(3, False)
-    watch.append(3)
     has_ctl = True
 except OSError:
     pass
 os.set_blocking(fd, False)
 os.set_blocking(0, False)
+os.set_blocking(1, False)
 ctl_buf = b''
-def on_term(_s, _f):
+to_pty = bytearray()
+to_out = bytearray()
+stdin_open = True
+MAX_Q = 262144
+def kill_group(sig):
     try:
-        os.kill(pid, signal.SIGTERM)
+        os.killpg(pid, sig)
     except OSError:
-        pass
-    sys.exit(0)
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+def on_term(_s, _f):
+    kill_group(signal.SIGTERM)
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                os._exit(0)
+        except ChildProcessError:
+            os._exit(0)
+        time.sleep(0.05)
+    kill_group(signal.SIGKILL)
+    os._exit(0)
 signal.signal(signal.SIGTERM, on_term)
+pty_eof = False
 while True:
+    r_watch = []
+    w_watch = []
+    if not pty_eof and len(to_out) < MAX_Q:
+        r_watch.append(fd)
+    if stdin_open and not pty_eof and len(to_pty) < MAX_Q:
+        r_watch.append(0)
+    if has_ctl and not pty_eof:
+        r_watch.append(3)
+    if to_pty and not pty_eof:
+        w_watch.append(fd)
+    if to_out:
+        w_watch.append(1)
+    if pty_eof and not to_out:
+        break
     try:
-        r, _, _ = select.select(watch, [], [], 0.2)
-    except (OSError, InterruptedError):
+        r, w, _ = select.select(r_watch, w_watch, [], 0.2)
+    except InterruptedError:
+        continue
+    except OSError:
         break
     if fd in r:
         try:
             data = os.read(fd, 8192)
             if not data:
-                break
-            os.write(1, data)
+                pty_eof = True
+            else:
+                to_out.extend(data)
+        except BlockingIOError:
+            pass
         except OSError:
-            break
+            pty_eof = True
     if 0 in r:
         try:
             data = os.read(0, 8192)
             if not data:
-                break
-            os.write(fd, data)
+                stdin_open = False
+                if not to_pty:
+                    break
+            else:
+                to_pty.extend(data)
+        except BlockingIOError:
+            pass
         except OSError:
-            break
+            stdin_open = False
+    if fd in w and to_pty:
+        try:
+            n = os.write(fd, to_pty)
+            if n > 0:
+                del to_pty[:n]
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                pty_eof = True
+    if 1 in w and to_out:
+        try:
+            n = os.write(1, to_out)
+            if n > 0:
+                del to_out[:n]
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                break
     if has_ctl and 3 in r:
         try:
             chunk = os.read(3, 1024)
@@ -103,16 +170,19 @@ while True:
                     if len(parts) == 2:
                         set_size(int(parts[0]), int(parts[1]))
             else:
-                watch.remove(3)
                 has_ctl = False
+        except BlockingIOError:
+            pass
         except OSError:
-            if 3 in watch:
-                watch.remove(3)
             has_ctl = False
-    wpid, status = os.waitpid(pid, os.WNOHANG)
-    if wpid == pid:
-        code = os.waitstatus_to_exitcode(status) if hasattr(os, 'waitstatus_to_exitcode') else 0
-        sys.exit(code)
+    if not to_out:
+        try:
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                code = os.waitstatus_to_exitcode(status) if hasattr(os, 'waitstatus_to_exitcode') else 0
+                sys.exit(code)
+        except ChildProcessError:
+            sys.exit(0)
 `.trim();
 
 function writeUpgradeError(socket: Duplex, status: number, text: string): void {
@@ -203,9 +273,9 @@ export function spawnPtyShell(opts: {
 
   const scriptBin = '/usr/bin/script';
   if (fsSync.existsSync(scriptBin) && process.platform === 'linux') {
-    const child = spawn(scriptBin, ['-q', '-f', '-c', `${opts.shell} -i`, '/dev/null'], {
+    const child = spawn(scriptBin, ['-q', '-f', '-c', 'exec "$AX_PTY_SHELL" -i', '/dev/null'], {
       cwd: opts.cwd,
-      env,
+      env: { ...env, AX_PTY_SHELL: opts.shell },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     return {
@@ -253,7 +323,7 @@ function parseControlMessage(raw: RawData, isBinary: boolean): { type: 'resize';
 
 export class PtyWebSocketBridge {
   private readonly wss: WebSocketServer;
-  private readonly active = new Set<{ ws: WebSocket; child: ChildProcess }>();
+  private readonly active = new Set<{ ws: WebSocket; child: ChildProcess; deviceId: string }>();
   private readonly userHome: string;
   private readonly extraRoots: string[];
   private readonly shell: string;
@@ -280,6 +350,11 @@ export class PtyWebSocketBridge {
       return;
     }
 
+    if (this.opts.validateOrigin && !this.opts.validateOrigin(req)) {
+      writeUpgradeError(socket, 403, 'Forbidden');
+      return;
+    }
+
     const caller = await this.opts.authenticate(req).catch(() => undefined);
     if (!caller) {
       writeUpgradeError(socket, 401, 'Unauthorized');
@@ -297,13 +372,13 @@ export class PtyWebSocketBridge {
     const rows = Math.max(5, Math.min(200, Number(url.searchParams.get('rows')) || 32));
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      this.attachSession(ws, { cwd, cols, rows, sessionId });
+      this.attachSession(ws, { cwd, cols, rows, sessionId, deviceId: caller.deviceId });
     });
   }
 
   private attachSession(
     ws: WebSocket,
-    params: { cwd: string; cols: number; rows: number; sessionId?: string },
+    params: { cwd: string; cols: number; rows: number; sessionId?: string; deviceId: string },
   ): void {
     let pty: SpawnedPty;
     try {
@@ -321,7 +396,7 @@ export class PtyWebSocketBridge {
     }
 
     const { child, resize } = pty;
-    const entry = { ws, child };
+    const entry = { ws, child, deviceId: params.deviceId };
     this.active.add(entry);
 
     let idleTimer: NodeJS.Timeout | undefined;
@@ -421,18 +496,42 @@ export class PtyWebSocketBridge {
     ws.on('error', cleanup);
   }
 
+  private terminateEntry(entry: { ws: WebSocket; child: ChildProcess }, code: number, reason: string): void {
+    try {
+      entry.ws.close(code, reason);
+    } catch {
+      /* ignore */
+    }
+    const { child } = entry;
+    if (child.exitCode === null && !child.killed) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* gone */
+          }
+        }
+      }, 1500).unref?.();
+    }
+  }
+
+  closeDevice(deviceId: string): void {
+    for (const entry of [...this.active]) {
+      if (entry.deviceId !== deviceId) continue;
+      this.active.delete(entry);
+      this.terminateEntry(entry, 1008, 'device_revoked');
+    }
+  }
+
   closeAll(): void {
     for (const entry of [...this.active]) {
-      try {
-        entry.ws.close(1001, 'server_shutdown');
-      } catch {
-        /* ignore */
-      }
-      try {
-        entry.child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
+      this.terminateEntry(entry, 1001, 'server_shutdown');
     }
     this.active.clear();
   }

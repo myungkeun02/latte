@@ -285,6 +285,20 @@ const SIM_OPEN_URL = {
   },
 };
 
+const SIM_LAUNCH = {
+  name: 'sim_launch',
+  description: 'Launch an installed iOS app by its reverse-DNS bundle identifier inside the booted (or specified) iOS Simulator.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      bundleId: { type: 'string', description: 'Reverse-DNS iOS app bundle identifier (e.g. "com.example.myapp").' },
+      udid: { type: 'string', description: 'Optional simulator UUID (defaults to "booted").' },
+    },
+    required: ['bundleId'],
+    additionalProperties: false,
+  },
+};
+
 const BROWSER_QA = {
   name: 'browser_qa',
   description: [
@@ -346,8 +360,11 @@ const GENERATE_IMAGE = {
 const TOOLS = [
   TOOL, CONSULT, ORCHESTRATE_PLAN, WORKER_STATUS, WORKER_READ, WORKER_SEND,
   REPORT_STATUS, ASK_OWNER, BROWSER_SHOW, CLEANUP_CHILDREN, WAIT_FOR_CI,
-  SIM_STATUS, SIM_BOOT, SIM_SCREENSHOT, SIM_OPEN_URL, BROWSER_QA, GENERATE_IMAGE,
+  SIM_STATUS, SIM_BOOT, SIM_SCREENSHOT, SIM_OPEN_URL, SIM_LAUNCH, BROWSER_QA, GENERATE_IMAGE,
 ];
+
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const SOCKET_TIMEOUT_MS = 15 * 60_000 + 10_000;
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
@@ -366,10 +383,15 @@ function askRunner(id, tool, args) {
     let done = false;
     const end = (r) => { if (!done) { done = true; inflight.delete(id); resolve(r); sock.destroy(); } };
     const sock = net.createConnection(path, () => sock.write(`${JSON.stringify({ token, tool, args })}\n`));
+    sock.setTimeout(SOCKET_TIMEOUT_MS, () => end({ error: 'AX request timed out.' }));
     inflight.set(id, () => end({ cancelled: true }));
     sock.setEncoding('utf8');
     sock.on('data', (c) => {
       buf += c;
+      if (buf.length > MAX_RESPONSE_BYTES) {
+        end({ error: 'AX response exceeded maximum size.' });
+        return;
+      }
       const nl = buf.indexOf('\n');
       if (nl < 0) return;
       try { end(JSON.parse(buf.slice(0, nl))); } catch { end({ error: 'Bad answer from AX.' }); }
@@ -396,7 +418,15 @@ async function handle(m) {
     if (!TOOLS.some((t) => t.name === params?.name)) { fail(id, -32602, `Unknown tool: ${params?.name}`); return; }
     const r = await askRunner(id, params.name, params.arguments ?? {});
     if (r.cancelled) return;
-    reply(id, { content: [{ type: 'text', text: r.text ?? r.error ?? '' }], ...(r.error ? { isError: true } : {}) });
+    const content = [{ type: 'text', text: r.text ?? r.error ?? '' }];
+    if (Array.isArray(r.images)) {
+      for (const img of r.images) {
+        if (img && typeof img.data === 'string' && typeof img.mimeType === 'string' && img.data) {
+          content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+        }
+      }
+    }
+    reply(id, { content, ...(r.error ? { isError: true } : {}) });
   } else {
     fail(id, -32601, `Method not found: ${method}`);
   }

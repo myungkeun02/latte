@@ -126,6 +126,8 @@ export interface DevBackend {
   readonly projectStore?: DevProjectStore;
   /** Stops background quota/scanner timers owned by a local backend. */
   stopAgyQuotaPoller?(): void;
+  /** Gracefully flushes pending state, stops pollers, and closes live agent pools / brokers. */
+  close?(): Promise<void>;
 }
 
 /** Resolves the model/target list that running a queued message will execute (explicit targets/model/mentions, else session default). */
@@ -336,6 +338,7 @@ export class LocalDevService implements DevBackend {
   private opencodeStatsTimer?: NodeJS.Timeout;
   private opencodeStatsBootTimer?: NodeJS.Timeout;
   private scannerWarmTimer?: NodeJS.Timeout;
+  private resumeTimer?: NodeJS.Timeout;
   private agyQuotaInflight?: Promise<DevRateLimitReading | null>;
   private codexQuotaInflight?: Promise<DevRateLimitReading | null>;
   private opencodeStatsInflight?: Promise<DevRateLimitReading | null>;
@@ -412,8 +415,8 @@ export class LocalDevService implements DevBackend {
       // a pipeline that was running when the daemon stopped is shown (and stored) as stopped, never silently running
       void this.runner.collab.recover().catch(() => undefined);
       // messages queued behind a turn the restart ended run now
-      const resume = setTimeout(() => { void listStudioSessions(o.axHome).then((all) => this.runner.resumeQueues(all)).catch(() => undefined); }, 3000);
-      resume.unref?.();
+      this.resumeTimer = setTimeout(() => { void listStudioSessions(o.axHome).then((all) => this.runner.resumeQueues(all)).catch(() => undefined); }, 3000);
+      this.resumeTimer.unref?.();
       if (o.persistCache !== false) {
         // Warm transcript scan cache shortly after boot so the first GET views/usage hits warm cache.
         this.scannerWarmTimer = setTimeout(() => { void this.scanner.list().catch(() => undefined); }, 5_000);
@@ -507,6 +510,7 @@ export class LocalDevService implements DevBackend {
   }
 
   stopAgyQuotaPoller(): void {
+    if (this.resumeTimer) { clearTimeout(this.resumeTimer); this.resumeTimer = undefined; }
     if (this.scannerWarmTimer) { clearTimeout(this.scannerWarmTimer); this.scannerWarmTimer = undefined; }
     if (this.agyQuotaBootTimer) { clearTimeout(this.agyQuotaBootTimer); this.agyQuotaBootTimer = undefined; }
     if (this.agyQuotaTimer) { clearInterval(this.agyQuotaTimer); this.agyQuotaTimer = undefined; }
@@ -514,6 +518,12 @@ export class LocalDevService implements DevBackend {
     if (this.codexQuotaTimer) { clearInterval(this.codexQuotaTimer); this.codexQuotaTimer = undefined; }
     if (this.opencodeStatsBootTimer) { clearTimeout(this.opencodeStatsBootTimer); this.opencodeStatsBootTimer = undefined; }
     if (this.opencodeStatsTimer) { clearInterval(this.opencodeStatsTimer); this.opencodeStatsTimer = undefined; }
+  }
+
+  /** Gracefully stops background pollers, flushes journal & usage ledger, and closes live agents & subsession broker. */
+  async close(): Promise<void> {
+    this.stopAgyQuotaPoller();
+    await this.runner.close();
   }
 
   private assertCodexAllowed(models: readonly (string | undefined)[]): void {

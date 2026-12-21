@@ -10,6 +10,9 @@ export const MAX_RESPONSE_BYTES = 20 * 1024 * 1024; // 20 MB
 export const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB
 export const HEARTBEAT_INTERVAL_MS = 25_000; // 25 s
 export const HEARTBEAT_TIMEOUT_MS = 10_000; // 10 s
+export const DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE = 128;
+export const DEFAULT_MAX_WS_STREAMS_PER_MACHINE = 32;
+export const APNS_MAX_PAYLOAD_BYTES = 4_096;
 
 export type HeaderValue = string | string[];
 export type HeaderMap = Record<string, HeaderValue>;
@@ -64,13 +67,26 @@ export const LiveActivityPushPayloadSchema = z.object({
     .optional(),
 });
 
+export const BackgroundPushPayloadSchema = z.object({
+  kind: z.literal('background'),
+  token: z.string().min(8).max(512),
+  environment: z.enum(['development', 'production']),
+  topic: z.string().min(1).max(255).optional(),
+  priority: z.union([z.literal(5), z.literal(10)]).optional(),
+  collapseId: z.string().max(64).optional(),
+  expirationSeconds: z.number().int().min(0).max(2_592_000).optional(),
+  data: z.record(z.string(), z.unknown()).optional(),
+});
+
 export const PushSendRequestSchema = z.discriminatedUnion('kind', [
   AlertPushPayloadSchema,
   LiveActivityPushPayloadSchema,
+  BackgroundPushPayloadSchema,
 ]);
 
 export type AlertPushPayload = z.infer<typeof AlertPushPayloadSchema>;
 export type LiveActivityPushPayload = z.infer<typeof LiveActivityPushPayloadSchema>;
+export type BackgroundPushPayload = z.infer<typeof BackgroundPushPayloadSchema>;
 export type PushSendRequest = z.infer<typeof PushSendRequestSchema>;
 
 export interface PushSendResponse {

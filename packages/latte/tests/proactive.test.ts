@@ -130,15 +130,16 @@ describe('repeat guard and ProactiveEngine', () => {
     });
     expect(dupQueued).toBe(false);
 
-    // Interactive PR merge card was created immediately
-    expect(store.listOpenCards()).toHaveLength(1);
-    expect(store.listOpenCards()[0]?.cardKind).toBe('pr_merge');
+    // Interactive PR merge card is deferred until flush() approves delivery (respects quiet hours & dedup)
+    expect(store.listOpenCards()).toHaveLength(0);
 
-    // Flushing emits the proactive notice with actionable nextActions chips
+    // Flushing emits both the deferred PR merge card and the proactive notice with actionable nextActions chips
     const emitted = engine.flush(now);
     expect(emitted).toHaveLength(1);
     expect(emitted[0]?.type).toBe('notice');
     expect(emitted[0]?.nextActions).toContain('Merge PR #42');
+    expect(store.listOpenCards()).toHaveLength(1);
+    expect(store.listOpenCards()[0]?.cardKind).toBe('pr_merge');
 
     // High usage check enqueues warning
     bridge.getUsage = async () => ({

@@ -1,6 +1,8 @@
 # Fly.io deployment template for @ax-devstudio/relay-push
 # Copy to fly.toml, update `app` and `RELAY_BASE_DOMAIN`, then run:
-#   fly secrets set APNS_TEAM_ID=... APNS_KEY_ID=... APNS_KEY_PEM="$(cat AuthKey_XXXX.p8)"
+#   fly secrets set \
+#     RELAY_REGISTRATION_TOKEN="$(openssl rand -hex 32)" \
+#     APNS_TEAM_ID=... APNS_KEY_ID=... APNS_KEY_PEM="$(cat AuthKey_XXXX.p8)"
 #   fly deploy --config services/relay-push/fly.toml --dockerfile services/relay-push/Dockerfile .
 #
 # Wildcard TLS for per-machine subdomains:
@@ -21,7 +23,9 @@ primary_region = "sjc"
   RELAY_PUBLIC_SCHEME = "https"
   RELAY_TRUST_PROXY = "true"
   RELAY_FORCE_HTTPS_PROTO = "true"
-  RELAY_ALLOW_OPEN_REGISTRATION = "true"
+  # Fail-closed in production: set RELAY_REGISTRATION_TOKEN via `fly secrets set`
+  RELAY_ALLOW_OPEN_REGISTRATION = "false"
+  RELAY_MAX_MACHINES = "5000"
   RELAY_STATE_PATH = "/data/machines.json"
   APNS_BUNDLE_ID = "dev.axstudio.app"
 
@@ -46,7 +50,7 @@ primary_region = "sjc"
   timeout = "5s"
   grace_period = "10s"
   method = "GET"
-  path = "/healthz"
+  path = "/readyz"
 
 [[vm]]
   size = "shared-cpu-1x"

@@ -75,8 +75,14 @@ export interface LatteServiceOptions {
   proactiveRules?: Partial<ProactiveRules>;
   /** Proactive flush interval in ms when `start()` is called (default: 30_000; 0 disables timer). */
   proactiveFlushIntervalMs?: number;
+  /** Periodic usage-limit check interval in ms when `start()` is called (default: 5 min; 0 disables timer). */
+  proactiveUsageCheckIntervalMs?: number;
   /** DevWork reconciliation tick interval in ms when `start()` is called (default: 30_000; 0 disables timer). */
   workTickIntervalMs?: number;
+  /** Periodic card expiry sweep interval in ms when `start()` is called (default: 60_000; 0 disables timer). */
+  cardExpiryIntervalMs?: number;
+  /** Periodic SQLite retention pruning interval in ms when `start()` is called (default: 6h; 0 disables timer). */
+  pruneIntervalMs?: number;
   maxToolRounds?: number;
   disabledVendors?: ChiefEngineOptions['disabledVendors'];
 }
@@ -100,7 +106,11 @@ export class LatteService {
   private readonly nowFn: () => Date;
   private readonly memoryAttachments = new Map<string, { meta: MessageAttachment; bytes: Buffer }>();
   private readonly workTickIntervalMs: number;
+  private readonly cardExpiryIntervalMs: number;
+  private readonly pruneIntervalMs: number;
   private workTimer: ReturnType<typeof setInterval> | null = null;
+  private cardExpiryTimer: ReturnType<typeof setInterval> | null = null;
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private unsubWorksBridge: (() => void) | null = null;
 
   constructor(opts: LatteServiceOptions) {
@@ -108,6 +118,8 @@ export class LatteService {
     this.dataDir = opts.dataDir;
     this.nowFn = opts.now ?? (() => new Date());
     this.workTickIntervalMs = opts.workTickIntervalMs ?? 30_000;
+    this.cardExpiryIntervalMs = opts.cardExpiryIntervalMs ?? 60_000;
+    this.pruneIntervalMs = opts.pruneIntervalMs ?? 6 * 3_600_000;
     this.store = new LatteStore({ dataDir: opts.dataDir, now: opts.now });
 
     // Wire ProactiveEngine before DevWorkTracker callback triggers
@@ -117,6 +129,7 @@ export class LatteService {
       rules: opts.proactiveRules,
       now: opts.now,
       flushIntervalMs: opts.proactiveFlushIntervalMs,
+      usageCheckIntervalMs: opts.proactiveUsageCheckIntervalMs,
     });
 
     this.works = new DevWorkTracker({
@@ -136,6 +149,11 @@ export class LatteService {
       now: opts.now,
       maxToolRounds: opts.maxToolRounds,
       disabledVendors: opts.disabledVendors,
+      resolveAttachment: async (att) => {
+        if (!att.url.startsWith('latte/files/')) return undefined;
+        const id = att.url.slice('latte/files/'.length);
+        return this.getAttachment(id);
+      },
     });
 
     this.ask = new LatteAskEngine({
@@ -147,7 +165,7 @@ export class LatteService {
     });
   }
 
-  /** Starts live subscriptions (DevStudio summaries, proactive flushes, DevWork ticks). */
+  /** Starts live subscriptions (DevStudio summaries, proactive flushes, DevWork ticks, card expiry, pruning). */
   start(): void {
     this.proactive.start();
     if (!this.unsubWorksBridge) {
@@ -161,11 +179,37 @@ export class LatteService {
       }, this.workTickIntervalMs);
       this.workTimer.unref?.();
     }
+    if (!this.cardExpiryTimer && this.cardExpiryIntervalMs > 0) {
+      try {
+        this.store.expireStaleCards();
+      } catch {
+        /* ignore */
+      }
+      this.cardExpiryTimer = setInterval(() => {
+        try {
+          this.store.expireStaleCards();
+        } catch {
+          /* ignore */
+        }
+      }, this.cardExpiryIntervalMs);
+      this.cardExpiryTimer.unref?.();
+    }
+    if (!this.pruneTimer && this.pruneIntervalMs > 0) {
+      this.pruneTimer = setInterval(() => {
+        try {
+          this.store.pruneOldData();
+        } catch {
+          /* ignore */
+        }
+      }, this.pruneIntervalMs);
+      this.pruneTimer.unref?.();
+    }
   }
 
-  /** Stops timers/subscriptions and closes the SQLite store. */
+  /** Stops timers/subscriptions, aborts in-flight turns, and closes the SQLite store. */
   stop(): void {
     this.proactive.stop();
+    this.chief.stop();
     if (this.unsubWorksBridge) {
       this.unsubWorksBridge();
       this.unsubWorksBridge = null;
@@ -173,6 +217,14 @@ export class LatteService {
     if (this.workTimer) {
       clearInterval(this.workTimer);
       this.workTimer = null;
+    }
+    if (this.cardExpiryTimer) {
+      clearInterval(this.cardExpiryTimer);
+      this.cardExpiryTimer = null;
+    }
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
     }
     this.store.close();
   }
@@ -196,7 +248,7 @@ export class LatteService {
   getView(opts: { limit?: number; afterSeq?: number } = {}): LatteViewSnapshot {
     return {
       events: this.store.listEvents({ limit: opts.limit ?? 80, afterSeq: opts.afterSeq }),
-      openCards: this.store.listOpenCards(),
+      openCards: this.store.listOpenCards(undefined, { autoExpire: false }),
       devWorks: this.works.listWorks({ limit: 30 }),
       memoryCount: this.store.countMemoryFacts(),
       latestSeq: this.store.getLatestSeq(),
@@ -272,7 +324,9 @@ export class LatteService {
     return attachment;
   }
 
-  async getAttachment(id: string): Promise<{ bytes: Buffer; contentType: string; name: string; size: number } | undefined> {
+  async getAttachment(
+    id: string,
+  ): Promise<{ bytes: Buffer; contentType: string; name: string; size: number; filePath?: string } | undefined> {
     if (!LATTE_ATTACH_ID_RE.test(id)) return undefined;
     const dir = this.filesDir;
     if (!dir) {
@@ -286,8 +340,9 @@ export class LatteService {
       if (!meta || meta.id !== id || typeof meta.file !== 'string' || meta.file.includes('/') || meta.file.includes('\\')) {
         return undefined;
       }
-      const bytes = await fs.readFile(path.join(dir, meta.file));
-      return { bytes, contentType: meta.contentType, name: meta.name, size: bytes.length };
+      const filePath = path.join(dir, meta.file);
+      const bytes = await fs.readFile(filePath);
+      return { bytes, contentType: meta.contentType, name: meta.name, size: bytes.length, filePath };
     } catch {
       return undefined;
     }

@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { estimateKrw, estimateUsd } from '../llm/price.js';
+import { estimateKrw, estimateUsd, KRW_PER_USD } from '../llm/price.js';
 import type { BotWork } from './external-hooks.js';
 import { listStudioSessions, repoIdentity, type ExternalScanner } from './scanner.js';
 import type { DevRateLimitReading, DevTurnUsage, HostId, StoredStudioSession, Vendor } from './types.js';
@@ -92,8 +92,12 @@ export function buildDevUsageEvent(p: {
   const resolved = resolveDevModel(p.model);
   const cliModel = resolved.model || p.model;
   // estimateUsd/estimateKrw default to uncachedInput for agy/antigravity via isUncachedInputVendor(vendor).
-  const costUsd = cleanNum(u.costUsd) || estimateUsd(p.vendor, cliModel, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
-  const estKrw = cleanNum(u.estKrw) || estimateKrw(p.vendor, cliModel, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+  const rawCostUsd = cleanNum(u.costUsd);
+  const costUsd = rawCostUsd || estimateUsd(p.vendor, cliModel, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+  const estKrw = cleanNum(u.estKrw)
+    || (rawCostUsd > 0
+      ? Math.round(rawCostUsd * KRW_PER_USD * 100) / 100
+      : estimateKrw(p.vendor, cliModel, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens));
   const repoInfo = p.repoPath ? repoIdentity(p.repoPath) : undefined;
   return {
     id: p.id,

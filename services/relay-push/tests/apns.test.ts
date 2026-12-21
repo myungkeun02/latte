@@ -194,4 +194,121 @@ describe('ApnsService', () => {
     expect(shouldClearApnsToken(400, 'PayloadTooLarge')).toBe(false);
     expect(shouldClearApnsToken(500, 'InternalServerError')).toBe(false);
   });
+
+  it('supports background push, truncates >4KB alert.body safely, rejects >4KB non-truncatable payloads, and retries 1x on ExpiredProviderToken/503/TransportError', async () => {
+    const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    let nowMs = 1_750_000_000_000;
+    const seen: ApnsRawRequest[] = [];
+    const queuedResults: Array<{ status: number; reason?: string; apnsId?: string }> = [
+      { status: 200, apnsId: 'bg-1' },
+      { status: 200, apnsId: 'trunc-1' },
+      // 403 ExpiredProviderToken -> retry with fresh JWT
+      { status: 403, reason: 'ExpiredProviderToken' },
+      { status: 200, apnsId: 'retried-jwt' },
+      // 503 -> retry once
+      { status: 503, reason: 'ServiceUnavailable' },
+      { status: 200, apnsId: 'retried-503' },
+      // TransportError -> retry once
+      { status: 0, reason: 'TransportError' },
+      { status: 200, apnsId: 'retried-transport' },
+    ];
+
+    const apns = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      teamId: 'TEAM123456',
+      keyId: 'KEYID12345',
+      keyPem: privatePem,
+      now: () => new Date(nowMs),
+      transport: {
+        async send(req) {
+          seen.push(req);
+          // Advance clock by 2s on ExpiredProviderToken so re-signed JWT has a distinct `iat`
+          const next = queuedResults.shift() ?? { status: 200 };
+          if (next.status === 403 && next.reason === 'ExpiredProviderToken') {
+            nowMs += 2_000;
+          }
+          return next;
+        },
+      },
+    });
+
+    // 1. Background push (`content-available: 1`, `apns-push-type: background`, default priority 5)
+    const bgRes = await apns.sendPush({
+      kind: 'background',
+      token: 'bg-device-token-12345678',
+      environment: 'production',
+      data: { sync: 'sessions', aps: 'ignored' },
+    });
+    expect(bgRes).toMatchObject({ ok: true, status: 200, apnsId: 'bg-1' });
+    const bgReq = seen[0]!;
+    expect(bgReq.headers['apns-push-type']).toBe('background');
+    expect(bgReq.headers['apns-priority']).toBe('5');
+    expect(JSON.parse(bgReq.body)).toEqual({
+      sync: 'sessions',
+      aps: { 'content-available': 1 },
+    });
+
+    // 2. Oversized UTF-8 alert body (multi-byte Korean + emoji) gets safely truncated <= 4096 bytes
+    const hugeBody = '한글테스트🚀'.repeat(800); // > 4096 UTF-8 bytes
+    const truncRes = await apns.sendPush({
+      kind: 'alert',
+      token: 'trunc-device-token-12345678',
+      environment: 'production',
+      alert: { title: 'Long Update', body: hugeBody },
+      data: { pad: 'x'.repeat(2500) },
+    });
+    expect(truncRes.ok).toBe(true);
+    const truncReq = seen[1]!;
+    expect(Buffer.byteLength(truncReq.body, 'utf8')).toBeLessThanOrEqual(4096);
+    const parsedTrunc = JSON.parse(truncReq.body) as { aps: { alert: { body: string } } };
+    expect(parsedTrunc.aps.alert.body.endsWith('…')).toBe(true);
+
+    // 3. Non-truncatable oversized payload (> 4096 bytes even without alert.body) returns 413 PayloadTooLarge without hitting transport
+    const beforeCount = seen.length;
+    const tooLargeRes = await apns.sendPush({
+      kind: 'background',
+      token: 'huge-bg-token-12345678',
+      environment: 'production',
+      data: { blob: 'a'.repeat(4200) },
+    });
+    expect(tooLargeRes).toEqual({
+      ok: false,
+      status: 413,
+      reason: 'PayloadTooLarge',
+      shouldClearToken: false,
+    });
+    expect(seen.length).toBe(beforeCount);
+
+    // 4. Retry on 403 ExpiredProviderToken invalidates cached JWT
+    const jwtRetryRes = await apns.sendPush({
+      kind: 'alert',
+      token: 'retry-jwt-token-12345678',
+      environment: 'production',
+      alert: { title: 'Hi', body: 'Retry JWT' },
+    });
+    expect(jwtRetryRes).toMatchObject({ ok: true, status: 200, apnsId: 'retried-jwt' });
+    expect(seen[2]!.headers.authorization).not.toBe(seen[3]!.headers.authorization);
+
+    // 5. Retry on 503
+    const retry503 = await apns.sendPush({
+      kind: 'alert',
+      token: 'retry-503-token-12345678',
+      environment: 'production',
+      alert: { title: 'Hi', body: 'Retry 503' },
+    });
+    expect(retry503).toMatchObject({ ok: true, status: 200, apnsId: 'retried-503' });
+
+    // 6. Retry on TransportError
+    const retryTransport = await apns.sendPush({
+      kind: 'alert',
+      token: 'retry-net-token-12345678',
+      environment: 'production',
+      alert: { title: 'Hi', body: 'Retry net' },
+    });
+    expect(retryTransport).toMatchObject({ ok: true, status: 200, apnsId: 'retried-transport' });
+
+    apns.close();
+  });
 });

@@ -38,10 +38,12 @@ export const FALLBACK_IMAGE_MODELS: readonly string[] = [
 ];
 
 export const VALID_ASPECT_RATIOS = new Set(['1:1', '16:9', '9:16', '4:3', '3:4']);
+export const VALID_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._-]{2,80}$/;
 const MAX_PROMPT_CHARS = 4_000;
 const MAX_REFERENCE_IMAGES = 4;
 const MAX_REFERENCE_BYTES = 10 * 1024 * 1024;
+const MAX_GENERATED_BYTES = 25 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export type ImageGenEngine = 'agy' | 'api';
@@ -298,15 +300,24 @@ async function generateViaAgyCli(params: {
       // Plain text stdout fallback
     }
 
-    // Check if the image was written directly to `savePath`; otherwise check paths mentioned in `responseText`.
+    // Check if the image was written directly to `savePath`; otherwise check paths mentioned in `responseText`,
+    // strictly confined via realpath to `workDir` or `savePath` only (never copy arbitrary files from disk).
     let finalPath = params.savePath;
     let buf: Buffer | undefined;
+    const realWorkDir = await fs.realpath(workDir).catch(() => resolveRealSync(workDir));
+    const realSavePath = resolveRealSync(params.savePath);
     try {
       buf = await fs.readFile(params.savePath);
     } catch {
       for (const candidate of extractImagePathsFromText(responseText)) {
         try {
-          const data = await fs.readFile(candidate);
+          const realCandidate = await fs.realpath(candidate);
+          if (realCandidate !== realSavePath && !isInsideRoot(realCandidate, realWorkDir)) {
+            continue;
+          }
+          const st = await fs.stat(realCandidate);
+          if (!st.isFile() || st.size <= 0 || st.size > MAX_GENERATED_BYTES) continue;
+          const data = await fs.readFile(realCandidate);
           if (detectImageMime(data)) {
             const tmpPath = `${params.savePath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
             await fs.writeFile(tmpPath, data);
@@ -401,6 +412,9 @@ export async function generateNanoBananaImage(
     if (!confined) {
       return { ok: false, error: '출력 파일 경로는 현재 워크스페이스 또는 Latte 생성 이미지 폴더 안에 있어야 해요.' };
     }
+    if (!VALID_IMAGE_EXTENSIONS.has(path.extname(confined).toLowerCase())) {
+      return { ok: false, error: '출력 파일은 이미지 확장자(.png, .jpg, .jpeg, .webp)만 허용돼요.' };
+    }
     explicitOutputPath = confined;
   }
 
@@ -411,6 +425,9 @@ export async function generateNanoBananaImage(
     const confinedRef = resolveConfinedImagePath(rawRef, allowedRoots, opts.workspaceRoot);
     if (!confinedRef) {
       return { ok: false, error: `참조 이미지 경로가 허용된 워크스페이스 밖에 있어요: ${rawRef}` };
+    }
+    if (!VALID_IMAGE_EXTENSIONS.has(path.extname(confinedRef).toLowerCase())) {
+      return { ok: false, error: `참조 이미지는 .png, .jpg, .jpeg, .webp 확장자만 허용돼요: ${path.basename(confinedRef)}` };
     }
     try {
       const stat = await fs.stat(confinedRef);

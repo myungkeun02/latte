@@ -19,9 +19,10 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { extractStructuredJson } from '../llm/gemini.js';
 import { maskSensitiveText } from '../lib/mask.js';
-import { estimateKrw } from '../llm/price.js';
+import { estimateKrw, KRW_PER_USD } from '../llm/price.js';
 import { llmErrorKind } from '../llm/error-kind.js';
 import { AgentPool, defaultConnectionFactory } from './agents/pool.js';
+import { killProcessGroup } from './agents/wire.js';
 import { isAcpInstalled } from './agents/acp-registry.js';
 import { ApiAgentConnection } from './agents/api-agent.js';
 import { ApiChatConnection } from './agents/api-chat.js';
@@ -162,6 +163,7 @@ export const defaultCliInvoker: CliInvoker = (bin, args, opts) =>
       cwd: opts.cwd,
       env,
       stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
     if (opts.input !== undefined && child.stdin) {
       child.stdin.on('error', () => undefined);
@@ -170,6 +172,14 @@ export const defaultCliInvoker: CliInvoker = (bin, args, opts) =>
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const terminateGroup = () => {
+      killProcessGroup(child, 'SIGTERM');
+      killTimer ??= setTimeout(() => {
+        killProcessGroup(child, 'SIGKILL');
+      }, 3000);
+      killTimer.unref?.();
+    };
     const finish = (res: SpawnCliResult) => {
       if (settled) return;
       settled = true;
@@ -178,26 +188,34 @@ export const defaultCliInvoker: CliInvoker = (bin, args, opts) =>
       resolve(res);
     };
     const onAbort = () => {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      terminateGroup();
       finish({ ok: false, stdout, stderr: stderr || '사용자가 실행을 중지했어요.', code: null, aborted: true });
     };
     opts.signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      terminateGroup();
       finish({ ok: false, stdout, stderr: `${stderr}\n시간 초과(${Math.round(opts.timeoutMs / 1000)}초)`.trim(), code: null });
     }, opts.timeoutMs);
 
-    child.stdout!.on('data', (chunk: Buffer) => {
-      const piece = chunk.toString('utf8');
+    // Ensure multibyte UTF-8 characters split across chunks decode cleanly via Node's internal StringDecoder.
+    child.stdout!.setEncoding('utf8');
+    child.stderr!.setEncoding('utf8');
+    child.stdout!.on('data', (piece: string) => {
       // keep the tail only: streamed JSON is folded by onStdout, stdout is the fallback text
       stdout = (stdout + piece).slice(-400_000);
       opts.onStdout?.(piece);
     });
-    child.stderr!.on('data', (chunk: Buffer) => {
-      if (stderr.length < 40_000) stderr += chunk.toString('utf8');
+    child.stderr!.on('data', (piece: string) => {
+      if (stderr.length < 40_000) stderr += piece;
     });
-    child.on('error', (err) => finish({ ok: false, stdout, stderr: err.message, code: null }));
-    child.on('close', (code) => finish({ ok: code === 0, stdout, stderr, code }));
+    child.on('error', (err) => {
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      finish({ ok: false, stdout, stderr: err.message, code: null });
+    });
+    child.on('close', (code) => {
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      finish({ ok: code === 0, stdout, stderr, code });
+    });
   });
 
 // ---- pure helpers (unit-tested) ----
@@ -668,7 +686,12 @@ export class DevRunner {
     const account = p.account || u.account || defaultDevAccount(p.model.vendor, p.model.model);
     const cliModel = p.model.model || p.model.id;
     // estimateKrw defaults to uncachedInput for agy/antigravity via isUncachedInputVendor(vendor).
-    const estKrw = u.estKrw ?? estimateKrw(p.model.vendor, cliModel, u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens);
+    // When actual costUsd is already known (> 0), derive estKrw consistently from costUsd * KRW_PER_USD.
+    const estKrw = (u.estKrw && u.estKrw > 0)
+      ? u.estKrw
+      : (u.costUsd && u.costUsd > 0)
+        ? Math.round(u.costUsd * KRW_PER_USD * 100) / 100
+        : estimateKrw(p.model.vendor, cliModel, u.inputTokens, u.outputTokens, u.cacheReadTokens, u.cacheWriteTokens);
     p.turn.usage = { ...u, account, ...(estKrw > 0 ? { estKrw } : {}) };
     const ev = buildDevUsageEvent({
       id: `${this.hostId}:${p.turn.id}`,
@@ -1037,6 +1060,19 @@ export class DevRunner {
     this.sessionAllows.delete(sessionId);
   }
 
+  /** Gracefully flushes journal/usage ledger/orchestration state, cancels timers, and closes live agents & broker. */
+  async close(): Promise<void> {
+    for (const t of this.usageLimitTimers.values()) clearTimeout(t);
+    this.usageLimitTimers.clear();
+    await this.journal.flush().catch(() => undefined);
+    this.agents?.closeAll();
+    this.subsessions.close();
+    await Promise.all([
+      this.usageLedger.flush().catch(() => undefined),
+      this.orchestration.flush().catch(() => undefined),
+    ]);
+  }
+
   /** Cancels any scheduled usage-limit auto-continue timer for a session. */
   cancelUsageLimitTimer(sessionId: string): void {
     const t = this.usageLimitTimers.get(sessionId);
@@ -1320,6 +1356,7 @@ export class DevRunner {
       }
     }
     await this.subsessions.resumePendingWakes().catch(() => undefined);
+    await this.orchestration.recoverAfterRestart().catch(() => undefined);
   }
 
   private async markCut(sessionId: string, userTurnId: string): Promise<void> {
@@ -1860,8 +1897,8 @@ export class DevRunner {
         await fs.appendFile(exclude, `${cur && !cur.endsWith('\n') ? '\n' : ''}.ax-worktrees/\n`);
       }
     } catch { /* cosmetic */ }
-    // Optional per-repo `.ax-worktree.json` setup hook (copyFiles, symlinks, allowlisted commands for owner runs).
-    await applyWorktreeSetup({ repoRoot, worktreePath, allowCommands: !o.fresh }).catch(() => undefined);
+    // Optional per-repo `.ax-worktree.json` setup hook (copyFiles, symlinks; commands gated by per-repo config hash trust).
+    await applyWorktreeSetup({ repoRoot, worktreePath, axHome: this.deps.axHome, allowCommands: !o.fresh }).catch(() => undefined);
     return { worktreePath, branch };
   }
 
@@ -2417,11 +2454,31 @@ export class DevRunner {
     if (activeModel.vendor === 'claude' && this.deps.accountRouter?.pickClaudeAccount) {
       claudeChoice = await this.deps.accountRouter.pickClaudeAccount().catch(() => null);
     }
+    const MAX_TURN_ATTEMPTS = 5;
     const triedClaudeAccounts = new Set<string>();
     let providerFallbackDone = false;
     let fallbackNote: DevTurn | undefined;
     let staleConn: AgentConnection | undefined;
-    for (let attempt = 0; ; attempt++) {
+    const appendFallbackWorkspaceState = async (basePrompt: string): Promise<string> => {
+      try {
+        const [st, stat] = await Promise.all([
+          gitCmd(opts.repoPath, ['status', '--short'], 3000).catch(() => ''),
+          gitCmd(opts.repoPath, ['diff', '--stat'], 3000).catch(() => ''),
+        ]);
+        const statusTrim = st.trim().slice(0, 2000);
+        const diffTrim = stat.trim().slice(0, 2000);
+        if (!statusTrim && !diffTrim) return basePrompt;
+        return [
+          basePrompt,
+          '[Workspace state before fallback — verify existing edits and continue without duplicating completed work:]',
+          ...(statusTrim ? [`git status --short:\n${statusTrim}`] : []),
+          ...(diffTrim ? [`git diff --stat:\n${diffTrim}`] : []),
+        ].join('\n\n');
+      } catch {
+        return basePrompt;
+      }
+    };
+    for (let attempt = 0; attempt < MAX_TURN_ATTEMPTS; attempt++) {
       const accountEnv = activeModel.vendor === 'claude' && claudeChoice
         ? { CLAUDE_CONFIG_DIR: claudeChoice.configDir, ANTHROPIC_API_KEY: undefined, CLAUDE_CODE_OAUTH_TOKEN: claudeChoice.oauthToken || undefined }
         : undefined;
@@ -2639,7 +2696,7 @@ export class DevRunner {
               staleConn = undefined;
               claudeChoice = nextAcct;
               resumeId = undefined;
-              runPrompt = opts.freshPrompt ?? prompt;
+              runPrompt = await appendFallbackWorkspaceState(opts.freshPrompt ?? prompt);
               turn.text = '';
               turn.tools = [];
               delete turn.usage;
@@ -2671,7 +2728,7 @@ export class DevRunner {
                 ? await this.deps.accountRouter.pickClaudeAccount([...triedClaudeAccounts]).catch(() => null)
                 : null;
               resumeId = undefined;
-              runPrompt = opts.freshPrompt ?? prompt;
+              runPrompt = await appendFallbackWorkspaceState(opts.freshPrompt ?? prompt);
               turn.model = fb.id;
               turn.vendor = fb.vendor;
               turn.text = '';
@@ -3106,14 +3163,46 @@ export class DevRunner {
     this.setStatus(input.sessionId, 'reviewing');
 
     const recentTurns = loaded.turns.slice(-8).map((t) => `[${t.role} · ${t.model ?? ''}] ${t.text.slice(0, 1200)}`).join('\n\n');
+    const REVIEW_LOCKFILE_EXCLUDES = [
+      ':!package-lock.json',
+      ':!pnpm-lock.yaml',
+      ':!yarn.lock',
+      ':!bun.lockb',
+      ':!bun.lock',
+      ':!Cargo.lock',
+      ':!Podfile.lock',
+      ':!Package.resolved',
+      ':!poetry.lock',
+      ':!Gemfile.lock',
+      ':!go.sum',
+    ];
     const snap = await gitSnapshot(repoPath);
+    const worktreeDiff = (await gitCmd(repoPath, ['diff', 'HEAD', '--', '.', ...REVIEW_LOCKFILE_EXCLUDES], 8000).catch(() => '')).trim();
+    let branchDiff = '';
+    try {
+      const curBranch = (await gitCmd(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'], 3000)).trim();
+      if (curBranch && curBranch !== 'HEAD' && curBranch !== 'main' && curBranch !== 'master') {
+        let baseRef = '';
+        for (const cand of ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']) {
+          const ok = await gitCmd(repoPath, ['rev-parse', '--verify', '--quiet', cand], 2000).then((s) => Boolean(s.trim()), () => false);
+          if (ok) { baseRef = cand; break; }
+        }
+        if (baseRef) {
+          branchDiff = (await gitCmd(repoPath, ['diff', `${baseRef}...HEAD`, '--', '.', ...REVIEW_LOCKFILE_EXCLUDES], 8000).catch(() => '')).trim();
+        }
+      }
+    } catch { /* non-git or single-commit repo */ }
+    const combinedDiff = [
+      branchDiff ? `### Committed branch diff:\n${branchDiff.slice(0, 12_000)}` : '',
+      worktreeDiff ? `### Working tree diff:\n${worktreeDiff.slice(0, 8_000)}` : (!branchDiff && snap.diff ? snap.diff.slice(0, 16_000) : ''),
+    ].filter(Boolean).join('\n\n');
     const reviewPrompt = [
       '당신은 시니어 코드 리뷰어입니다. 다른 모델이 진행한 세션과 현재 git diff를 읽기 전용으로 교차 검토하세요.',
       '반드시 JSON 스키마에 맞춰 verdict("approved" | "changes_requested" | "comment"), summary(한국어 핵심 요약), issues([{ severity, file?, detail }])만 반환하세요.',
       input.focus?.trim() ? `중점 검토 요청: ${input.focus.trim()}` : '',
       `레포: ${loaded.summary.repoName} (${repoPath})`,
       snap.status ? `git status:\n${snap.status}` : '',
-      snap.diff ? `git diff:\n${snap.diff.slice(0, 16_000)}` : '(현재 작업 트리에 diff 없음 — 최근 대화와 구현 내용을 검토)',
+      combinedDiff ? `git diff:\n${combinedDiff.slice(0, 16_000)}` : '(현재 작업 트리 및 브랜치에 diff 없음 — 최근 대화와 구현 내용을 검토)',
       `최근 세션 대화:\n${recentTurns}`,
     ].filter(Boolean).join('\n\n');
     const chain = (async () => {

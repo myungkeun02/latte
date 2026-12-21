@@ -11,6 +11,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { OWN_PORTS } from './preview.js';
 import { parsePngDimensions } from './simulator.js';
 import { findAsideDir } from './tools-rule.js';
 
@@ -80,12 +81,86 @@ export interface BrowserQaExecOpts extends DetectBrowserEnginesOpts {
   exec?: BrowserQaExec;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  /** Additional daemon/internal ports to block from Browser QA SSRF (defaults to `OWN_PORTS`). */
+  ownPorts?: ReadonlySet<number>;
+  /** Set `false` for confined sessions to prohibit invoking the user's signed-in `aside` CLI. */
+  allowAside?: boolean;
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_SELECTOR_LEN = 200;
+const SAFE_CSS_SELECTOR_RE = /^[A-Za-z0-9_#.\- >+~:,[\]="'*^$|()]+$/;
+const BLOCKED_METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog', 'metadata']);
 
-/** Validates that `rawUrl` is strictly an `http://` or `https://` URL with a non-empty hostname. */
-export function validateBrowserQaUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
+function isBlockedMetadataOrUnspecifiedIp(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (BLOCKED_METADATA_HOSTS.has(host)) return true;
+  // IPv4 unspecified (0.0.0.0) and link-local / cloud metadata (169.254.0.0/16)
+  if (host === '0.0.0.0' || /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  // IPv6 unspecified (:: / 0:0:...)
+  if (host === '::' || /^0(?::0){1,7}$/.test(host)) return true;
+  // IPv6 link-local (fe80::/10 => fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/i.test(host)) return true;
+  // IPv4-mapped IPv6 forms (both dotted and URL-canonicalized hex forms):
+  // ::ffff:169.254.x.x, ::ffff:a9fe:xxxx, ::ffff:0.0.0.0, ::ffff:0:0
+  if (/^::ffff:169\.254\.\d{1,3}\.\d{1,3}$/i.test(host)) return true;
+  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/i.test(host)) return true;
+  if (/^::ffff:(?:0\.0\.0\.0|0:0)$/i.test(host)) return true;
+  return false;
+}
+
+/** Validates a CSS selector against a strict character/syntax whitelist (max 200 chars) to prevent `aside` prompt/flag injection. */
+export function validateCssSelector(rawSelector: string): { ok: true; selector: string } | { ok: false; error: string } {
+  const clean = rawSelector.trim();
+  if (!clean) return { ok: false, error: 'CSS selector cannot be empty.' };
+  if (clean.length > MAX_SELECTOR_LEN) {
+    return { ok: false, error: `CSS selector exceeds maximum length of ${MAX_SELECTOR_LEN} characters.` };
+  }
+  if (CONTROL_CHAR_RE.test(clean) || !SAFE_CSS_SELECTOR_RE.test(clean)) {
+    return { ok: false, error: 'CSS selector contains disallowed characters.' };
+  }
+  if (/\$\(|\b(?:http|https|javascript|file):/i.test(clean)) {
+    return { ok: false, error: 'CSS selector contains disallowed sequence.' };
+  }
+  // Quotes are only permitted inside balanced `[...]` attribute selectors, preventing prompt breakout.
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let inQuote: '"' | "'" | null = null;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (bracketDepth <= 0) {
+        return { ok: false, error: 'Quotes in CSS selector are only allowed inside attribute brackets [...].' };
+      }
+      inQuote = ch;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']') {
+      bracketDepth--;
+      if (bracketDepth < 0) return { ok: false, error: 'Unbalanced brackets in CSS selector.' };
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')') {
+      parenDepth--;
+      if (parenDepth < 0) return { ok: false, error: 'Unbalanced parentheses in CSS selector.' };
+    }
+  }
+  if (inQuote || bracketDepth !== 0 || parenDepth !== 0) {
+    return { ok: false, error: 'Unbalanced quotes, brackets, or parentheses in CSS selector.' };
+  }
+  return { ok: true, selector: clean };
+}
+
+/** Validates that `rawUrl` is strictly an `http://` or `https://` URL with a safe hostname and port. */
+export function validateBrowserQaUrl(
+  rawUrl: string,
+  opts: { ownPorts?: ReadonlySet<number> } = {},
+): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048 || trimmed.startsWith('-') || CONTROL_CHAR_RE.test(trimmed)) {
     return { ok: false, error: 'Invalid URL format.' };
@@ -99,8 +174,19 @@ export function validateBrowserQaUrl(rawUrl: string): { ok: true; url: string } 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, error: `Only http:// and https:// URLs are allowed (got ${parsed.protocol}).` };
   }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'URLs with embedded credentials are not allowed.' };
+  }
   if (!parsed.hostname) {
     return { ok: false, error: 'URL must include a hostname.' };
+  }
+  if (isBlockedMetadataOrUnspecifiedIp(parsed.hostname)) {
+    return { ok: false, error: `Blocked host address: ${parsed.hostname}` };
+  }
+  const effectivePort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+  const blockedPorts = opts.ownPorts ?? OWN_PORTS;
+  if (Number.isInteger(effectivePort) && blockedPorts.has(effectivePort)) {
+    return { ok: false, error: `Access to internal daemon port ${effectivePort} is blocked.` };
   }
   return { ok: true, url: parsed.toString() };
 }
@@ -401,6 +487,10 @@ async function runWithChromium(
   };
 }
 
+const ASIDE_RENDER_FAIL_RE = /\b(?:ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_TIMED_OUT|ERR_SSL_|failed to (?:load|open|navigate|render)|could not (?:load|open|connect|reach)|unable to (?:load|open|connect|reach)|navigation failed|page crashed|RENDER_OK\s*:\s*false)\b/i;
+const ASIDE_SELECTOR_FALSE_RE = /\b(?:SELECTOR_MATCHED\s*:\s*false|selector[_\s-]+(?:was\s+)?not\s+found|selector\s+(?:did\s+not|didn't)\s+match|element\s+not\s+found|not\s+present\s+on\s+the\s+page|missing\s+from\s+(?:the\s+)?(?:page|dom))\b/i;
+const ASIDE_SELECTOR_TRUE_RE = /\b(?:SELECTOR_MATCHED\s*:\s*true|selector\s+(?:is\s+)?(?:present|found|matched)|element\s+(?:is\s+)?(?:present|found|matched))\b/i;
+
 async function runWithAside(
   asideBin: string,
   url: string,
@@ -412,8 +502,10 @@ async function runWithAside(
   env: NodeJS.ProcessEnv,
 ): Promise<BrowserQaResult> {
   const timeoutSec = Math.max(15, Math.min(90, Math.ceil(timeoutMs / 1000)));
-  const selectorNote = checkSelector ? ` Verify whether selector "${checkSelector}" is present on the page.` : '';
-  const prompt = `Open ${url}, confirm it renders without errors, take a screenshot and save it to ${screenshotFile}.${selectorNote} Reply concisely with the page title and render status.`;
+  const selectorNote = checkSelector
+    ? ` Also check whether the literal CSS selector ${JSON.stringify(checkSelector)} matches any element in the DOM and include "SELECTOR_MATCHED: true" or "SELECTOR_MATCHED: false".`
+    : '';
+  const prompt = `Open ${url}, confirm it renders without errors, take a screenshot and save it to ${screenshotFile}.${selectorNote} Include "RENDER_OK: true" or "RENDER_OK: false" and reply concisely with the page title and render status.`;
 
   const { stdout } = await runExec(asideBin, ['--json', '--timeout', `${timeoutSec}s`, prompt], {
     timeout: timeoutMs + 5_000,
@@ -422,8 +514,32 @@ async function runWithAside(
   });
 
   let summary = stdout.trim().slice(0, 800);
+  let explicitOk: boolean | undefined;
+  let explicitError: string | undefined;
+  let explicitSelectorMatched: boolean | undefined;
+  let title: string | undefined;
   try {
-    const parsed = JSON.parse(stdout) as { answer?: unknown; text?: unknown; outcome?: unknown };
+    const parsed = JSON.parse(stdout) as {
+      ok?: unknown;
+      status?: unknown;
+      error?: unknown;
+      answer?: unknown;
+      text?: unknown;
+      outcome?: unknown;
+      title?: unknown;
+      selectorMatched?: unknown;
+      selector_matched?: unknown;
+    };
+    if (typeof parsed.ok === 'boolean') explicitOk = parsed.ok;
+    if (typeof parsed.status === 'string' && /^(?:error|failed|fail)$/i.test(parsed.status)) explicitOk = false;
+    if (typeof parsed.outcome === 'string' && /^(?:error|failed|fail|blocked)$/i.test(parsed.outcome)) explicitOk = false;
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      explicitOk = false;
+      explicitError = parsed.error.trim().slice(0, 300);
+    }
+    if (typeof parsed.title === 'string' && parsed.title.trim()) title = parsed.title.trim().slice(0, 200);
+    if (typeof parsed.selectorMatched === 'boolean') explicitSelectorMatched = parsed.selectorMatched;
+    else if (typeof parsed.selector_matched === 'boolean') explicitSelectorMatched = parsed.selector_matched;
     const text = typeof parsed.answer === 'string'
       ? parsed.answer
       : typeof parsed.text === 'string'
@@ -442,16 +558,35 @@ async function runWithAside(
   }
   const dims = png ? parsePngDimensions(png) : {};
 
+  let selectorMatched: boolean | undefined = explicitSelectorMatched;
+  if (checkSelector && selectorMatched === undefined) {
+    if (ASIDE_SELECTOR_FALSE_RE.test(summary)) selectorMatched = false;
+    else if (ASIDE_SELECTOR_TRUE_RE.test(summary)) selectorMatched = true;
+  }
+
+  const renderFailed = explicitOk === false
+    || (explicitOk === undefined && ASIDE_RENDER_FAIL_RE.test(summary))
+    || (!summary && (!png || !png.length));
+  const ok = !renderFailed && selectorMatched !== false;
+  const error = !ok
+    ? (explicitError
+      ?? (selectorMatched === false
+        ? `Selector not found: ${checkSelector}`
+        : summary || 'aside browser QA reported a render failure.'))
+    : undefined;
+
   return {
-    ok: true,
+    ok,
     engine: 'aside',
     url,
-    ...(checkSelector ? { selector: checkSelector } : {}),
+    ...(title ? { title } : {}),
+    ...(checkSelector ? { selector: checkSelector, ...(selectorMatched !== undefined ? { selectorMatched } : {}) } : {}),
     ...(keepFile && png?.length ? { screenshotPath: screenshotFile } : {}),
     ...(png?.length ? { screenshotBase64: png.toString('base64'), mimeType: 'image/png' as const } : {}),
     ...(dims.width !== undefined ? { width: dims.width } : {}),
     ...(dims.height !== undefined ? { height: dims.height } : {}),
-    summary: summary || `Verified ${url} via aside CLI.`,
+    summary: summary || (ok ? `Verified ${url} via aside CLI.` : `Failed to verify ${url} via aside CLI.`),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -463,15 +598,29 @@ export async function runBrowserQa(
   input: BrowserQaInput,
   opts: BrowserQaExecOpts = {},
 ): Promise<BrowserQaResult> {
-  const checked = validateBrowserQaUrl(input.url);
+  const checked = validateBrowserQaUrl(input.url, opts.ownPorts ? { ownPorts: opts.ownPorts } : undefined);
   if (!checked.ok) {
     return { ok: false, engine: 'none', url: input.url, error: checked.error };
   }
 
+  let checkSelector: string | undefined;
+  if (input.checkSelector?.trim()) {
+    const sel = validateCssSelector(input.checkSelector);
+    if (!sel.ok) {
+      return { ok: false, engine: 'none', url: checked.url, error: sel.error };
+    }
+    checkSelector = sel.selector;
+  }
+
+  const allowAside = opts.allowAside !== false;
   const status = detectBrowserEngines(opts);
   const requested = input.engine ?? 'auto';
-  const useAside = requested === 'aside' || (requested === 'auto' && status.aside.installed);
-  const useChromium = requested === 'chromium' || (requested === 'auto' && !status.aside.installed && status.chromium.installed);
+  if (requested === 'aside' && !allowAside) {
+    return { ok: false, engine: 'none', url: checked.url, error: 'aside CLI is disabled for confined sessions.' };
+  }
+  const asideAvailable = allowAside && status.aside.installed;
+  const useAside = requested === 'aside' || (requested === 'auto' && asideAvailable);
+  const useChromium = requested === 'chromium' || (requested === 'auto' && !asideAvailable && status.chromium.installed);
 
   if (requested === 'aside' && !status.aside.installed) {
     return { ok: false, engine: 'none', url: checked.url, error: 'aside CLI is not installed on this host.' };
@@ -490,7 +639,6 @@ export async function runBrowserQa(
 
   const waitMs = Math.max(0, Math.min(15_000, Math.round(input.waitMs ?? 1_500)));
   const timeoutMs = Math.max(5_000, Math.min(60_000, opts.timeoutMs ?? 25_000));
-  const checkSelector = input.checkSelector?.trim() || undefined;
   const keepFile = Boolean(input.screenshotPath?.trim());
   const screenshotFile = keepFile
     ? path.resolve(input.screenshotPath!.trim())

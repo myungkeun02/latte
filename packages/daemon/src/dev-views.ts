@@ -9,6 +9,7 @@
  * - `views/devices`
  */
 import { randomBytes } from 'node:crypto';
+import fsSync from 'node:fs';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,7 +32,13 @@ import {
   isBlockedSecretPath,
   safeReadRepoFile,
 } from './latte-bridge.js';
-import { DaemonHttpError, type AppDeviceStore, type DevOrgStore, type LocalTelemetryStore } from './storage.js';
+import {
+  DaemonHttpError,
+  type AppDeviceStore,
+  type DaemonSettings,
+  type DevOrgStore,
+  type LocalTelemetryStore,
+} from './storage.js';
 
 export interface DaemonCaller {
   deviceId: string;
@@ -89,7 +96,11 @@ async function findTool(hub: DevHub, sessionId: string, toolId: string, subId?: 
   return null;
 }
 
-export function createDevStudioView(hub: DevHub, userHome = os.homedir()): DaemonView {
+export function createDevStudioView(
+  hub: DevHub,
+  userHome = os.homedir(),
+  getSettings?: () => Pick<DaemonSettings, 'defaultAutoOrchestrate' | 'defaultWorktree'> | undefined,
+): DaemonView {
   const getModels = () => {
     const codexEnabled = typeof hub.isCodexEnabled === 'function' ? hub.isCodexEnabled() : undefined;
     const codexModel = typeof hub.codexConfiguredModel === 'function' ? hub.codexConfiguredModel() : undefined;
@@ -210,7 +221,28 @@ export function createDevStudioView(hub: DevHub, userHome = os.homedir()): Daemo
           sources: snapshot.sources,
         };
       }
-      return { ok: true, ...(await hub.act(action, body)) };
+      let effectiveBody = body;
+      if (action === 'create' || action === 'start') {
+        const s = getSettings?.();
+        if (s) {
+          const repoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
+          const hasGitRepo = Boolean(repoPath && fsSync.existsSync(path.join(repoPath, '.git')));
+          const applyWorktree =
+            body.worktree === undefined
+              ? s.defaultWorktree
+                ? hasGitRepo
+                  ? true
+                  : undefined
+                : false
+              : undefined;
+          effectiveBody = {
+            ...body,
+            ...(body.autoOrchestrate === undefined ? { autoOrchestrate: s.defaultAutoOrchestrate } : {}),
+            ...(applyWorktree !== undefined ? { worktree: applyWorktree } : {}),
+          };
+        }
+      }
+      return { ok: true, ...(await hub.act(action, effectiveBody)) };
     },
   };
 }
@@ -303,6 +335,7 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
         hosts: [],
       }));
 
+      let totalTurns = 0;
       let totalInput = 0;
       let totalOutput = 0;
       let totalCacheRead = 0;
@@ -312,6 +345,8 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
       const bySession = new Map<string, { sessionId: string; turns: number; inputTokens: number; outputTokens: number; estUsd: number; estKrw: number }>();
 
       for (const ev of batch.events) {
+        const evTurns = typeof ev.turns === 'number' && Number.isFinite(ev.turns) && ev.turns > 0 ? ev.turns : 1;
+        totalTurns += evTurns;
         totalInput += ev.inputTokens;
         totalOutput += ev.outputTokens;
         totalCacheRead += ev.cacheReadTokens;
@@ -327,7 +362,7 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
           estUsd: 0,
           estKrw: 0,
         };
-        v.turns += 1;
+        v.turns += evTurns;
         v.inputTokens += ev.inputTokens;
         v.outputTokens += ev.outputTokens;
         v.cacheReadTokens += ev.cacheReadTokens;
@@ -344,7 +379,7 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
             estUsd: 0,
             estKrw: 0,
           };
-          s.turns += 1;
+          s.turns += evTurns;
           s.inputTokens += ev.inputTokens;
           s.outputTokens += ev.outputTokens;
           s.estUsd += ev.costUsd;
@@ -359,7 +394,7 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
       const byAccount = MODEL_ACCOUNTS.map((acct) => {
         const five = snapshots.find((s) => s.account === acct.id && s.window === 'five_hour');
         const seven = snapshots.find((s) => s.account === acct.id && s.window === 'seven_day');
-        const live = liveLimits.find((r) => r.account === acct.id || r.vendor === acct.vendor);
+        const live = liveLimits.find((r) => r.account === acct.id);
         return {
           account: acct.id,
           vendor: acct.vendor,
@@ -375,7 +410,7 @@ export function createUsageView(hub: DevHub, telemetry: LocalTelemetryStore): Da
         since: new Date(sinceMs).toISOString(),
         until: new Date(untilMs).toISOString(),
         totals: {
-          turns: batch.events.length,
+          turns: totalTurns,
           inputTokens: totalInput,
           outputTokens: totalOutput,
           cacheReadTokens: totalCacheRead,
@@ -464,6 +499,31 @@ export function guessContentType(name: string): string {
   return MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
 
+export function isBinaryContent(buf: Buffer, contentType: string): boolean {
+  const mime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (
+    (mime.startsWith('image/') && mime !== 'image/svg+xml') ||
+    mime.startsWith('audio/') ||
+    mime.startsWith('video/') ||
+    mime === 'application/pdf' ||
+    mime === 'application/zip' ||
+    mime === 'application/gzip'
+  ) {
+    return true;
+  }
+  const sampleLen = Math.min(buf.length, 8192);
+  if (sampleLen === 0) return false;
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = buf[i]!;
+    if (b === 0) return true;
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      suspicious++;
+    }
+  }
+  return suspicious / sampleLen > 0.3;
+}
+
 function allowedWorkspaceRoots(userHome: string, extraRoots: string[] = []): string[] {
   const raw = [
     ...(userHome ? [path.resolve(userHome, 'dev'), path.resolve(userHome, 'projects')] : []),
@@ -533,12 +593,23 @@ export function createFilesView(opts: {
           extraRoots,
           maxBytes,
         });
+        const contentType = guessContentType(res.name);
+        if (isBinaryContent(res.bytes, contentType)) {
+          return {
+            path: res.realTarget,
+            relPath: res.relPath,
+            name: res.name,
+            size: res.size,
+            contentType,
+            binary: true,
+          };
+        }
         return {
           path: res.realTarget,
           relPath: res.relPath,
           name: res.name,
           size: res.size,
-          contentType: guessContentType(res.name),
+          contentType,
           content: res.bytes.toString('utf8'),
         };
       }

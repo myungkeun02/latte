@@ -3,7 +3,7 @@
  * agy acp both speak JSON-RPC; claude stream-json speaks plain JSON lines). Tests replace the process with a fake
  * `Wire` and drive the other side by hand.
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import { buildAgentPath } from '../tools-rule.js';
@@ -11,6 +11,8 @@ import { buildAgentPath } from '../tools-rule.js';
 export interface Wire {
   send(msg: unknown): void;
   onMessage(fn: (msg: Record<string, unknown>) => void): void;
+  /** Called once when the OS process has actually spawned (optional for test doubles). */
+  onSpawn?(fn: () => void): void;
   /** Called once when the process ends (code null = killed / failed to start). */
   onExit(fn: (code: number | null, stderr: string) => void): void;
   /** Accumulated stderr output so far (available even while the process is still running, e.g. on RPC timeout). */
@@ -21,6 +23,21 @@ export interface Wire {
 export type WireFactory = (bin: string, args: string[], cwd: string, extraEnv?: Record<string, string | undefined>) => Wire;
 
 const MAX_LINE = 8_000_000;
+
+/** Kills an entire detached process group on POSIX (`-pid`), falling back to `child.kill()` and ignoring `ESRCH`. */
+export function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ESRCH') return;
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch { /* ESRCH / already gone */ }
+}
 
 /** Spawns `bin args` in `cwd` with the same PATH the one-shot runner used. */
 export const spawnWire: WireFactory = (bin, args, cwd, extraEnv) => {
@@ -33,8 +50,10 @@ export const spawnWire: WireFactory = (bin, args, cwd, extraEnv) => {
     }
   }
   const msgFns: ((m: Record<string, unknown>) => void)[] = [];
+  const spawnFns: (() => void)[] = [];
   const exitFns: ((code: number | null, stderr: string) => void)[] = [];
   let stderr = '';
+  let spawned = false;
   let exited = false;
   let exitTimer: NodeJS.Timeout | undefined;
   let killTimer: NodeJS.Timeout | undefined;
@@ -49,12 +68,18 @@ export const spawnWire: WireFactory = (bin, args, cwd, extraEnv) => {
   if (!cwd || !fsSync.existsSync(cwd)) {
     stderr = '작업 폴더가 없어요.';
     queueMicrotask(() => exit(null));
-    return { send() {}, onMessage(f) { msgFns.push(f); }, onExit(f) { exitFns.push(f); }, stderr() { return stderr; }, close() {} };
+    return { send() {}, onMessage(f) { msgFns.push(f); }, onSpawn(f) { spawnFns.push(f); }, onExit(f) { exitFns.push(f); }, stderr() { return stderr; }, close() {} };
   }
-  const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(bin, args, {
+    cwd,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+  });
   let buf = '';
   // a multibyte character split across two chunks must not turn into U+FFFD (Korean text, tool inputs)
   child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
     buf += chunk;
     let nl = buf.indexOf('\n');
@@ -70,8 +95,12 @@ export const spawnWire: WireFactory = (bin, args, cwd, extraEnv) => {
     }
     if (buf.length > MAX_LINE) buf = '';
   });
-  child.stderr.on('data', (c: Buffer) => { if (stderr.length < 20_000) stderr += c.toString('utf8'); });
+  child.stderr.on('data', (c: string) => { if (stderr.length < 20_000) stderr += c; });
   child.stdin.on('error', () => undefined);
+  child.once('spawn', () => {
+    spawned = true;
+    for (const f of spawnFns) { try { f(); } catch { /* ignore */ } }
+  });
   child.on('error', (e) => { stderr ||= e.message; exit(null); });
   // a background grandchild holding stdio open prevents Node's 'close': drain briefly after 'exit', then release
   child.on('exit', (code) => {
@@ -87,16 +116,17 @@ export const spawnWire: WireFactory = (bin, args, cwd, extraEnv) => {
   return {
     send(msg) { if (!exited && child.stdin.writable) child.stdin.write(`${JSON.stringify(msg)}\n`); },
     onMessage(f) { msgFns.push(f); },
+    onSpawn(f) { if (spawned) queueMicrotask(() => { try { f(); } catch { /* ignore */ } }); else spawnFns.push(f); },
     onExit(f) { exitFns.push(f); },
     stderr() { return stderr; },
     close() {
       if (exited) return;
       try { child.stdin.end(); } catch { /* ignore */ }
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      killProcessGroup(child, 'SIGTERM');
       // a CLI that ignores SIGTERM (or whose grandchild keeps stdio open)
       killTimer ??= setTimeout(() => {
         if (exited) return;
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        killProcessGroup(child, 'SIGKILL');
         try { child.stdout.destroy(); } catch { /* ignore */ }
         try { child.stderr.destroy(); } catch { /* ignore */ }
         exit(null);

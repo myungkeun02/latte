@@ -19,12 +19,12 @@ import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ASK_OWNER_TOOL, BROWSER_QA_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, GENERATE_IMAGE_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SIMULATOR_TOOLS, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec } from './agents/subsession-broker.js';
+import { ASK_OWNER_TOOL, BROWSER_QA_TOOL, BROWSER_SHOW_TOOL, CLEANUP_CHILDREN_TOOL, CONSULT_TOOL, GENERATE_IMAGE_TOOL, ORCHESTRATE_TOOLS, REPORT_STATUS_TOOL, SIMULATOR_TOOLS, SubsessionBroker, WAIT_FOR_CI_TOOL, type McpServerSpec, type SubsessionToolResult } from './agents/subsession-broker.js';
 import { insideWorkspace, isSecretPath } from './agents/policy.js';
 import { runBrowserQa } from './browser-qa.js';
 import { detectCiWaitsFromText, parseGithubRepoSlug, parsePrInput } from './ci-wake.js';
-import { generateNanoBananaImage } from './image-gen.js';
-import { bootSimulator, captureSimulatorScreenshot, listSimulators, openSimulatorUrl } from './simulator.js';
+import { generateNanoBananaImage, VALID_IMAGE_EXTENSIONS } from './image-gen.js';
+import { bootSimulator, captureSimulatorScreenshot, launchSimulatorApp, listSimulators, openSimulatorUrl } from './simulator.js';
 import type { DevRunner } from './runner.js';
 import { gitCmd, loadStudioSession, studioSessionsDir } from './scanner.js';
 import {
@@ -766,8 +766,17 @@ export class SubsessionDesk {
     return path.join(this.runner.deps.axHome, 'dev-studio', 'screenshots', `${safeId}-${kind}-${stamp}-${rand}.png`);
   }
 
-  /** Built-in iOS Simulator MCP tools (`sim_status`, `sim_boot`, `sim_screenshot`, `sim_open_url`). */
-  async handleSimulatorTool(sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> {
+  private async isConfinedSession(sessionId: string): Promise<boolean> {
+    const loaded = await this.runner.load(sessionId).catch(() => null);
+    return loaded?.overlay?.confined === true;
+  }
+
+  /** Built-in iOS Simulator MCP tools (`sim_status`, `sim_boot`, `sim_screenshot`, `sim_open_url`, `sim_launch`). */
+  async handleSimulatorTool(sessionId: string, tool: string, args: Record<string, unknown>): Promise<string | SubsessionToolResult> {
+    if (await this.isConfinedSession(sessionId)) {
+      throw new Error('제한된(confined) 세션에서는 iOS 시뮬레이터 도구를 사용할 수 없어요.');
+    }
+
     if (tool === 'sim_status') {
       const res = await listSimulators();
       if (!res.available) throw new Error(res.error ?? 'macOS Xcode Simulator unavailable on this host.');
@@ -801,7 +810,11 @@ export class SubsessionDesk {
       const res = await captureSimulatorScreenshot(udid, { savePath });
       if (!res.ok) throw new Error(res.error ?? 'Failed to capture simulator screenshot.');
       const dims = res.width && res.height ? ` (${res.width}x${res.height})` : '';
-      return `Captured iOS Simulator screenshot${dims} for ${res.udid}: ${res.path}`;
+      const text = `Captured iOS Simulator screenshot${dims} for ${res.udid}: ${res.path}`;
+      if (res.base64 && res.base64.length <= 6 * 1024 * 1024) {
+        return { text, images: [{ data: res.base64, mimeType: res.mimeType ?? 'image/png' }] };
+      }
+      return text;
     }
 
     if (tool === 'sim_open_url') {
@@ -813,17 +826,32 @@ export class SubsessionDesk {
       return res.message ?? `Opened ${res.url} in simulator (${res.udid}).`;
     }
 
+    if (tool === 'sim_launch') {
+      const bundleId = str(args.bundleId).trim();
+      if (!bundleId) throw new Error('"bundleId" is required.');
+      const udid = str(args.udid).trim() || undefined;
+      const res = await launchSimulatorApp(bundleId, udid);
+      if (!res.ok) throw new Error(res.error ?? 'Failed to launch app in simulator.');
+      return res.message ?? `Launched ${res.bundleId} in simulator (${res.udid}).`;
+    }
+
     throw new Error(`Unknown simulator tool: ${tool}`);
   }
 
   /** Built-in autonomous Chromium / `aside` browser QA MCP tool (`browser_qa`). */
-  async browserQa(sessionId: string, args: Record<string, unknown>): Promise<string> {
+  async browserQa(sessionId: string, args: Record<string, unknown>): Promise<string | SubsessionToolResult> {
+    const confined = await this.isConfinedSession(sessionId);
     const url = str(args.url).trim();
     if (!url) throw new Error('"url" is required.');
     const waitMs = typeof args.waitMs === 'number' && Number.isFinite(args.waitMs) ? args.waitMs : undefined;
     const checkSelector = str(args.checkSelector).trim() || undefined;
     const rawEngine = str(args.engine).trim();
-    const engine = rawEngine === 'aside' || rawEngine === 'chromium' || rawEngine === 'auto' ? rawEngine : 'auto';
+    if (confined && rawEngine === 'aside') {
+      throw new Error('제한된(confined) 세션에서는 aside 브라우저를 사용할 수 없어요.');
+    }
+    const engine = rawEngine === 'aside' || rawEngine === 'chromium' || rawEngine === 'auto'
+      ? (confined && rawEngine === 'auto' ? 'chromium' : rawEngine)
+      : (confined ? 'chromium' : 'auto');
     const screenshotPath = await this.resolveScreenshotPath(sessionId, str(args.screenshotPath), 'web');
 
     const res = await runBrowserQa(
@@ -834,7 +862,7 @@ export class SubsessionDesk {
         ...(checkSelector ? { checkSelector } : {}),
         engine,
       },
-      { userHome: this.runner.deps.userHome },
+      { userHome: this.runner.deps.userHome, allowAside: !confined },
     );
     if (!res.ok) throw new Error(res.error ?? res.summary ?? 'Browser QA failed.');
     const parts = [
@@ -845,11 +873,19 @@ export class SubsessionDesk {
       ...(res.screenshotPath ? [`Screenshot saved: ${res.screenshotPath}${res.width && res.height ? ` (${res.width}x${res.height})` : ''}`] : []),
       ...(res.summary ? [`Summary: ${res.summary}`] : []),
     ];
-    return parts.join('\n');
+    const text = parts.join('\n');
+    if (res.screenshotBase64 && res.screenshotBase64.length <= 6 * 1024 * 1024) {
+      return { text, images: [{ data: res.screenshotBase64, mimeType: res.mimeType ?? 'image/png' }] };
+    }
+    return text;
   }
 
   /** Built-in Nano Banana 3 image & logo generation MCP tool (`generate_image`). */
   async generateImageTool(sessionId: string, args: Record<string, unknown>): Promise<string> {
+    const loaded = await this.runner.load(sessionId).catch(() => null);
+    if (loaded?.overlay?.confined) {
+      throw new Error('제한된(confined) 세션에서는 이미지 생성 도구를 사용할 수 없어요.');
+    }
     const prompt = str(args.prompt).trim();
     if (!prompt) throw new Error('"prompt" is required.');
     const aspectRatio = str(args.aspectRatio).trim() || undefined;
@@ -859,12 +895,18 @@ export class SubsessionDesk {
       ? args.referenceImagePaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : undefined;
 
-    const loaded = await this.runner.load(sessionId).catch(() => null);
+    if (outputPath && !VALID_IMAGE_EXTENSIONS.has(path.extname(outputPath).toLowerCase())) {
+      throw new Error('출력 파일은 이미지 확장자(.png, .jpg, .jpeg, .webp)만 허용돼요.');
+    }
+    if (referenceImagePaths?.some((p) => !VALID_IMAGE_EXTENSIONS.has(path.extname(p.trim()).toLowerCase()))) {
+      throw new Error('참조 이미지는 .png, .jpg, .jpeg, .webp 확장자만 허용돼요.');
+    }
+
     const workspaceRoot = loaded?.summary.repoPath || undefined;
     const outputDir = path.join(this.runner.deps.axHome, 'dev-studio', 'generated');
+    // Strictly confine to `generated/` output directory and the session workspace root (never `<axHome>/dev-studio`).
     const allowedRoots = [
       outputDir,
-      path.join(this.runner.deps.axHome, 'dev-studio'),
       ...(workspaceRoot ? [workspaceRoot] : []),
     ];
 

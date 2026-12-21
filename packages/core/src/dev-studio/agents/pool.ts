@@ -46,6 +46,10 @@ export function defaultConnectionFactory(wire?: WireFactory, apiChat?: ApiAgentD
 interface Entry {
   owner: string;
   conn: AgentConnection;
+  /** Monotonic timestamp (ms) matching `lastSeenWall` for sleep-immune idle tracking. */
+  lastUsedMono: number;
+  /** Snapshot of `conn.lastUsed` when `lastUsedMono` was last synchronized. */
+  lastSeenWall: number;
   /** set while the process is still starting */
   ready?: Promise<void>;
   /** started by a warm-up (no turn waits on it yet) */
@@ -78,8 +82,10 @@ export interface AgentPoolOptions {
   factory?: ConnectionFactory;
   /** Close a process idle this long (default 30 min). */
   idleMs?: number;
-  /** Most live processes at once (default 8). */
+  /** Soft cap on live idle+active processes (default 8). */
   max?: number;
+  /** Hard cap on total live processes (including busy/pending); rejects new spawns once reached (default max(2*max, max+4)). */
+  hardMax?: number;
   /** How long an idle process with background tasks still running is kept (default 6 h). */
   backgroundMs?: number;
   /** Post-sleep grace window when a wall-clock jump is detected (default 5 min). */
@@ -100,6 +106,7 @@ export class AgentPool {
   private readonly factory: ConnectionFactory;
   private readonly idleMs: number;
   private readonly max: number;
+  private readonly hardMax: number;
   private readonly backgroundMs: number;
   private readonly wakeGraceMs: number;
   private readonly clock: () => { wall: number; mono: number };
@@ -117,6 +124,7 @@ export class AgentPool {
     this.factory = o.factory ?? defaultConnectionFactory();
     this.idleMs = o.idleMs ?? 30 * 60_000;
     this.max = Math.max(1, o.max ?? 8);
+    this.hardMax = Math.max(this.max, o.hardMax ?? Math.max(this.max * 2, this.max + 4));
     this.backgroundMs = o.backgroundMs ?? 6 * 3600_000;
     this.wakeGraceMs = o.wakeGraceMs ?? 5 * 60_000;
     this.clock = o.clock ?? defaultClock;
@@ -160,6 +168,9 @@ export class AgentPool {
         // still booting (a warm-up started it a moment ago): share that start instead of a second process
         if (hit.ready) await hit.ready.catch(() => undefined);
         if (!hit.stale && !hit.retiring && hit.conn.alive && !hit.conn.busy && this.entries.includes(hit)) {
+          const sample = this.clock();
+          hit.lastUsedMono = sample.mono;
+          hit.lastSeenWall = hit.conn.lastUsed;
           return { conn: hit.conn, reused: true };
         }
       }
@@ -177,11 +188,29 @@ export class AgentPool {
       }
       this.entries = this.entries.filter((e) => e.conn.alive || e.ready);
     }
+    if (this.entries.length >= this.hardMax) {
+      // First try to reclaim any idle entries (including idle background-task entries if strictly needed to stay under hardMax).
+      this.evictForHardCap();
+      if (this.entries.length >= this.hardMax) {
+        throw Object.assign(new Error(`AgentPool hardMax (${this.hardMax}) reached`), {
+          status: 503,
+          code: 'pool_full',
+          easy: '동시에 실행 중인 에이전트가 너무 많아요. 잠시 뒤 다시 시도해 주세요.',
+        });
+      }
+    }
     const conn = this.factory(spec);
     conn.onSelfTurn = () => this.onSelfTurn?.(owner, conn);
     conn.onTasksChanged = () => this.onTasksChanged?.(owner);
     conn.onRateLimit = (reading) => this.onRateLimit?.(owner, reading);
-    const entry: Entry = { owner, conn, ...(o.warm ? { warm: true } : {}) };
+    const sample = this.clock();
+    const entry: Entry = {
+      owner,
+      conn,
+      lastUsedMono: sample.mono,
+      lastSeenWall: conn.lastUsed,
+      ...(o.warm ? { warm: true } : {}),
+    };
     entry.ready = conn.start();
     this.entries.push(entry);
     try {
@@ -248,17 +277,44 @@ export class AgentPool {
     }
     const inWakeGrace = nowArg === undefined && now < this.wakeGraceUntil;
     for (const e of this.entries) {
-      if (e.ready || !e.conn.alive || e.conn.busy) continue;
+      if (e.ready || !e.conn.alive) continue;
+      if (e.conn.busy || e.conn.lastUsed !== e.lastSeenWall) {
+        e.lastSeenWall = e.conn.lastUsed;
+        e.lastUsedMono = sample.mono;
+      }
+      if (e.conn.busy) continue;
       if (e.retiring && !pending(e.conn)) { e.conn.close(); continue; }
       if (inWakeGrace) continue;
-      const idle = now - e.conn.lastUsed;
+      const idle = nowArg !== undefined
+        ? now - e.conn.lastUsed
+        : Math.max(0, sample.mono - e.lastUsedMono);
       if (pending(e.conn) ? idle > this.backgroundMs : idle > this.idleMs) e.conn.close();
     }
     this.entries = this.entries.filter((e) => e.conn.alive || e.ready);
   }
 
+  private evictForHardCap(): void {
+    const idleNoPending = this.entries
+      .filter((e) => !e.conn.busy && !e.ready && !pending(e.conn))
+      .sort((a, b) => a.lastUsedMono - b.lastUsedMono);
+    while (this.entries.length >= this.hardMax && idleNoPending.length) {
+      const e = idleNoPending.shift()!;
+      e.conn.close();
+      this.entries = this.entries.filter((x) => x !== e);
+    }
+    if (this.entries.length < this.hardMax) return;
+    const idleWithPending = this.entries
+      .filter((e) => !e.conn.busy && !e.ready)
+      .sort((a, b) => a.lastUsedMono - b.lastUsedMono);
+    while (this.entries.length >= this.hardMax && idleWithPending.length) {
+      const e = idleWithPending.shift()!;
+      e.conn.close();
+      this.entries = this.entries.filter((x) => x !== e);
+    }
+  }
+
   private trim(keep: AgentConnection): void {
-    const idle = this.entries.filter((e) => e.conn !== keep && !e.conn.busy && !e.ready && !pending(e.conn)).sort((a, b) => a.conn.lastUsed - b.conn.lastUsed);
+    const idle = this.entries.filter((e) => e.conn !== keep && !e.conn.busy && !e.ready && !pending(e.conn)).sort((a, b) => a.lastUsedMono - b.lastUsedMono);
     while (this.entries.length > this.max && idle.length) {
       const e = idle.shift()!;
       e.conn.close();

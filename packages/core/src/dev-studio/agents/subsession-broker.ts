@@ -39,7 +39,7 @@ export const CLEANUP_CHILDREN_TOOL = 'cleanup_children';
 /** Registers a GitHub PR CI completion wait so AX wakes this session when checks finish (MCP-only). */
 export const WAIT_FOR_CI_TOOL = 'wait_for_ci';
 /** Built-in iOS Simulator control tools (MCP-only). */
-export const SIMULATOR_TOOLS = ['sim_status', 'sim_boot', 'sim_screenshot', 'sim_open_url'] as const;
+export const SIMULATOR_TOOLS = ['sim_status', 'sim_boot', 'sim_screenshot', 'sim_open_url', 'sim_launch'] as const;
 /** Built-in autonomous Chromium / aside browser QA tool (MCP-only). */
 export const BROWSER_QA_TOOL = 'browser_qa';
 /** Built-in Nano Banana 3 image & logo generation tool (MCP-only). */
@@ -73,6 +73,19 @@ const BRIDGE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'subsessi
 /** macOS limits a socket path to 104 bytes. */
 const MAX_SOCKET_PATH = 100;
 const MAX_REQUEST = 64 * 1024;
+const MAX_RESPONSE = 16 * 1024 * 1024;
+const REQUEST_READ_TIMEOUT_MS = 15_000;
+const CALL_TIMEOUT_MS = 15 * 60_000;
+
+export interface SubsessionImageBlock {
+  data: string;
+  mimeType: string;
+}
+
+export interface SubsessionToolResult {
+  text: string;
+  images?: SubsessionImageBlock[];
+}
 
 export type SubsessionHandler = (
   sessionId: string,
@@ -80,7 +93,7 @@ export type SubsessionHandler = (
   signal: AbortSignal,
   tool: string,
   meta?: { isCli: boolean },
-) => Promise<string>;
+) => Promise<string | SubsessionToolResult>;
 
 export class SubsessionBroker {
   private listener?: net.Server;
@@ -89,12 +102,25 @@ export class SubsessionBroker {
   private readonly cliTokens = new Map<string, string>();
   private readonly owners = new Map<string, { sessionId: string; allowed: readonly string[]; isCli: boolean }>();
   readonly socketPath: string;
+  private readonly fallbackDir?: string;
 
   constructor(dir: string, private readonly handle: SubsessionHandler) {
     const preferred = path.join(dir, 'dev-sub.sock');
-    this.socketPath = preferred.length <= MAX_SOCKET_PATH
-      ? preferred
-      : path.join(os.tmpdir(), `ax-dev-sub-${crypto.createHash('sha256').update(dir).digest('hex').slice(0, 12)}.sock`);
+    if (preferred.length <= MAX_SOCKET_PATH) {
+      this.socketPath = preferred;
+    } else {
+      const hash = crypto.createHash('sha256').update(dir).digest('hex').slice(0, 10);
+      const tmpCandidateDir = path.join(os.tmpdir(), `ax-sub-${hash}`);
+      const tmpCandidateSock = path.join(tmpCandidateDir, 's.sock');
+      if (tmpCandidateSock.length <= MAX_SOCKET_PATH) {
+        this.fallbackDir = tmpCandidateDir;
+        this.socketPath = tmpCandidateSock;
+      } else {
+        const shortDir = path.join('/tmp', `ax-sub-${hash.slice(0, 8)}`);
+        this.fallbackDir = shortDir;
+        this.socketPath = path.join(shortDir, 's.sock');
+      }
+    }
   }
 
   /** The MCP server a live agent of `sessionId` is started with (same token for every process of that session). */
@@ -148,7 +174,9 @@ export class SubsessionBroker {
   /** Listens once; later calls wait for the same start. */
   start(): Promise<void> {
     this.ready ??= new Promise<void>((resolve, reject) => {
-      fsSync.mkdirSync(path.dirname(this.socketPath), { recursive: true, mode: 0o700 });
+      const sockDir = path.dirname(this.socketPath);
+      fsSync.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+      try { fsSync.chmodSync(sockDir, 0o700); } catch { /* best effort */ }
       // a socket left by a previous run of this process
       try { fsSync.unlinkSync(this.socketPath); } catch { /* none */ }
       const srv = net.createServer((sock) => this.serve(sock));
@@ -169,16 +197,34 @@ export class SubsessionBroker {
     this.listener = undefined;
     this.ready = undefined;
     try { fsSync.unlinkSync(this.socketPath); } catch { /* gone */ }
+    if (this.fallbackDir) {
+      try { fsSync.rmdirSync(this.fallbackDir); } catch { /* non-empty or gone */ }
+    }
   }
 
   private serve(sock: net.Socket): void {
     const ctrl = new AbortController();
     let buf = '';
     let started = false;
-    const answer = (r: { text?: string; error?: string }) => {
-      if (!sock.destroyed) sock.end(`${JSON.stringify(r)}\n`);
+    const answer = (r: { text?: string; images?: SubsessionImageBlock[]; error?: string }) => {
+      if (sock.destroyed) return;
+      let payload = `${JSON.stringify(r)}\n`;
+      if (Buffer.byteLength(payload, 'utf8') > MAX_RESPONSE) {
+        if (r.images?.length) {
+          payload = `${JSON.stringify({ text: r.text ?? '', ...(r.error ? { error: r.error } : {}) })}\n`;
+        }
+        if (Buffer.byteLength(payload, 'utf8') > MAX_RESPONSE) {
+          payload = `${JSON.stringify({ error: 'Response too large.' })}\n`;
+        }
+      }
+      sock.end(payload);
     };
     // the agent gave up (its own tool timeout, stop, exit): whoever waits for the owner stops waiting
+    sock.setTimeout(REQUEST_READ_TIMEOUT_MS, () => {
+      ctrl.abort();
+      answer({ error: started ? 'Tool execution timed out.' : 'Request read timed out.' });
+      sock.destroy();
+    });
     sock.on('close', () => ctrl.abort());
     sock.on('error', () => ctrl.abort());
     sock.setEncoding('utf8');
@@ -189,6 +235,7 @@ export class SubsessionBroker {
       const nl = buf.indexOf('\n');
       if (nl < 0) return;
       started = true;
+      sock.setTimeout(CALL_TIMEOUT_MS);
       let req: { token?: unknown; tool?: unknown; args?: unknown } | null;
       try { req = JSON.parse(buf.slice(0, nl)) as typeof req; } catch { req = null; }
       if (!req || typeof req !== 'object') { answer({ error: 'Bad request.' }); return; }
@@ -199,7 +246,16 @@ export class SubsessionBroker {
       if (!owner.allowed.includes(tool)) { answer({ error: `Tool "${tool}" is not allowed for this shell token.` }); return; }
       const args = req.args && typeof req.args === 'object' && !Array.isArray(req.args) ? req.args as Record<string, unknown> : {};
       this.handle(owner.sessionId, args, ctrl.signal, tool, { isCli: owner.isCli }).then(
-        (text) => answer({ text }),
+        (res) => {
+          if (typeof res === 'string') {
+            answer({ text: res });
+          } else {
+            const images = Array.isArray(res.images)
+              ? res.images.filter((img) => img && typeof img.data === 'string' && typeof img.mimeType === 'string' && img.data.length > 0)
+              : undefined;
+            answer({ text: res.text, ...(images?.length ? { images } : {}) });
+          }
+        },
         (e: unknown) => answer({ error: (e as Error)?.message || 'Failed.' }),
       );
     });

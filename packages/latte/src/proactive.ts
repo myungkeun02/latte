@@ -245,6 +245,8 @@ export interface ProactiveEngineOptions {
   now?: () => Date;
   /** Optional flush interval in milliseconds when `start()` is called (default: 30_000). */
   flushIntervalMs?: number;
+  /** Periodic usage-limit check interval in milliseconds when `start()` is called (default: 5 min; 0 disables). */
+  usageCheckIntervalMs?: number;
   /** Usage percentage threshold for automatic rate-limit warnings (default: 85). */
   usageWarnPct?: number;
 }
@@ -255,9 +257,11 @@ export class ProactiveEngine {
   private readonly rules: ProactiveRules;
   private readonly nowFn: () => Date;
   private readonly flushIntervalMs: number;
+  private readonly usageCheckIntervalMs: number;
   private readonly usageWarnPct: number;
   private unsubSummary: (() => void) | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private usageTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: ProactiveEngineOptions) {
     this.store = opts.store;
@@ -272,6 +276,7 @@ export class ProactiveEngine {
     };
     this.nowFn = opts.now ?? (() => new Date());
     this.flushIntervalMs = opts.flushIntervalMs ?? 30_000;
+    this.usageCheckIntervalMs = opts.usageCheckIntervalMs ?? 5 * 60_000;
     this.usageWarnPct = opts.usageWarnPct ?? 85;
   }
 
@@ -287,6 +292,12 @@ export class ProactiveEngine {
       }, this.flushIntervalMs);
       this.timer.unref?.();
     }
+    if (!this.usageTimer && this.usageCheckIntervalMs > 0) {
+      this.usageTimer = setInterval(() => {
+        void this.checkUsageWarnings().catch(() => undefined);
+      }, this.usageCheckIntervalMs);
+      this.usageTimer.unref?.();
+    }
   }
 
   stop(): void {
@@ -297,6 +308,10 @@ export class ProactiveEngine {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.usageTimer) {
+      clearInterval(this.usageTimer);
+      this.usageTimer = null;
     }
   }
 
@@ -324,38 +339,12 @@ export class ProactiveEngine {
       }
     }
 
-    let cardId: string | undefined;
-    if (input.createPrCard) {
-      cardId = `card_pr_${input.createPrCard.prNumber}_${crypto.randomBytes(3).toString('hex')}`;
-      const cardEvent = this.store.appendEvent({
-        type: 'card',
-        cardId,
-        cardKind: 'pr_merge',
-        summary: redactSecrets(
-          `PR #${input.createPrCard.prNumber} ready for merge: ${input.createPrCard.title}`,
-        ),
-        effects: ['merge'],
-        effectLabels: ['Merge pull request'],
-        expiresAt: new Date(now.getTime() + 48 * 3_600_000).toISOString(),
-        options: [
-          { id: 'merge', label: `Merge PR #${input.createPrCard.prNumber}`, tone: 'primary' },
-          { id: 'hold', label: 'Hold / Request Changes', tone: 'neutral' },
-        ],
-        freeText: true,
-        devSession: input.devSession,
-        workId: input.workId,
-        prUrl: input.createPrCard.prUrl,
-        proactive: true,
-        kind: 'pr.ready',
-      }) as CardEvent;
-      cardId = cardEvent.cardId;
-    }
-
     const actions = (input.nextActions ?? [])
       .map((a) => redactSecrets(a.trim()).slice(0, 50))
       .filter(Boolean)
       .slice(0, 4);
 
+    // Defer PR CardEvent creation until flush() approves delivery (respecting dedup, quiet hours & repeat guard).
     return this.store.enqueueProactive({
       key: input.key,
       kind: input.kind,
@@ -365,7 +354,7 @@ export class ProactiveEngine {
       nextActions: actions.length ? actions : undefined,
       devSession: input.devSession,
       workId: input.workId,
-      cardId,
+      prCard: input.createPrCard,
       level: input.level,
       pushTitle: input.pushTitle,
       createdAt: now.toISOString(),
@@ -623,6 +612,32 @@ export class ProactiveEngine {
       if (!item.urgent && repeatOf(item.text, recentTexts)) {
         this.store.markProactiveDropped(key, 'repeat');
         continue;
+      }
+
+      if (item.prCard) {
+        const cardId = `card_pr_${item.prCard.prNumber}_${crypto.randomBytes(3).toString('hex')}`;
+        this.store.appendEvent(
+          {
+            type: 'card',
+            cardId,
+            cardKind: 'pr_merge',
+            summary: redactSecrets(`PR #${item.prCard.prNumber} ready for merge: ${item.prCard.title}`),
+            effects: ['merge'],
+            effectLabels: ['Merge pull request'],
+            expiresAt: new Date(now.getTime() + 48 * 3_600_000).toISOString(),
+            options: [
+              { id: 'merge', label: `Merge PR #${item.prCard.prNumber}`, tone: 'primary' },
+              { id: 'hold', label: 'Hold / Request Changes', tone: 'neutral' },
+            ],
+            freeText: true,
+            devSession: item.devSession,
+            workId: item.workId,
+            prUrl: item.prCard.prUrl,
+            proactive: true,
+            kind: 'pr.ready',
+          },
+          now,
+        ) as CardEvent;
       }
 
       const ev = this.store.appendEvent(

@@ -1,17 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http2 from 'node:http2';
-import type {
-  AlertPushPayload,
-  LiveActivityPushPayload,
-  PushEnvironment,
-  PushSendRequest,
-  PushSendResponse,
+import {
+  APNS_MAX_PAYLOAD_BYTES,
+  type AlertPushPayload,
+  type BackgroundPushPayload,
+  type LiveActivityPushPayload,
+  type PushEnvironment,
+  type PushSendRequest,
+  type PushSendResponse,
 } from './protocol.js';
 
 const TOKEN_TTL_MS = 50 * 60_000; // 50 minutes (Apple allows up to 60 minutes)
 const REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_EXPIRATION_SECONDS = 86_400;
+const HTTP2_IDLE_PING_INTERVAL_MS = 45_000;
+const HTTP2_PING_TIMEOUT_MS = 10_000;
 
 const CLEAR_TOKEN_400_REASONS = new Set([
   'BadDeviceToken',
@@ -96,39 +100,103 @@ export function signApnsJwt(
   return `${signingInput}.${b64url(signature)}`;
 }
 
+interface Http2SessionEntry {
+  session: http2.ClientHttp2Session;
+  lastActivityMs: number;
+  pingTimer?: NodeJS.Timeout;
+  pongTimer?: NodeJS.Timeout;
+}
+
 /**
  * Persistent HTTP/2 transport with one long-lived session per APNs host
- * (`api.push.apple.com` and `api.sandbox.push.apple.com`).
+ * (`api.push.apple.com` and `api.sandbox.push.apple.com`) and 45s idle ping keepalive.
  */
-export function createHttp2ApnsTransport(): ApnsTransport {
-  const sessions = new Map<string, http2.ClientHttp2Session>();
+export function createHttp2ApnsTransport(
+  options: { idlePingIntervalMs?: number; pingTimeoutMs?: number } = {},
+): ApnsTransport {
+  const idlePingIntervalMs = options.idlePingIntervalMs ?? HTTP2_IDLE_PING_INTERVAL_MS;
+  const pingTimeoutMs = options.pingTimeoutMs ?? HTTP2_PING_TIMEOUT_MS;
+  const sessions = new Map<string, Http2SessionEntry>();
 
-  const drop = (origin: string, session: http2.ClientHttp2Session): void => {
-    if (sessions.get(origin) === session) sessions.delete(origin);
+  const clearTimers = (entry: Http2SessionEntry): void => {
+    if (entry.pingTimer) {
+      clearInterval(entry.pingTimer);
+      entry.pingTimer = undefined;
+    }
+    if (entry.pongTimer) {
+      clearTimeout(entry.pongTimer);
+      entry.pongTimer = undefined;
+    }
+  };
+
+  const drop = (origin: string, entry: Http2SessionEntry): void => {
+    clearTimers(entry);
+    if (sessions.get(origin) === entry) sessions.delete(origin);
     try {
-      if (!session.closed && !session.destroyed) session.destroy();
+      if (!entry.session.closed && !entry.session.destroyed) entry.session.destroy();
     } catch {
       // Session already closed
     }
   };
 
-  const sessionFor = (origin: string): http2.ClientHttp2Session => {
+  const sessionFor = (origin: string): Http2SessionEntry => {
     const existing = sessions.get(origin);
-    if (existing && !existing.closed && !existing.destroyed) return existing;
+    if (existing && !existing.session.closed && !existing.session.destroyed) {
+      return existing;
+    }
     const session = http2.connect(origin);
-    session.on('error', () => drop(origin, session));
-    session.on('goaway', () => drop(origin, session));
+    const entry: Http2SessionEntry = {
+      session,
+      lastActivityMs: Date.now(),
+    };
+    session.on('error', () => drop(origin, entry));
+    session.on('goaway', () => drop(origin, entry));
     session.on('close', () => {
-      if (sessions.get(origin) === session) sessions.delete(origin);
+      clearTimers(entry);
+      if (sessions.get(origin) === entry) sessions.delete(origin);
     });
-    sessions.set(origin, session);
-    return session;
+
+    entry.pingTimer = setInterval(() => {
+      if (session.closed || session.destroyed) {
+        drop(origin, entry);
+        return;
+      }
+      if (Date.now() - entry.lastActivityMs < idlePingIntervalMs) return;
+      if (entry.pongTimer) return;
+
+      entry.pongTimer = setTimeout(() => {
+        drop(origin, entry);
+      }, pingTimeoutMs);
+      entry.pongTimer.unref?.();
+
+      try {
+        session.ping((err) => {
+          if (entry.pongTimer) {
+            clearTimeout(entry.pongTimer);
+            entry.pongTimer = undefined;
+          }
+          if (err) {
+            drop(origin, entry);
+          } else {
+            entry.lastActivityMs = Date.now();
+          }
+        });
+      } catch {
+        drop(origin, entry);
+      }
+    }, idlePingIntervalMs);
+    entry.pingTimer.unref?.();
+
+    sessions.set(origin, entry);
+    return entry;
   };
 
   return {
     send(req: ApnsRawRequest): Promise<ApnsRawResult> {
       return new Promise<ApnsRawResult>((resolve) => {
-        const session = sessionFor(`https://${req.host}`);
+        const entry = sessionFor(`https://${req.host}`);
+        const session = entry.session;
+        entry.lastActivityMs = Date.now();
         let settled = false;
         let status = 0;
         let apnsId: string | undefined;
@@ -152,12 +220,14 @@ export function createHttp2ApnsTransport(): ApnsTransport {
             ...req.headers,
           });
         } catch {
+          drop(`https://${req.host}`, entry);
           finish({ status: 0, reason: 'TransportError' });
           return;
         }
 
         stream.setEncoding('utf8');
         stream.on('response', (headers) => {
+          entry.lastActivityMs = Date.now();
           status = Number(headers[':status']) || 0;
           const rawId = headers['apns-id'];
           if (typeof rawId === 'string') apnsId = rawId;
@@ -166,6 +236,7 @@ export function createHttp2ApnsTransport(): ApnsTransport {
           if (body.length < 4096) body += chunk;
         });
         stream.on('end', () => {
+          entry.lastActivityMs = Date.now();
           let reason: string | undefined;
           if (body.length > 0) {
             try {
@@ -196,8 +267,8 @@ export function createHttp2ApnsTransport(): ApnsTransport {
       });
     },
     close(): void {
-      for (const [origin, session] of sessions) {
-        drop(origin, session);
+      for (const [origin, entry] of sessions) {
+        drop(origin, entry);
       }
       sessions.clear();
     },
@@ -251,6 +322,74 @@ function buildLiveActivityApnsBody(req: LiveActivityPushPayload, nowSec: number)
       : {}),
   };
   return { aps };
+}
+
+function buildBackgroundApnsBody(req: BackgroundPushPayload): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  if (req.data) {
+    for (const [k, v] of Object.entries(req.data)) {
+      if (k !== 'aps') payload[k] = v;
+    }
+  }
+  payload.aps = { 'content-available': 1 };
+  return payload;
+}
+
+/**
+ * Ensures the serialized UTF-8 APNs JSON payload stays within Apple's 4,096-byte limit.
+ * If oversized and `aps.alert.body` is present, safely truncates `alert.body` on Unicode
+ * code-point boundaries with an ellipsis (`…`). Returns `null` if the payload still exceeds
+ * 4,096 bytes even with an empty body.
+ */
+export function fitApnsPayload(bodyObj: Record<string, unknown>): string | null {
+  const initial = JSON.stringify(bodyObj);
+  if (Buffer.byteLength(initial, 'utf8') <= APNS_MAX_PAYLOAD_BYTES) {
+    return initial;
+  }
+
+  const aps = bodyObj.aps as Record<string, unknown> | undefined;
+  const alert = aps?.alert as Record<string, unknown> | undefined;
+  if (!alert || typeof alert.body !== 'string' || alert.body.length === 0) {
+    return null;
+  }
+
+  const originalBody = alert.body;
+  alert.body = '';
+  const emptySerialized = JSON.stringify(bodyObj);
+  if (Buffer.byteLength(emptySerialized, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    alert.body = originalBody;
+    return null;
+  }
+
+  const codePoints = Array.from(originalBody);
+  let lo = 0;
+  let hi = codePoints.length;
+  let bestStr = '';
+  let bestSerialized = emptySerialized;
+
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const candidate = mid < codePoints.length ? `${codePoints.slice(0, mid).join('')}…` : originalBody;
+    alert.body = candidate;
+    const serialized = JSON.stringify(bodyObj);
+    if (Buffer.byteLength(serialized, 'utf8') <= APNS_MAX_PAYLOAD_BYTES) {
+      bestStr = candidate;
+      bestSerialized = serialized;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  alert.body = bestStr;
+  return bestSerialized;
+}
+
+function isRetryableApnsResult(result: ApnsRawResult): boolean {
+  if (result.status === 403 && result.reason === 'ExpiredProviderToken') return true;
+  if (result.status === 503) return true;
+  if (result.status === 0 && result.reason === 'TransportError') return true;
+  return false;
 }
 
 function resolveExpectedTopic(bundleId: string, kind: PushSendRequest['kind']): string {
@@ -315,7 +454,7 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
       const at = now();
       const nowSec = Math.floor(at.getTime() / 1_000);
       const expirationSec =
-        request.kind === 'alert' && request.expirationSeconds !== undefined
+        (request.kind === 'alert' || request.kind === 'background') && request.expirationSeconds !== undefined
           ? request.expirationSeconds === 0
             ? 0
             : nowSec + request.expirationSeconds
@@ -324,52 +463,86 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
       const bodyObj =
         request.kind === 'alert'
           ? buildAlertApnsBody(request)
-          : buildLiveActivityApnsBody(request, nowSec);
+          : request.kind === 'background'
+            ? buildBackgroundApnsBody(request)
+            : buildLiveActivityApnsBody(request, nowSec);
 
-      const headers: Record<string, string> = {
-        'apns-topic': expectedTopic,
-        'apns-push-type': request.kind === 'liveactivity' ? 'liveactivity' : 'alert',
-        'apns-priority': String(request.priority ?? 10),
-        'apns-expiration': String(expirationSec),
-        'content-type': 'application/json',
-      };
-      if (request.collapseId) {
-        headers['apns-collapse-id'] = request.collapseId;
+      const serializedBody = fitApnsPayload(bodyObj);
+      if (serializedBody === null) {
+        return {
+          ok: false,
+          status: 413,
+          reason: 'PayloadTooLarge',
+          shouldClearToken: false,
+        };
       }
 
-      if (mode === 'live') {
-        headers.authorization = `bearer ${getJwt(at)}`;
-      } else {
-        headers.authorization = 'bearer dry-run-token';
-      }
+      const defaultPriority = request.kind === 'background' ? 5 : 10;
+      const pushType =
+        request.kind === 'liveactivity'
+          ? 'liveactivity'
+          : request.kind === 'background'
+            ? 'background'
+            : 'alert';
 
-      const rawReq: ApnsRawRequest = {
-        host: apnsHostFor(request.environment),
-        path: `/3/device/${encodeURIComponent(request.token)}`,
-        headers,
-        body: JSON.stringify(bodyObj),
-      };
-
-      let result: ApnsRawResult;
-      if (mode === 'live' && transport) {
-        try {
-          result = await transport.send(rawReq);
-        } catch {
-          result = { status: 0, reason: 'TransportError' };
+      const buildHeaders = (timestamp: Date): Record<string, string> => {
+        const hdrs: Record<string, string> = {
+          'apns-topic': expectedTopic,
+          'apns-push-type': pushType,
+          'apns-priority': String(request.priority ?? defaultPriority),
+          'apns-expiration': String(expirationSec),
+          'content-type': 'application/json',
+          authorization: mode === 'live' ? `bearer ${getJwt(timestamp)}` : 'bearer dry-run-token',
+        };
+        if (request.collapseId) {
+          hdrs['apns-collapse-id'] = request.collapseId;
         }
-      } else if (config.mockHandler) {
-        result = await config.mockHandler(rawReq, request);
-      } else if (config.transport) {
-        result = await config.transport.send(rawReq);
-      } else {
+        return hdrs;
+      };
+
+      const dispatch = async (rawReq: ApnsRawRequest): Promise<ApnsRawResult> => {
+        if (mode === 'live' && transport) {
+          try {
+            return await transport.send(rawReq);
+          } catch {
+            return { status: 0, reason: 'TransportError' };
+          }
+        }
+        if (config.mockHandler) {
+          return await config.mockHandler(rawReq, request);
+        }
+        if (config.transport) {
+          try {
+            return await config.transport.send(rawReq);
+          } catch {
+            return { status: 0, reason: 'TransportError' };
+          }
+        }
         // Default dry-run response for OSS local development & testing
         if (request.token.startsWith('mock_410_')) {
-          result = { status: 410, reason: 'Unregistered' };
-        } else if (request.token.startsWith('mock_bad_token_')) {
-          result = { status: 400, reason: 'BadDeviceToken' };
-        } else {
-          result = { status: 200, apnsId: `dryrun-${crypto.randomUUID()}` };
+          return { status: 410, reason: 'Unregistered' };
         }
+        if (request.token.startsWith('mock_bad_token_')) {
+          return { status: 400, reason: 'BadDeviceToken' };
+        }
+        return { status: 200, apnsId: `dryrun-${crypto.randomUUID()}` };
+      };
+
+      const makeRawReq = (timestamp: Date): ApnsRawRequest => ({
+        host: apnsHostFor(request.environment),
+        path: `/3/device/${encodeURIComponent(request.token)}`,
+        headers: buildHeaders(timestamp),
+        body: serializedBody,
+      });
+
+      let result = await dispatch(makeRawReq(at));
+
+      // Single automatic retry for ExpiredProviderToken (after invalidating JWT cache), 503, or TransportError
+      if (isRetryableApnsResult(result)) {
+        if (result.status === 403 && result.reason === 'ExpiredProviderToken') {
+          cachedToken = undefined;
+        }
+        result = await dispatch(makeRawReq(now()));
       }
 
       const ok = result.status >= 200 && result.status < 300;

@@ -46,12 +46,36 @@ const SECRET_RULES: RedactRule[] = [
     re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
     replace: '[REDACTED_AWS_KEY]',
   },
+  // HuggingFace & npm tokens
+  {
+    re: /\bhf_[A-Za-z0-9]{20,}\b/g,
+    replace: '[REDACTED_HF_TOKEN]',
+  },
+  {
+    re: /\bnpm_[A-Za-z0-9]{20,}\b/g,
+    replace: '[REDACTED_NPM_TOKEN]',
+  },
   // Bearer / Authorization tokens (JWTs or opaque tokens >= 16 chars)
   {
     re: /(\bBearer\s+)([A-Za-z0-9._~+/=-]{16,})/gi,
     replace: (_m, prefix: string) => `${prefix}[REDACTED_TOKEN]`,
   },
-  // Basic auth credentials inside URLs (https://user:pass@host)
+  // Basic auth header tokens
+  {
+    re: /(\bBasic\s+)([A-Za-z0-9+/=]{12,})/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED_TOKEN]`,
+  },
+  // Standalone JWT tokens (three base64url segments starting with eyJ)
+  {
+    re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replace: '[REDACTED_JWT]',
+  },
+  // Database / broker connection URIs with credentials (postgres://, redis://, mongodb+srv://, etc.)
+  {
+    re: /((?:postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|mysql|amqps?):\/\/(?:[^/\s:@]*:)?)(?:[^/\s@]+)(@)/gi,
+    replace: (_m, head: string, at: string) => `${head}[REDACTED]${at}`,
+  },
+  // Basic auth credentials inside HTTP URLs (https://user:pass@host)
   {
     re: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
     replace: (_m, head: string, _secret: string, at: string) => `${head}[REDACTED]${at}`,

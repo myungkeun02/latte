@@ -6,6 +6,8 @@ import type { ApnsService } from './apns.js';
 import {
   CHUNK_SIZE_BYTES,
   decodeTunnelFrame,
+  DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE,
+  DEFAULT_MAX_WS_STREAMS_PER_MACHINE,
   encodeTunnelFrame,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_TIMEOUT_MS,
@@ -19,11 +21,13 @@ import {
   extractBearerToken,
   filterForwardHeaders,
   type RelayLogger,
+  type RelaySecurityGuards,
 } from './security.js';
 
 export interface TunnelManagerOptions {
   registry: RelayMachineRegistry;
   apns?: ApnsService;
+  security?: RelaySecurityGuards;
   log: RelayLogger;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -32,6 +36,15 @@ export interface TunnelManagerOptions {
   chunkSizeBytes?: number;
   wsOpenTimeoutMs?: number;
   responseHeadTimeoutMs?: number;
+  httpStreamIdleTimeoutMs?: number;
+  maxHttpStreamsPerMachine?: number;
+  maxWsStreamsPerMachine?: number;
+  maxConcurrentPushesPerMachine?: number;
+  clientWsPingIntervalMs?: number;
+  clientWsPongTimeoutMs?: number;
+  tunnelHighWaterMarkBytes?: number;
+  clientWsMaxBufferedBytes?: number;
+  clientResMaxBufferedBytes?: number;
 }
 
 export interface ProxyHttpOptions {
@@ -54,6 +67,8 @@ interface ActiveHttpStream {
   finished: boolean;
   startedAt: number;
   headTimer?: NodeJS.Timeout;
+  idleTimer?: NodeJS.Timeout;
+  drainTimer?: NodeJS.Timeout;
   onResponseStatus?: (status: number) => void;
   cleanup: () => void;
 }
@@ -64,8 +79,12 @@ interface ActiveWsStream {
   opened: boolean;
   closed: boolean;
   openTimer?: NodeJS.Timeout;
+  pingTimer?: NodeJS.Timeout;
+  pongTimer?: NodeJS.Timeout;
+  awaitingPong?: boolean;
   onOpened?: (protocol?: string) => void;
   onOpenFailed?: (code: number, reason: string) => void;
+  cleanupTimers: () => void;
 }
 
 interface MachineTunnel {
@@ -75,6 +94,7 @@ interface MachineTunnel {
   connectedAt: number;
   lastPongAt: number;
   awaitingPong: boolean;
+  inFlightPushes: number;
   heartbeatTimer?: NodeJS.Timeout;
   pongTimer?: NodeJS.Timeout;
   httpStreams: Map<string, ActiveHttpStream>;
@@ -127,10 +147,12 @@ function headerValueAsLowerString(headers: HeaderMap, name: string): string {
 
 export class TunnelManager {
   private readonly tunnels = new Map<string, MachineTunnel>();
+  private readonly negotiatedProtocols = new WeakMap<http.IncomingMessage, string | undefined>();
   private readonly tunnelWss: WebSocketServer;
   private readonly clientWss: WebSocketServer;
   private readonly registry: RelayMachineRegistry;
   private readonly apns?: ApnsService;
+  private readonly security?: RelaySecurityGuards;
   private readonly log: RelayLogger;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
@@ -139,10 +161,20 @@ export class TunnelManager {
   private readonly chunkSizeBytes: number;
   private readonly wsOpenTimeoutMs: number;
   private readonly responseHeadTimeoutMs: number;
+  private readonly httpStreamIdleTimeoutMs: number;
+  private readonly maxHttpStreamsPerMachine: number;
+  private readonly maxWsStreamsPerMachine: number;
+  private readonly maxConcurrentPushesPerMachine: number;
+  private readonly clientWsPingIntervalMs: number;
+  private readonly clientWsPongTimeoutMs: number;
+  private readonly tunnelHighWaterMarkBytes: number;
+  private readonly clientWsMaxBufferedBytes: number;
+  private readonly clientResMaxBufferedBytes: number;
 
   constructor(options: TunnelManagerOptions) {
     this.registry = options.registry;
     this.apns = options.apns;
+    this.security = options.security;
     this.log = options.log;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
@@ -151,6 +183,15 @@ export class TunnelManager {
     this.chunkSizeBytes = options.chunkSizeBytes ?? CHUNK_SIZE_BYTES;
     this.wsOpenTimeoutMs = options.wsOpenTimeoutMs ?? 10_000;
     this.responseHeadTimeoutMs = options.responseHeadTimeoutMs ?? 60_000;
+    this.httpStreamIdleTimeoutMs = options.httpStreamIdleTimeoutMs ?? 60_000;
+    this.maxHttpStreamsPerMachine = options.maxHttpStreamsPerMachine ?? DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE;
+    this.maxWsStreamsPerMachine = options.maxWsStreamsPerMachine ?? DEFAULT_MAX_WS_STREAMS_PER_MACHINE;
+    this.maxConcurrentPushesPerMachine = options.maxConcurrentPushesPerMachine ?? 16;
+    this.clientWsPingIntervalMs = options.clientWsPingIntervalMs ?? 30_000;
+    this.clientWsPongTimeoutMs = options.clientWsPongTimeoutMs ?? 10_000;
+    this.tunnelHighWaterMarkBytes = options.tunnelHighWaterMarkBytes ?? 2 * 1024 * 1024;
+    this.clientWsMaxBufferedBytes = options.clientWsMaxBufferedBytes ?? 4 * 1024 * 1024;
+    this.clientResMaxBufferedBytes = options.clientResMaxBufferedBytes ?? 8 * 1024 * 1024;
 
     this.tunnelWss = new WebSocketServer({
       noServer: true,
@@ -159,6 +200,12 @@ export class TunnelManager {
     this.clientWss = new WebSocketServer({
       noServer: true,
       maxPayload: 2 * 1024 * 1024,
+      handleProtocols: (protocols, req) => {
+        const selected = this.negotiatedProtocols.get(req);
+        this.negotiatedProtocols.delete(req);
+        if (!selected) return false;
+        return protocols.has(selected) ? selected : false;
+      },
     });
   }
 
@@ -173,6 +220,29 @@ export class TunnelManager {
       if (tunnel.ws.readyState === WebSocket.OPEN) count++;
     }
     return count;
+  }
+
+  activeStreamCounts(): { httpStreams: number; wsStreams: number } {
+    let httpStreams = 0;
+    let wsStreams = 0;
+    for (const tunnel of this.tunnels.values()) {
+      httpStreams += tunnel.httpStreams.size;
+      wsStreams += tunnel.wsStreams.size;
+    }
+    return { httpStreams, wsStreams };
+  }
+
+  disconnectMachine(machineId: string, reason: string, closeCode = 4002): boolean {
+    const normalizedId = machineId.toLowerCase();
+    const tunnel = this.tunnels.get(normalizedId);
+    if (!tunnel) return false;
+    this.teardownTunnel(tunnel, reason, true);
+    try {
+      tunnel.ws.close(closeCode, reason);
+    } catch {
+      // Already closed
+    }
+    return true;
   }
 
   /**
@@ -217,6 +287,7 @@ export class TunnelManager {
       connectedAt: now,
       lastPongAt: now,
       awaitingPong: false,
+      inFlightPushes: 0,
       httpStreams: new Map(),
       wsStreams: new Map(),
     };
@@ -318,7 +389,7 @@ export class TunnelManager {
 
     for (const wsStream of tunnel.wsStreams.values()) {
       wsStream.closed = true;
-      if (wsStream.openTimer) clearTimeout(wsStream.openTimer);
+      wsStream.cleanupTimers();
       if (!wsStream.opened && wsStream.onOpenFailed) {
         wsStream.onOpenFailed(503, 'machine_offline');
       } else if (wsStream.clientWs && wsStream.clientWs.readyState === WebSocket.OPEN) {
@@ -399,19 +470,112 @@ export class TunnelManager {
       });
       return;
     }
-    const result = await this.apns.sendPush(payload);
-    this.log({
-      level: result.ok ? 'info' : 'warn',
-      event: 'tunnel_push_send',
-      machineId: tunnel.machineId,
-      status: result.status,
-      reason: result.reason,
-    });
-    this.sendFrame(tunnel, {
-      type: 'push_result',
-      requestId,
-      result,
-    });
+
+    if (this.security) {
+      const rate = this.security.perMachine.consume(`push:${tunnel.machineId}`);
+      if (!rate.allowed) {
+        this.log({
+          level: 'warn',
+          event: 'tunnel_push_rate_limited',
+          machineId: tunnel.machineId,
+          status: 429,
+        });
+        this.sendFrame(tunnel, {
+          type: 'push_result',
+          requestId,
+          result: {
+            ok: false,
+            status: 429,
+            reason: 'RateLimited',
+            shouldClearToken: false,
+          },
+        });
+        return;
+      }
+    }
+
+    if (tunnel.inFlightPushes >= this.maxConcurrentPushesPerMachine) {
+      this.log({
+        level: 'warn',
+        event: 'tunnel_push_concurrency_limited',
+        machineId: tunnel.machineId,
+        status: 429,
+      });
+      this.sendFrame(tunnel, {
+        type: 'push_result',
+        requestId,
+        result: {
+          ok: false,
+          status: 429,
+          reason: 'TooManyConcurrentPushes',
+          shouldClearToken: false,
+        },
+      });
+      return;
+    }
+
+    tunnel.inFlightPushes++;
+    try {
+      const result = await this.apns.sendPush(payload);
+      this.log({
+        level: result.ok ? 'info' : 'warn',
+        event: 'tunnel_push_send',
+        machineId: tunnel.machineId,
+        status: result.status,
+        reason: result.reason,
+      });
+      this.sendFrame(tunnel, {
+        type: 'push_result',
+        requestId,
+        result,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'push_error';
+      this.log({
+        level: 'error',
+        event: 'tunnel_push_error',
+        machineId: tunnel.machineId,
+        reason,
+      });
+      this.sendFrame(tunnel, {
+        type: 'push_result',
+        requestId,
+        result: {
+          ok: false,
+          status: 500,
+          reason: 'InternalError',
+          shouldClearToken: false,
+        },
+      });
+    } finally {
+      tunnel.inFlightPushes = Math.max(0, tunnel.inFlightPushes - 1);
+    }
+  }
+
+  private resetHttpIdleTimer(tunnel: MachineTunnel, stream: ActiveHttpStream): void {
+    if (stream.idleTimer) {
+      clearTimeout(stream.idleTimer);
+      stream.idleTimer = undefined;
+    }
+    if (stream.isSse || stream.finished) return;
+
+    stream.idleTimer = setTimeout(() => {
+      if (stream.finished) return;
+      stream.finished = true;
+      stream.cleanup();
+      tunnel.httpStreams.delete(stream.streamId);
+      this.log({
+        level: 'warn',
+        event: 'http_stream_idle_timeout',
+        machineId: tunnel.machineId,
+        streamId: stream.streamId,
+      });
+      this.sendFrame(tunnel, { type: 'stream_cancel', streamId: stream.streamId, reason: 'stream_idle_timeout' });
+      if (!stream.res.writableEnded) {
+        stream.res.destroy(new Error('HTTP stream idle timeout'));
+      }
+    }, this.httpStreamIdleTimeoutMs);
+    stream.idleTimer.unref?.();
   }
 
   private handleResHead(
@@ -445,6 +609,7 @@ export class TunnelManager {
     try {
       stream.res.writeHead(status, sanitized);
       stream.res.flushHeaders();
+      this.resetHttpIdleTimer(tunnel, stream);
     } catch {
       stream.finished = true;
       stream.cleanup();
@@ -471,9 +636,25 @@ export class TunnelManager {
       return;
     }
 
+    if (stream.res.writableLength + data.length > this.clientResMaxBufferedBytes) {
+      stream.finished = true;
+      stream.cleanup();
+      tunnel.httpStreams.delete(streamId);
+      this.log({
+        level: 'warn',
+        event: 'http_client_backpressure_exceeded',
+        machineId: tunnel.machineId,
+        streamId,
+      });
+      this.sendFrame(tunnel, { type: 'stream_cancel', streamId, reason: 'slow_client' });
+      stream.res.destroy(new Error('Slow HTTP client exceeded buffer limit'));
+      return;
+    }
+
     try {
       // Write immediately (critical for SSE zero-buffering)
       stream.res.write(data);
+      this.resetHttpIdleTimer(tunnel, stream);
     } catch {
       stream.finished = true;
       stream.cleanup();
@@ -523,6 +704,17 @@ export class TunnelManager {
     const tunnel = this.tunnels.get(normalizedId);
     if (!tunnel || tunnel.ws.readyState !== WebSocket.OPEN) {
       sendJsonResponse(res, 503, { ok: false, error: 'machine_offline' });
+      return;
+    }
+
+    if (tunnel.httpStreams.size >= this.maxHttpStreamsPerMachine) {
+      this.log({
+        level: 'warn',
+        event: 'http_stream_limit_exceeded',
+        machineId: normalizedId,
+        status: 503,
+      });
+      sendJsonResponse(res, 503, { ok: false, error: 'too_many_streams' });
       return;
     }
 
@@ -593,6 +785,14 @@ export class TunnelManager {
           clearTimeout(stream.headTimer);
           stream.headTimer = undefined;
         }
+        if (stream.idleTimer) {
+          clearTimeout(stream.idleTimer);
+          stream.idleTimer = undefined;
+        }
+        if (stream.drainTimer) {
+          clearTimeout(stream.drainTimer);
+          stream.drainTimer = undefined;
+        }
         res.off('close', onResClose);
         req.off('aborted', onReqAborted);
       },
@@ -619,6 +819,32 @@ export class TunnelManager {
     let uploadedBytes = 0;
     let uploadAborted = false;
 
+    const pauseForTunnelDrain = (): void => {
+      if (uploadAborted || stream.finished || stream.drainTimer) return;
+      req.pause();
+      const rawSocket = (tunnel.ws as unknown as { _socket?: Duplex })._socket;
+      const resumeIfDrained = (): void => {
+        if (stream.drainTimer) {
+          clearTimeout(stream.drainTimer);
+          stream.drainTimer = undefined;
+        }
+        if (uploadAborted || stream.finished || tunnel.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        if (tunnel.ws.bufferedAmount <= this.tunnelHighWaterMarkBytes / 2) {
+          req.resume();
+          return;
+        }
+        stream.drainTimer = setTimeout(resumeIfDrained, 20);
+        stream.drainTimer.unref?.();
+      };
+      if (rawSocket) {
+        rawSocket.once('drain', resumeIfDrained);
+      }
+      stream.drainTimer = setTimeout(resumeIfDrained, 20);
+      stream.drainTimer.unref?.();
+    };
+
     req.on('data', (chunk: Buffer) => {
       if (uploadAborted || stream.finished) return;
       uploadedBytes += chunk.length;
@@ -640,6 +866,10 @@ export class TunnelManager {
           uploadAborted = true;
           return;
         }
+      }
+
+      if (tunnel.ws.bufferedAmount > this.tunnelHighWaterMarkBytes) {
+        pauseForTunnelDrain();
       }
     });
 
@@ -674,6 +904,20 @@ export class TunnelManager {
       return;
     }
 
+    if (tunnel.wsStreams.size >= this.maxWsStreamsPerMachine) {
+      this.log({
+        level: 'warn',
+        event: 'ws_stream_limit_exceeded',
+        machineId: normalizedId,
+        status: 503,
+      });
+      writeRawHttpUpgradeError(socket, 503, 'Service Unavailable', {
+        ok: false,
+        error: 'too_many_ws_streams',
+      });
+      return;
+    }
+
     const streamId = crypto.randomUUID();
     const headers = filterForwardHeaders(req.headers);
     headers['x-forwarded-proto'] = opts.forwardedProto;
@@ -694,12 +938,26 @@ export class TunnelManager {
       streamId,
       opened: false,
       closed: false,
+      cleanupTimers: () => {
+        if (wsStream.openTimer) {
+          clearTimeout(wsStream.openTimer);
+          wsStream.openTimer = undefined;
+        }
+        if (wsStream.pingTimer) {
+          clearInterval(wsStream.pingTimer);
+          wsStream.pingTimer = undefined;
+        }
+        if (wsStream.pongTimer) {
+          clearTimeout(wsStream.pongTimer);
+          wsStream.pongTimer = undefined;
+        }
+      },
     };
 
     const failUpgrade = (status: number, reason: string): void => {
       if (wsStream.closed) return;
       wsStream.closed = true;
-      if (wsStream.openTimer) clearTimeout(wsStream.openTimer);
+      wsStream.cleanupTimers();
       tunnel.wsStreams.delete(streamId);
       writeRawHttpUpgradeError(socket, status, httpStatusText(status), {
         ok: false,
@@ -708,7 +966,7 @@ export class TunnelManager {
     };
 
     wsStream.onOpenFailed = failUpgrade;
-    wsStream.onOpened = (_protocol?: string) => {
+    wsStream.onOpened = (protocol?: string) => {
       if (wsStream.closed) return;
       wsStream.opened = true;
       if (wsStream.openTimer) {
@@ -716,8 +974,74 @@ export class TunnelManager {
         wsStream.openTimer = undefined;
       }
 
+      this.negotiatedProtocols.set(req, protocol);
       this.clientWss.handleUpgrade(req, socket, head, (clientWs) => {
+        this.negotiatedProtocols.delete(req);
         wsStream.clientWs = clientWs;
+        wsStream.awaitingPong = false;
+
+        clientWs.on('pong', () => {
+          wsStream.awaitingPong = false;
+          if (wsStream.pongTimer) {
+            clearTimeout(wsStream.pongTimer);
+            wsStream.pongTimer = undefined;
+          }
+        });
+
+        wsStream.pingTimer = setInterval(() => {
+          if (wsStream.closed || clientWs.readyState !== WebSocket.OPEN) {
+            wsStream.cleanupTimers();
+            return;
+          }
+          if (wsStream.awaitingPong) {
+            wsStream.closed = true;
+            wsStream.cleanupTimers();
+            tunnel.wsStreams.delete(streamId);
+            this.log({
+              level: 'warn',
+              event: 'client_ws_pong_timeout',
+              machineId: normalizedId,
+              streamId,
+            });
+            this.sendFrame(tunnel, { type: 'ws_close', streamId, code: 1001, reason: 'client_pong_timeout' });
+            try {
+              clientWs.terminate();
+            } catch {
+              // Already closed
+            }
+            return;
+          }
+          wsStream.awaitingPong = true;
+          try {
+            clientWs.ping();
+          } catch {
+            wsStream.closed = true;
+            wsStream.cleanupTimers();
+            tunnel.wsStreams.delete(streamId);
+            this.sendFrame(tunnel, { type: 'ws_close', streamId, code: 1001, reason: 'client_ping_failed' });
+            return;
+          }
+          wsStream.pongTimer = setTimeout(() => {
+            if (!wsStream.awaitingPong || wsStream.closed) return;
+            wsStream.closed = true;
+            wsStream.cleanupTimers();
+            tunnel.wsStreams.delete(streamId);
+            this.log({
+              level: 'warn',
+              event: 'client_ws_pong_timeout',
+              machineId: normalizedId,
+              streamId,
+            });
+            this.sendFrame(tunnel, { type: 'ws_close', streamId, code: 1001, reason: 'client_pong_timeout' });
+            try {
+              clientWs.terminate();
+            } catch {
+              // Already closed
+            }
+          }, this.clientWsPongTimeoutMs);
+          wsStream.pongTimer.unref?.();
+        }, this.clientWsPingIntervalMs);
+        wsStream.pingTimer.unref?.();
 
         clientWs.on('message', (data, isBinary) => {
           if (wsStream.closed) return;
@@ -732,6 +1056,7 @@ export class TunnelManager {
         clientWs.on('close', (code, reasonBuf) => {
           if (wsStream.closed) return;
           wsStream.closed = true;
+          wsStream.cleanupTimers();
           tunnel.wsStreams.delete(streamId);
           this.sendFrame(tunnel, {
             type: 'ws_close',
@@ -744,6 +1069,7 @@ export class TunnelManager {
         clientWs.on('error', () => {
           if (wsStream.closed) return;
           wsStream.closed = true;
+          wsStream.cleanupTimers();
           tunnel.wsStreams.delete(streamId);
           this.sendFrame(tunnel, {
             type: 'ws_close',
@@ -802,10 +1128,34 @@ export class TunnelManager {
     if (!wsStream || wsStream.closed || !wsStream.clientWs || wsStream.clientWs.readyState !== WebSocket.OPEN) {
       return;
     }
+    if (wsStream.clientWs.bufferedAmount + data.length > this.clientWsMaxBufferedBytes) {
+      wsStream.closed = true;
+      wsStream.cleanupTimers();
+      tunnel.wsStreams.delete(streamId);
+      this.log({
+        level: 'warn',
+        event: 'client_ws_backpressure_exceeded',
+        machineId: tunnel.machineId,
+        streamId,
+      });
+      this.sendFrame(tunnel, {
+        type: 'ws_close',
+        streamId,
+        code: 1008,
+        reason: 'client_backpressure_exceeded',
+      });
+      try {
+        wsStream.clientWs.terminate();
+      } catch {
+        // Already closed
+      }
+      return;
+    }
     try {
       wsStream.clientWs.send(data, { binary: isBinary });
     } catch {
       wsStream.closed = true;
+      wsStream.cleanupTimers();
       tunnel.wsStreams.delete(streamId);
       this.sendFrame(tunnel, { type: 'ws_close', streamId, code: 1011, reason: 'client_send_failed' });
     }
@@ -833,7 +1183,7 @@ export class TunnelManager {
       return;
     }
     wsStream.closed = true;
-    if (wsStream.openTimer) clearTimeout(wsStream.openTimer);
+    wsStream.cleanupTimers();
     tunnel.wsStreams.delete(streamId);
     if (wsStream.clientWs && wsStream.clientWs.readyState === WebSocket.OPEN) {
       const safeCode = code && code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000;

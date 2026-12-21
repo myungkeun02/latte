@@ -18,6 +18,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DevRunner } from './runner.js';
 import { resolveProjectRepo } from './dev-projects.js';
+import { modelFamily } from './external-hooks.js';
+import { crossFamilyReviewerFor, recommendOrchestrationRoles } from './harness.js';
 import { maskSecrets } from './instructions.js';
 import { PrCache } from './prs.js';
 import { listStudioSessions, loadStudioSession } from './scanner.js';
@@ -278,10 +280,23 @@ export function formatOwnerRunSummary(run: OrchestrationRun): string {
 }
 
 function workerPreamble(run: OrchestrationRun, task: OrchestrationTask): string {
+  const byId = new Map(run.tasks.map((t) => [t.id, t]));
+  const completedDepLines: string[] = [];
+  for (const depId of task.deps) {
+    const dep = byId.get(depId);
+    if (!dep || dep.status !== 'completed') continue;
+    const meta = [
+      dep.childSessionId ? `session=${dep.childSessionId}` : '',
+      dep.branch ? `branch=${dep.branch}` : '',
+    ].filter(Boolean).join(', ');
+    const summary = dep.result ? clip(dep.result, 400) : '(no summary)';
+    completedDepLines.push(`- [${dep.id}] ${dep.title}${meta ? ` (${meta})` : ''}: ${summary}`);
+  }
   return [
     `[Orchestration Run ${run.id} · Task ${task.id}: ${task.title}${task.feature ? ` · feature:${task.feature}` : ''}]`,
     `Run objective: ${run.objective}`,
     'You are a dispatched worker agent. Complete only this task within your workspace, verify your changes, and end with a concise summary of what changed, verification evidence, and any open blockers.',
+    ...(completedDepLines.length ? ['', 'Completed dependencies:', ...completedDepLines] : []),
     '',
     task.spec,
   ].join('\n');
@@ -299,10 +314,32 @@ export class OrchestrationDesk {
   private runs: OrchestrationRun[] = [];
   private loaded = false;
   private saving: Promise<void> = Promise.resolve();
+  private readonly runLocks = new Map<string, Promise<void>>();
   private readonly file: string;
 
   constructor(private readonly runner: DevRunner) {
     this.file = path.join(runner.deps.axHome, 'dev-studio', 'orchestration.json');
+  }
+
+  /** Serializes state-mutating operations per `runId` so concurrent completions/retries/stops never race. */
+  private async withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.runLocks.get(runId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => { release = r; });
+    const tail = prev.catch(() => undefined).then(() => next);
+    this.runLocks.set(runId, tail);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.runLocks.get(runId) === tail) this.runLocks.delete(runId);
+    }
+  }
+
+  /** Waits for any pending persistence write to finish (used on graceful shutdown). */
+  async flush(): Promise<void> {
+    await this.saving.catch(() => undefined);
   }
 
   private load(): void {
@@ -415,6 +452,33 @@ export class OrchestrationDesk {
     });
     validateTaskDag(normalized);
 
+    // Enforce cross-vendor review: if a `role === 'review'` task shares its modelFamily with its implemented
+    // dependencies, auto-retarget to a different-family reviewer when an alternate vendor is available.
+    const availableModels = this.runner.deps.availableModels?.();
+    const reviewCandidates = [
+      ...(project?.roles?.review ?? []),
+      ...recommendOrchestrationRoles(availableModels).review,
+    ];
+    const uniqueReviewCandidates = [...new Set(reviewCandidates.map((m) => resolveDevModel(m).id))];
+    if (uniqueReviewCandidates.length > 0) {
+      const taskById = new Map(normalized.map((t) => [t.id, t]));
+      for (const t of normalized) {
+        if (t.role !== 'review' || t.deps.length === 0) continue;
+        const depTasks = t.deps.map((d) => taskById.get(d)).filter((d): d is OrchestrationTask => Boolean(d));
+        const implDeps = depTasks.filter((d) => d.role !== 'review');
+        const targetDeps = implDeps.length ? implDeps : depTasks;
+        if (!targetDeps.length) continue;
+        const depFamilies = new Set(targetDeps.map((d) => modelFamily(d.model)));
+        if (!depFamilies.has(modelFamily(t.model))) continue;
+        const retargeted = uniqueReviewCandidates.find((m) => !depFamilies.has(modelFamily(m)))
+          ?? crossFamilyReviewerFor(targetDeps[0]!.model, uniqueReviewCandidates);
+        if (retargeted && modelFamily(retargeted) !== modelFamily(t.model)) {
+          t.model = resolveDevModel(retargeted).id;
+          t.explicitModel = true;
+        }
+      }
+    }
+
     const maxConcurrent = typeof input.maxConcurrent === 'number' && Number.isFinite(input.maxConcurrent)
       ? Math.min(6, Math.max(1, Math.round(input.maxConcurrent)))
       : DEFAULT_MAX_CONCURRENT;
@@ -453,6 +517,10 @@ export class OrchestrationDesk {
 
   /** Dispatches ready tasks up to `run.maxConcurrent`, reusing non-archived matching children when present. */
   async dispatchReady(runId: string): Promise<string[]> {
+    return this.withRunLock(runId, () => this.dispatchReadyUnlocked(runId));
+  }
+
+  private async dispatchReadyUnlocked(runId: string): Promise<string[]> {
     this.load();
     const run = this.runs.find((r) => r.id === runId);
     if (!run || run.status !== 'running') return [];
@@ -556,78 +624,89 @@ export class OrchestrationDesk {
    */
   async onChildTurnFinished(childSessionId: string, outcome: ChildTurnOutcome): Promise<boolean> {
     this.load();
-    let hitRun: OrchestrationRun | undefined;
-    let hitTask: OrchestrationTask | undefined;
+    let targetRunId: string | undefined;
     if (outcome.orchTask) {
       const r = this.runs.find((x) => x.id === outcome.orchTask!.runId && x.status === 'running');
       const t = r?.tasks.find((x) => x.id === outcome.orchTask!.taskId && x.status === 'dispatched');
-      if (r && t) { hitRun = r; hitTask = t; }
+      if (r && t) targetRunId = r.id;
     } else {
       for (let i = this.runs.length - 1; i >= 0; i--) {
         const r = this.runs[i]!;
         if (r.status !== 'running') continue;
         const t = r.tasks.find((x) => x.childSessionId === childSessionId && x.status === 'dispatched' && !x.queued);
-        if (t) { hitRun = r; hitTask = t; break; }
+        if (t) { targetRunId = r.id; break; }
       }
     }
-    if (!hitRun || !hitTask) return false;
-    delete hitTask.queued;
-    delete hitTask.queuedItemId;
+    if (!targetRunId) return false;
 
-    const nowIso = new Date().toISOString();
-    // Provider usage limit: worker waits for auto-continue without tripping the failure circuit breaker.
-    if (outcome.usageLimited) {
-      hitTask.error = 'Waiting for provider usage-limit reset.';
-      hitTask.updatedAt = nowIso;
-      hitRun.updatedAt = nowIso;
-      await this.save();
-      this.runner.changed(hitRun.coordinatorSessionId);
-      return true;
-    }
+    return this.withRunLock(targetRunId, async () => {
+      const hitRun = this.runs.find((x) => x.id === targetRunId && x.status === 'running');
+      const hitTask = outcome.orchTask
+        ? hitRun?.tasks.find((x) => x.id === outcome.orchTask!.taskId && x.status === 'dispatched')
+        : hitRun?.tasks.find((x) => x.childSessionId === childSessionId && x.status === 'dispatched' && !x.queued);
+      if (!hitRun || !hitTask) return false;
+      delete hitTask.queued;
+      delete hitTask.queuedItemId;
 
-    if (outcome.ok) {
-      hitTask.status = 'completed';
-      hitTask.result = clip(outcome.text || 'Completed.', 1200);
-      delete hitTask.error;
-      hitTask.updatedAt = nowIso;
-    } else {
-      hitTask.attempts += 1;
-      const errText = clip(outcome.text || 'Worker turn failed.', 600);
-      hitTask.error = errText;
-      hitTask.updatedAt = nowIso;
-      if (outcome.aborted || hitTask.attempts >= hitTask.maxAttempts) {
-        hitTask.status = 'failed';
-        if (!outcome.aborted && hitTask.attempts >= hitTask.maxAttempts) {
-          hitTask.error = `Circuit broken (${hitTask.attempts}/${hitTask.maxAttempts}): ${errText}`;
-        }
-      } else {
-        // Below circuit-breaker threshold: schedule a bounded retry on the same worker session.
+      const nowIso = new Date().toISOString();
+      // Provider usage limit: worker waits for auto-continue without tripping the failure circuit breaker.
+      if (outcome.usageLimited) {
+        hitTask.error = 'Waiting for provider usage-limit reset.';
+        hitTask.updatedAt = nowIso;
         hitRun.updatedAt = nowIso;
         await this.save();
-        const runRef = hitRun;
-        const taskRef = hitTask;
-        const timer = setTimeout(() => {
-          this.runner.track(this.retryTask(runRef.id, taskRef.id, errText));
-        }, 0);
-        timer.unref?.();
+        this.runner.changed(hitRun.coordinatorSessionId);
         return true;
       }
-    }
 
-    const post = reconcileDag(hitRun, nowIso);
-    hitRun.updatedAt = nowIso;
-    await this.save();
+      if (outcome.ok) {
+        hitTask.status = 'completed';
+        hitTask.result = clip(outcome.text || 'Completed.', 1200);
+        delete hitTask.error;
+        hitTask.updatedAt = nowIso;
+      } else {
+        hitTask.attempts += 1;
+        const errText = clip(outcome.text || 'Worker turn failed.', 600);
+        hitTask.error = errText;
+        hitTask.updatedAt = nowIso;
+        if (outcome.aborted || hitTask.attempts >= hitTask.maxAttempts) {
+          hitTask.status = 'failed';
+          if (!outcome.aborted && hitTask.attempts >= hitTask.maxAttempts) {
+            hitTask.error = `Circuit broken (${hitTask.attempts}/${hitTask.maxAttempts}): ${errText}`;
+          }
+        } else {
+          // Below circuit-breaker threshold: schedule a bounded retry on the same worker session.
+          hitRun.updatedAt = nowIso;
+          await this.save();
+          const runIdRef = hitRun.id;
+          const taskIdRef = hitTask.id;
+          const timer = setTimeout(() => {
+            this.runner.track(this.retryTask(runIdRef, taskIdRef, errText));
+          }, 0);
+          timer.unref?.();
+          return true;
+        }
+      }
 
-    if (post.convergence === 'all-done' || post.convergence === 'stuck') {
-      await this.settleRun(hitRun);
-    } else {
-      await this.dispatchReady(hitRun.id);
-    }
-    this.runner.changed(hitRun.coordinatorSessionId);
-    return true;
+      const post = reconcileDag(hitRun, nowIso);
+      hitRun.updatedAt = nowIso;
+      await this.save();
+
+      if (post.convergence === 'all-done' || post.convergence === 'stuck') {
+        await this.settleRun(hitRun);
+      } else {
+        await this.dispatchReadyUnlocked(hitRun.id);
+      }
+      this.runner.changed(hitRun.coordinatorSessionId);
+      return true;
+    });
   }
 
   private async retryTask(runId: string, taskId: string, lastError: string): Promise<void> {
+    await this.withRunLock(runId, () => this.retryTaskUnlocked(runId, taskId, lastError));
+  }
+
+  private async retryTaskUnlocked(runId: string, taskId: string, lastError: string): Promise<void> {
     this.load();
     const run = this.runs.find((r) => r.id === runId);
     const task = run?.tasks.find((t) => t.id === taskId);
@@ -640,12 +719,94 @@ export class OrchestrationDesk {
       }, { fromAutoContinue: true, orchTask: { runId: run.id, taskId: task.id } });
     } catch (e) {
       task.status = 'failed';
+      delete task.queued;
+      delete task.queuedItemId;
       task.error = `Retry failed to start: ${(e as Error)?.message ?? e}`;
       task.updatedAt = new Date().toISOString();
       const post = reconcileDag(run, task.updatedAt);
       run.updatedAt = task.updatedAt;
       await this.save();
-      if (post.convergence === 'all-done' || post.convergence === 'stuck') await this.settleRun(run);
+      if (post.convergence === 'all-done' || post.convergence === 'stuck') {
+        await this.settleRun(run);
+      } else {
+        await this.dispatchReadyUnlocked(run.id);
+      }
+      this.runner.changed(run.coordinatorSessionId);
+    }
+  }
+
+  /**
+   * Reconciles active orchestration runs after a daemon restart: any `dispatched` task whose worker
+   * session is no longer running (and not actively queued / waiting on usage-limit auto-continue) is
+   * retried within its remaining `attempts` budget or marked failed, then the DAG is reconciled and
+   * ready tasks are dispatched or the run is settled.
+   */
+  async recoverAfterRestart(): Promise<void> {
+    this.load();
+    const runningIds = this.runs.filter((r) => r.status === 'running').map((r) => r.id);
+    for (const runId of runningIds) {
+      await this.withRunLock(runId, async () => {
+        const run = this.runs.find((r) => r.id === runId);
+        if (!run || run.status !== 'running') return;
+        const nowIso = new Date().toISOString();
+        const retriesToRun: Array<{ taskId: string; reason: string }> = [];
+
+        for (const task of run.tasks) {
+          if (task.status !== 'dispatched') continue;
+          const childId = task.childSessionId;
+          if (childId && this.runner.isRunning(childId)) continue;
+
+          const child = childId
+            ? await loadStudioSession(this.runner.deps.axHome, childId).catch(() => null)
+            : null;
+          // If the task's queued follow-up is still in the child's queue (being drained by resumeQueues), keep waiting.
+          if (child && task.queued && task.queuedItemId && child.queue?.some((q) => q.id === task.queuedItemId)) {
+            continue;
+          }
+          // If the child is scheduled for automatic usage-limit continuation, keep waiting.
+          if (child?.usageLimit?.autoContinue && child.usageLimit.attempts < child.usageLimit.maxAttempts) {
+            continue;
+          }
+
+          delete task.queued;
+          delete task.queuedItemId;
+          task.attempts += 1;
+          task.updatedAt = nowIso;
+
+          if (task.attempts >= task.maxAttempts) {
+            task.status = 'failed';
+            task.error = `Circuit broken (${task.attempts}/${task.maxAttempts}): Worker interrupted by daemon restart.`;
+          } else if (child && childId) {
+            const reason = 'Worker interrupted by daemon restart.';
+            task.error = reason;
+            retriesToRun.push({ taskId: task.id, reason });
+          } else {
+            // Child session missing: reset to ready so `dispatchReady` spawns a fresh worker.
+            delete task.childSessionId;
+            delete task.reused;
+            task.status = 'ready';
+            task.error = 'Worker session lost during restart; re-dispatching.';
+          }
+        }
+
+        const post = reconcileDag(run, nowIso);
+        run.updatedAt = nowIso;
+        await this.save();
+
+        for (const r of retriesToRun) {
+          await this.retryTaskUnlocked(run.id, r.taskId, r.reason);
+        }
+
+        const afterRetries = reconcileDag(run, new Date().toISOString());
+        if (run.status === 'running') {
+          if (afterRetries.convergence === 'all-done' || afterRetries.convergence === 'stuck') {
+            await this.settleRun(run);
+          } else if (post.convergence === 'active' || afterRetries.convergence === 'active') {
+            await this.dispatchReadyUnlocked(run.id);
+          }
+        }
+        this.runner.changed(run.coordinatorSessionId);
+      });
     }
   }
 
@@ -675,39 +836,43 @@ export class OrchestrationDesk {
   /** Stops all active workers in a coordinator's Run and marks it stopped. */
   async stopRun(coordinatorSessionId: string, runId?: string): Promise<boolean> {
     this.load();
-    const run = runId
+    const candidate = runId
       ? this.runs.find((r) => r.id === runId && r.coordinatorSessionId === coordinatorSessionId)
       : [...this.runs].reverse().find((r) => r.coordinatorSessionId === coordinatorSessionId && r.status === 'running');
-    if (!run || run.status !== 'running') return false;
-    const nowIso = new Date().toISOString();
-    run.status = 'stopped';
-    run.completedAt = nowIso;
-    run.updatedAt = nowIso;
-    for (const t of run.tasks) {
-      if (t.status === 'dispatched' && t.childSessionId) {
-        if (t.queued && t.queuedItemId) {
-          void this.runner.deleteQueued(t.childSessionId, t.queuedItemId).catch(() => undefined);
-        } else {
-          this.runner.stop(t.childSessionId);
+    if (!candidate || candidate.status !== 'running') return false;
+    return this.withRunLock(candidate.id, async () => {
+      const run = this.runs.find((r) => r.id === candidate.id && r.coordinatorSessionId === coordinatorSessionId);
+      if (!run || run.status !== 'running') return false;
+      const nowIso = new Date().toISOString();
+      run.status = 'stopped';
+      run.completedAt = nowIso;
+      run.updatedAt = nowIso;
+      for (const t of run.tasks) {
+        if (t.status === 'dispatched' && t.childSessionId) {
+          if (t.queued && t.queuedItemId) {
+            void this.runner.deleteQueued(t.childSessionId, t.queuedItemId).catch(() => undefined);
+          } else {
+            this.runner.stop(t.childSessionId);
+          }
+        }
+        if (t.status === 'pending' || t.status === 'ready' || t.status === 'dispatched') {
+          t.status = 'blocked';
+          t.error = 'Stopped by owner.';
+          delete t.queued;
+          delete t.queuedItemId;
+          t.updatedAt = nowIso;
         }
       }
-      if (t.status === 'pending' || t.status === 'ready' || t.status === 'dispatched') {
-        t.status = 'blocked';
-        t.error = 'Stopped by owner.';
-        delete t.queued;
-        delete t.queuedItemId;
-        t.updatedAt = nowIso;
-      }
-    }
-    await this.save();
-    // Report the cancellation to the coordinator as a message (no wake) so it has the failure cause on record.
-    await this.runner.message({
-      toSessionId: run.coordinatorSessionId,
-      text: formatAggregationReport(run),
-      from: { sessionId: run.id, title: `오케스트레이션 · ${run.objective}`, host: this.runner.hostId },
-    }).catch(() => undefined);
-    this.runner.changed(coordinatorSessionId);
-    return true;
+      await this.save();
+      // Report the cancellation to the coordinator as a message (no wake) so it has the failure cause on record.
+      await this.runner.message({
+        toSessionId: run.coordinatorSessionId,
+        text: formatAggregationReport(run),
+        from: { sessionId: run.id, title: `오케스트레이션 · ${run.objective}`, host: this.runner.hostId },
+      }).catch(() => undefined);
+      this.runner.changed(coordinatorSessionId);
+      return true;
+    });
   }
 
   // ---- coordinator inspection & steering (strict parent ownership) ----

@@ -1,0 +1,59 @@
+# Self-hosted Cloud Relay & APNs Push stack for Latte (@ax-devstudio/relay-push)
+# Usage:
+#   1. Copy .env.example -> .env and set RELAY_BASE_DOMAIN, RELAY_REGISTRATION_TOKEN (and optional APNs credentials)
+#   2. Copy Caddyfile.example -> Caddyfile and replace relay.example.com with your domain
+#   3. Run: docker compose -f services/relay-push/docker-compose.yml up -d --build
+
+services:
+  relay-push:
+    build:
+      context: ../..
+      dockerfile: services/relay-push/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: "8787"
+      RELAY_TRUST_PROXY: "true"
+      RELAY_TRUSTED_PROXIES: ${RELAY_TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      RELAY_FORCE_HTTPS_PROTO: "true"
+      RELAY_STATE_PATH: /data/machines.json
+    volumes:
+      - relay_data:/data
+      # Optional: mount directory containing Apple APNs .p8 private key
+      # - ./secrets:/secrets:ro
+    expose:
+      - "8787"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/readyz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      relay-push:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  relay_data:
+  caddy_data:
+  caddy_config:

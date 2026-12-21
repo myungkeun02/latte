@@ -16,6 +16,10 @@ import http from 'node:http';
 import { WebSocket, type RawData } from 'ws';
 
 const CHUNK_SIZE_BYTES = 64 * 1024;
+const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
+const LOW_WS_BUFFERED_BYTES = 256 * 1024;
+const DEFAULT_PING_INTERVAL_MS = 25_000;
+const DEFAULT_PONG_TIMEOUT_MS = 10_000;
 const BINARY_FRAME_KIND = {
   REQ_CHUNK: 0x01,
   RES_CHUNK: 0x02,
@@ -237,9 +241,16 @@ export interface RelayTunnelClientOptions {
   preferBinary?: boolean;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
   onStateChange?: (connected: boolean) => void;
   onAuthError?: (statusCode: number) => void;
   onLog?: (line: string) => void;
+}
+
+interface HttpStreamEntry {
+  req: http.ClientRequest;
+  cancel: () => void;
 }
 
 export class RelayTunnelClient {
@@ -248,11 +259,17 @@ export class RelayTunnelClient {
   private connected = false;
   private authRejectedCode?: number;
   private reconnectTimer?: NodeJS.Timeout;
+  private pingTimer?: NodeJS.Timeout;
+  private pongTimer?: NodeJS.Timeout;
+  private drainTimer?: NodeJS.Timeout;
   private reconnectAttempt = 0;
   private readonly localHost: string;
   private readonly preferBinary: boolean;
-  private readonly httpStreams = new Map<string, http.ClientRequest>();
+  private readonly pingIntervalMs: number;
+  private readonly pongTimeoutMs: number;
+  private readonly httpStreams = new Map<string, HttpStreamEntry>();
   private readonly wsStreams = new Map<string, WebSocket>();
+  private readonly pausedResumers = new Set<() => void>();
   private readonly pushPending = new Map<
     string,
     { resolve: (r: RelayPushResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
@@ -261,6 +278,8 @@ export class RelayTunnelClient {
   constructor(private readonly opts: RelayTunnelClientOptions) {
     this.localHost = opts.localHost ?? '127.0.0.1';
     this.preferBinary = opts.preferBinary ?? true;
+    this.pingIntervalMs = opts.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
+    this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
   }
 
   get isConnected(): boolean {
@@ -281,6 +300,8 @@ export class RelayTunnelClient {
   async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
+    this.clearHeartbeat();
+    this.clearDrainTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -333,6 +354,7 @@ export class RelayTunnelClient {
       this.connected = true;
       this.authRejectedCode = undefined;
       this.reconnectAttempt = 0;
+      this.startHeartbeat(ws);
       this.opts.onLog?.(`[relay] connected to ${this.opts.relayUrl} as ${this.opts.machineId}`);
       this.opts.onStateChange?.(true);
     });
@@ -340,7 +362,10 @@ export class RelayTunnelClient {
     ws.on('unexpected-response', (_req, res) => {
       const code = res.statusCode ?? 0;
       res.resume();
-      if (this.ws === ws) this.ws = undefined;
+      if (this.ws === ws) {
+        this.ws = undefined;
+        this.clearHeartbeat();
+      }
       this.connected = false;
       this.opts.onStateChange?.(false);
       if (code === 401 || code === 403) {
@@ -357,13 +382,18 @@ export class RelayTunnelClient {
     });
 
     ws.on('message', (data, isBinary) => {
+      this.clearPongWatchdog();
       const frame = decodeFrame(rawToBuffer(data), isBinary);
       if (!frame) return;
       this.handleFrame(frame);
     });
 
     ws.on('close', (code, reasonBuf) => {
-      if (this.ws === ws) this.ws = undefined;
+      if (this.ws === ws) {
+        this.ws = undefined;
+        this.clearHeartbeat();
+        this.clearDrainTimer();
+      }
       this.connected = false;
       this.cleanupStreams('tunnel_closed');
       this.opts.onStateChange?.(false);
@@ -382,11 +412,96 @@ export class RelayTunnelClient {
     });
   }
 
+  private startHeartbeat(ws: WebSocket): void {
+    this.clearHeartbeat();
+    if (this.pingIntervalMs <= 0) return;
+    this.pingTimer = setInterval(() => {
+      if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+        this.clearHeartbeat();
+        return;
+      }
+      this.sendJson({ type: 'ping', ts: Date.now() });
+      if (!this.pongTimer && this.pongTimeoutMs > 0) {
+        this.pongTimer = setTimeout(() => {
+          this.pongTimer = undefined;
+          if (this.ws === ws && !this.stopped) {
+            this.opts.onLog?.('[relay] pong watchdog timeout; terminating dead tunnel');
+            try {
+              ws.terminate();
+            } catch {
+              /* ignore */
+            }
+          }
+        }, this.pongTimeoutMs);
+        this.pongTimer.unref?.();
+      }
+    }, this.pingIntervalMs);
+    this.pingTimer.unref?.();
+  }
+
+  private clearPongWatchdog(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = undefined;
+    }
+  }
+
+  private clearHeartbeat(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = undefined;
+    }
+    this.clearPongWatchdog();
+  }
+
+  private clearDrainTimer(): void {
+    if (this.drainTimer) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = undefined;
+    }
+    this.pausedResumers.clear();
+  }
+
+  private pauseUntilDrained(pauseFn: () => void, resumeFn: () => void): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) return;
+    try {
+      pauseFn();
+    } catch {
+      return;
+    }
+    this.pausedResumers.add(resumeFn);
+    this.scheduleDrainCheck();
+  }
+
+  private scheduleDrainCheck(): void {
+    if (this.drainTimer || this.pausedResumers.size === 0) return;
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = undefined;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.ws.bufferedAmount <= LOW_WS_BUFFERED_BYTES) {
+        const toResume = [...this.pausedResumers];
+        this.pausedResumers.clear();
+        for (const fn of toResume) {
+          try {
+            fn();
+          } catch {
+            /* ignore */
+          }
+        }
+        return;
+      }
+      this.scheduleDrainCheck();
+    }, 25);
+    this.drainTimer.unref?.();
+  }
+
   private handleAuthRejection(statusCode: number): void {
     if (this.authRejectedCode !== undefined) return;
     this.authRejectedCode = statusCode;
     this.stopped = true;
     this.connected = false;
+    this.clearHeartbeat();
+    this.clearDrainTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -420,27 +535,38 @@ export class RelayTunnelClient {
     }
   }
 
-  private sendResChunk(streamId: string, chunk: Buffer): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  private sendResChunk(streamId: string, chunk: Buffer): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     for (let offset = 0; offset < chunk.length; offset += CHUNK_SIZE_BYTES) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
       const slice = chunk.subarray(offset, Math.min(chunk.length, offset + CHUNK_SIZE_BYTES));
-      if (this.preferBinary) {
-        this.ws.send(encodeBinaryChunkFrame(BINARY_FRAME_KIND.RES_CHUNK, streamId, slice), { binary: true });
-      } else {
-        this.sendJson({ type: 'res_chunk', streamId, data: slice.toString('base64') });
+      try {
+        if (this.preferBinary) {
+          this.ws.send(encodeBinaryChunkFrame(BINARY_FRAME_KIND.RES_CHUNK, streamId, slice), { binary: true });
+        } else {
+          this.sendJson({ type: 'res_chunk', streamId, data: slice.toString('base64') });
+        }
+      } catch {
+        return false;
       }
     }
+    return true;
   }
 
-  private sendWsData(streamId: string, data: Buffer, isBinary: boolean): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    if (this.preferBinary) {
-      this.ws.send(
-        encodeBinaryChunkFrame(BINARY_FRAME_KIND.WS_DATA, streamId, data, isBinary ? WS_DATA_FLAG_BINARY : 0),
-        { binary: true },
-      );
-    } else {
-      this.sendJson({ type: 'ws_data', streamId, data: data.toString('base64'), isBinary });
+  private sendWsData(streamId: string, data: Buffer, isBinary: boolean): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      if (this.preferBinary) {
+        this.ws.send(
+          encodeBinaryChunkFrame(BINARY_FRAME_KIND.WS_DATA, streamId, data, isBinary ? WS_DATA_FLAG_BINARY : 0),
+          { binary: true },
+        );
+      } else {
+        this.sendJson({ type: 'ws_data', streamId, data: data.toString('base64'), isBinary });
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -450,25 +576,26 @@ export class RelayTunnelClient {
         this.sendJson({ type: 'pong', ts: frame.ts });
         return;
       case 'pong':
+        this.clearPongWatchdog();
         return;
       case 'req_open':
         this.openLocalHttp(frame);
         return;
       case 'req_chunk': {
-        const req = this.httpStreams.get(frame.streamId);
-        if (req && !req.destroyed) req.write(frame.data);
+        const entry = this.httpStreams.get(frame.streamId);
+        if (entry && !entry.req.destroyed) entry.req.write(frame.data);
         return;
       }
       case 'req_end': {
-        const req = this.httpStreams.get(frame.streamId);
-        if (req && !req.destroyed) req.end();
+        const entry = this.httpStreams.get(frame.streamId);
+        if (entry && !entry.req.destroyed) entry.req.end();
         return;
       }
       case 'stream_cancel': {
-        const req = this.httpStreams.get(frame.streamId);
-        if (req) {
+        const entry = this.httpStreams.get(frame.streamId);
+        if (entry) {
           this.httpStreams.delete(frame.streamId);
-          req.destroy();
+          entry.cancel();
         }
         const ws = this.wsStreams.get(frame.streamId);
         if (ws) {
@@ -527,6 +654,10 @@ export class RelayTunnelClient {
     headers['x-forwarded-proto'] = 'https';
     headers['host'] = `${this.localHost}:${this.opts.localPort}`;
 
+    let headSent = false;
+    let cancelled = false;
+    let activeRes: http.IncomingMessage | undefined;
+
     const localReq = http.request(
       {
         hostname: this.localHost,
@@ -536,6 +667,11 @@ export class RelayTunnelClient {
         headers,
       },
       (localRes) => {
+        activeRes = localRes;
+        if (cancelled) {
+          localRes.destroy();
+          return;
+        }
         const resHeaders: HeaderMap = {};
         for (const [k, v] of Object.entries(localRes.headers)) {
           if (v === undefined) continue;
@@ -543,6 +679,7 @@ export class RelayTunnelClient {
           if (low === 'connection' || low === 'keep-alive' || low === 'transfer-encoding') continue;
           resHeaders[k] = v;
         }
+        headSent = true;
         this.sendJson({
           type: 'res_head',
           streamId: frame.streamId,
@@ -550,15 +687,30 @@ export class RelayTunnelClient {
           headers: resHeaders,
         });
 
+        const resumeRes = () => {
+          if (!cancelled && !localRes.destroyed) localRes.resume();
+        };
         localRes.on('data', (chunk: Buffer) => {
-          this.sendResChunk(frame.streamId, chunk);
+          if (cancelled) return;
+          const ok = this.sendResChunk(frame.streamId, chunk);
+          if (!ok) {
+            cancelled = true;
+            this.httpStreams.delete(frame.streamId);
+            localRes.destroy();
+            return;
+          }
+          this.pauseUntilDrained(() => localRes.pause(), resumeRes);
         });
         localRes.on('end', () => {
+          this.pausedResumers.delete(resumeRes);
           this.httpStreams.delete(frame.streamId);
+          if (cancelled) return;
           this.sendJson({ type: 'res_end', streamId: frame.streamId });
         });
         localRes.on('error', () => {
+          this.pausedResumers.delete(resumeRes);
           this.httpStreams.delete(frame.streamId);
+          if (cancelled) return;
           this.sendJson({ type: 'stream_cancel', streamId: frame.streamId, reason: 'local_response_error' });
         });
       },
@@ -566,6 +718,12 @@ export class RelayTunnelClient {
 
     localReq.on('error', () => {
       this.httpStreams.delete(frame.streamId);
+      if (cancelled) return;
+      if (headSent) {
+        this.sendJson({ type: 'stream_cancel', streamId: frame.streamId, reason: 'local_request_error' });
+        return;
+      }
+      headSent = true;
       this.sendJson({
         type: 'res_head',
         streamId: frame.streamId,
@@ -576,7 +734,22 @@ export class RelayTunnelClient {
       this.sendJson({ type: 'res_end', streamId: frame.streamId });
     });
 
-    this.httpStreams.set(frame.streamId, localReq);
+    this.httpStreams.set(frame.streamId, {
+      req: localReq,
+      cancel: () => {
+        cancelled = true;
+        try {
+          activeRes?.destroy();
+        } catch {
+          /* ignore */
+        }
+        try {
+          localReq.destroy();
+        } catch {
+          /* ignore */
+        }
+      },
+    });
   }
 
   private openLocalWs(frame: Extract<DecodedFrame, { type: 'ws_open' }>): void {
@@ -630,12 +803,23 @@ export class RelayTunnelClient {
       });
     });
 
+    const rawSock = () =>
+      (localWs as unknown as { _socket?: { pause?: () => void; resume?: () => void } })._socket;
+    const resumeLocalWs = () => {
+      if (!closed) rawSock()?.resume?.();
+    };
     localWs.on('message', (data, isBinary) => {
       if (closed) return;
-      this.sendWsData(frame.streamId, rawToBuffer(data), isBinary);
+      const ok = this.sendWsData(frame.streamId, rawToBuffer(data), isBinary);
+      if (!ok) {
+        emitWsClose({ code: 1011, reason: 'tunnel_write_failed' });
+        return;
+      }
+      this.pauseUntilDrained(() => rawSock()?.pause?.(), resumeLocalWs);
     });
 
     localWs.on('close', (code, reasonBuf) => {
+      this.pausedResumers.delete(resumeLocalWs);
       emitWsClose({
         code,
         reason: reasonBuf?.toString('utf8') || '',
@@ -643,6 +827,7 @@ export class RelayTunnelClient {
     });
 
     localWs.on('error', (err) => {
+      this.pausedResumers.delete(resumeLocalWs);
       emitWsClose({
         code: 1011,
         reason: err.message.slice(0, 120),
@@ -651,12 +836,8 @@ export class RelayTunnelClient {
   }
 
   private cleanupStreams(reason: string): void {
-    for (const req of this.httpStreams.values()) {
-      try {
-        req.destroy();
-      } catch {
-        /* ignore */
-      }
+    for (const entry of this.httpStreams.values()) {
+      entry.cancel();
     }
     this.httpStreams.clear();
     for (const ws of this.wsStreams.values()) {

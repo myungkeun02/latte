@@ -287,6 +287,19 @@ export async function bootSimulator(
         return { ok: false, udid: targetUdid, error: msg.slice(0, 300) };
       }
     }
+    if (!alreadyBooted) {
+      try {
+        await run('xcrun', ['simctl', 'bootstatus', targetUdid, '-b'], {
+          timeout: opts.timeoutMs ?? 30_000,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+      } catch (err) {
+        if (isUnavailableError(err)) {
+          return { ok: false, udid: targetUdid, error: UNAVAILABLE_MSG };
+        }
+        return { ok: false, udid: targetUdid, error: `Simulator did not finish booting: ${extractExecError(err).slice(0, 260)}` };
+      }
+    }
   }
 
   let openedApp = false;

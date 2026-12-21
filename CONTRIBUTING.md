@@ -1,6 +1,11 @@
-# Contributing to AX DevStudio
+# Contributing to Latte
 
-Thank you for your interest in contributing to **AX DevStudio**!
+Thank you for your interest in contributing to **Latte** (monorepo packages `@ax-devstudio/*`)!
+
+## Prerequisites
+
+- **Node.js >= 22.13** (Node 24 LTS recommended for unflagged `node:sqlite`) and **pnpm**
+- For Apple native apps (`apple/`): **macOS 26.1+**, **Xcode 26+**, and [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
 
 ## Development Workflow
 

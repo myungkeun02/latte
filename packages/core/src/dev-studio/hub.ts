@@ -642,6 +642,15 @@ export class DevHub {
     this.offBrowserLive = undefined;
   }
 
+  /** Gracefully stops pollers and closes local/remote backends (flushes journal & usage ledger, closes agent pools & brokers). */
+  async close(): Promise<void> {
+    this.stopPollers();
+    await Promise.all([
+      this.o.local.close?.().catch(() => undefined),
+      ...[...this.nodes.values()].map((n) => n.backend.close?.().catch(() => undefined)),
+    ]);
+  }
+
   private emitPersistedRateLimit(host: HostId, r: DevRateLimitReading): void {
     if (!this.o.onRateLimit) return;
     // Persist only remote Codex readings from hub: local service already persists its own readings via its

@@ -73,6 +73,11 @@ export function estimateUsd(
   return Math.round(usd * 1_000_000) / 1_000_000;
 }
 
+/** Converts a positive USD amount to KRW rounded to 2 decimals consistently across rollups and runners. */
+export function usdToKrw(usd: number): number {
+  return Number.isFinite(usd) && usd > 0 ? Math.round(usd * KRW_PER_USD * 100) / 100 : 0;
+}
+
 export function estimateKrw(
   vendor: Vendor | string,
   model: string | null | undefined,
@@ -83,7 +88,7 @@ export function estimateKrw(
   opts: { uncachedInput?: boolean } = {},
 ): number {
   const usd = estimateUsd(vendor, model, tokensIn, tokensOut, cacheReadTokens, cacheWriteTokens, opts);
-  return Math.round(usd * KRW_PER_USD * 100) / 100;
+  return usdToKrw(usd);
 }
 
 export function callEstimateKrw(

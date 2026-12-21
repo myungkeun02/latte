@@ -21,7 +21,13 @@ import {
   READ_ONLY_DEV_TOOLS,
   REWRITE_SYSTEM_PROMPT,
 } from './ask-policy.js';
-import { extractJsonFromText, type DevStudioBridge, type LlmExecutor } from './bridge.js';
+import {
+  extractJsonFromText,
+  type DevStudioBridge,
+  type LlmExecutor,
+  type LlmImageRef,
+  type LlmVendor,
+} from './bridge.js';
 import { buildReplyEvents, RichReplySchema, type RichReply } from './choreography.js';
 import type { DevWorkTracker } from './dev-work.js';
 import { detectModelDirective, formatDirectivePrompt, type ModelDirective } from './directive.js';
@@ -165,6 +171,13 @@ export interface AnswerCardResult {
   remembered?: boolean;
 }
 
+export interface ResolvedAttachmentData {
+  bytes: Buffer;
+  contentType: string;
+  name: string;
+  filePath?: string;
+}
+
 export interface ChiefEngineOptions {
   bridge: DevStudioBridge;
   llm: LlmExecutor;
@@ -172,7 +185,34 @@ export interface ChiefEngineOptions {
   works: DevWorkTracker;
   now?: () => Date;
   maxToolRounds?: number;
-  disabledVendors?: Partial<Record<'claude' | 'codex' | 'gemini' | 'agy' | 'deepseek' | 'openai-compat', string>>;
+  disabledVendors?: Partial<Record<LlmVendor, string>>;
+  resolveAttachment?: (att: MessageAttachment) => Promise<ResolvedAttachmentData | undefined>;
+}
+
+const MAX_SCRATCHPAD_ENTRY_CHARS = 10_240;
+const MAX_TEXT_ATTACHMENT_CHARS = 4_000;
+const MAX_TOTAL_ATTACHMENT_CHARS = 12_000;
+const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|log|md|markdown|json|ya?ml|toml|csv|tsv|xml|html?|css|scss|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|swift|java|kt|c|h|cpp|hpp|sh|zsh|bash|sql|diff|patch|ini|conf)$/i;
+
+function serializeForScratchpad(value: unknown, maxChars = MAX_SCRATCHPAD_ENTRY_CHARS): string {
+  const redacted = redactSecrets(JSON.stringify(value));
+  if (redacted.length <= maxChars) return redacted;
+  return `${redacted.slice(0, maxChars)}… [truncated ${redacted.length - maxChars} chars]`;
+}
+
+function isTextAttachment(att: MessageAttachment, contentType: string): boolean {
+  const mime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (mime.startsWith('text/')) return true;
+  if (mime === 'application/json' || mime === 'application/xml' || mime === 'application/x-yaml') return true;
+  return TEXT_ATTACHMENT_EXT_RE.test(att.name);
+}
+
+function looksBinary(buf: Buffer): boolean {
+  const len = Math.min(buf.length, 4096);
+  for (let i = 0; i < len; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
 }
 
 const BASE_SYSTEM_PROMPT = `
@@ -383,6 +423,9 @@ export class ChiefEngine {
   private readonly nowFn: () => Date;
   private readonly maxToolRounds: number;
   private readonly disabledVendors?: ChiefEngineOptions['disabledVendors'];
+  private readonly resolveAttachment?: ChiefEngineOptions['resolveAttachment'];
+  private readonly channelQueues = new Map<string, Promise<unknown>>();
+  private readonly activeAborts = new Map<string, AbortController>();
 
   constructor(opts: ChiefEngineOptions) {
     this.bridge = opts.bridge;
@@ -392,21 +435,41 @@ export class ChiefEngine {
     this.nowFn = opts.now ?? (() => new Date());
     this.maxToolRounds = opts.maxToolRounds ?? 4;
     this.disabledVendors = opts.disabledVendors;
+    this.resolveAttachment = opts.resolveAttachment;
   }
 
-  async handleMessage(input: IncomingMessageInput): Promise<HandleMessageResult> {
-    if (input.clientId) {
-      const existing = this.store.findByClientId(input.clientId);
-      if (existing && existing.type === 'message') {
-        return {
-          ownerEvent: existing,
-          assistantEvents: [],
-          duplicate: true,
-          toolResults: [],
-        };
+  abortChannel(channel = ''): void {
+    const ac = this.activeAborts.get(channel);
+    if (ac) ac.abort();
+  }
+
+  stop(): void {
+    for (const ac of this.activeAborts.values()) {
+      try {
+        ac.abort();
+      } catch {
+        /* ignore */
       }
     }
+    this.activeAborts.clear();
+  }
 
+  handleMessage(input: IncomingMessageInput): Promise<HandleMessageResult> {
+    const channelKey = input.channel ?? '';
+    const prev = this.channelQueues.get(channelKey) ?? Promise.resolve();
+    const run = prev
+      .catch(() => undefined)
+      .then(() => this.runSerializedTurn(input, channelKey));
+    this.channelQueues.set(channelKey, run);
+    void run.finally(() => {
+      if (this.channelQueues.get(channelKey) === run) {
+        this.channelQueues.delete(channelKey);
+      }
+    });
+    return run;
+  }
+
+  private async runSerializedTurn(input: IncomingMessageInput, channelKey: string): Promise<HandleMessageResult> {
     const rawText = (input.text ?? input.nextAction ?? input.choice ?? '').trim();
     const attachments = input.attachments?.length ? input.attachments.slice(0, 12) : undefined;
     if (!rawText && !attachments?.length) {
@@ -425,8 +488,8 @@ export class ChiefEngine {
       }
     }
 
-    const previousUserMsg = this.findLastOwnerText();
-    const ownerEvent = this.store.appendEvent({
+    const previousUserMsg = this.findLastOwnerText(input.channel);
+    const appended = this.store.appendEventIdempotent({
       type: 'message',
       role: 'owner',
       text: redactSecrets(rawText),
@@ -435,19 +498,61 @@ export class ChiefEngine {
       channel: input.channel,
       clientId: input.clientId,
       replyTo: replyRef,
-    }) as MessageEvent;
+    });
+    if (appended.duplicate && appended.event.type === 'message') {
+      return {
+        ownerEvent: appended.event,
+        assistantEvents: [],
+        duplicate: true,
+        toolResults: [],
+      };
+    }
+    const ownerEvent = appended.event as MessageEvent;
 
-    const attachmentContext = attachments?.length
-      ? attachments
-          .map((a) => `- [${a.kind === 'image' ? 'image' : 'file'}] ${a.name} (${a.contentType}${a.size ? `, ${a.size} bytes` : ''})`)
-          .join('\n')
-      : '';
-    const effectiveInput = [
-      rawText || 'Attached file(s) for review.',
-      attachmentContext ? `\n[Attached files]\n${attachmentContext}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const attachmentLines: string[] = [];
+    const imageRefs: LlmImageRef[] = [];
+    let remainingExcerptChars = MAX_TOTAL_ATTACHMENT_CHARS;
+    if (attachments?.length) {
+      for (const a of attachments) {
+        attachmentLines.push(
+          `- [${a.kind === 'image' ? 'image' : 'file'}] ${a.name} (${a.contentType}${a.size ? `, ${a.size} bytes` : ''})`,
+        );
+        const resolved = this.resolveAttachment
+          ? await this.resolveAttachment(a).catch(() => undefined)
+          : undefined;
+        if (a.kind === 'image') {
+          imageRefs.push({
+            ...(resolved?.filePath ? { path: resolved.filePath } : {}),
+            url: a.url,
+            name: a.name,
+            contentType: a.contentType,
+          });
+        } else if (
+          resolved &&
+          remainingExcerptChars > 0 &&
+          isTextAttachment(a, resolved.contentType) &&
+          !looksBinary(resolved.bytes)
+        ) {
+          const decoded = redactSecrets(resolved.bytes.toString('utf8')).trim();
+          if (decoded) {
+            const cap = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remainingExcerptChars);
+            const excerpt = decoded.length > cap ? `${decoded.slice(0, cap)}\n… [truncated]` : decoded;
+            remainingExcerptChars -= excerpt.length;
+            attachmentLines.push(`<attachment name="${a.name}">\n${excerpt}\n</attachment>`);
+          }
+        }
+      }
+    }
+    const attachmentContext = attachmentLines.join('\n');
+    const safeRawText = redactSecrets(rawText);
+    const effectiveInput = redactSecrets(
+      [
+        safeRawText || 'Attached file(s) for review.',
+        attachmentContext ? `\n[Attached files]\n${attachmentContext}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
 
     const directive = detectModelDirective(rawText, { disabledVendors: this.disabledVendors });
     const toolCtx: ToolExecutionContext = {
@@ -465,60 +570,99 @@ export class ChiefEngine {
     let usedModelLabel = directive && !directive.unsupported ? directive.label : undefined;
 
     const systemPrompt = await this.buildSystemPrompt(effectiveInput, directive, previousUserMsg);
-    const historyBlock = this.buildHistoryBlock();
+    const historyBlock = this.buildHistoryBlock(input.channel);
     const scratchpad: string[] = [];
 
-    for (let round = 0; round <= this.maxToolRounds; round++) {
-      const prompt = this.buildRoundPrompt(effectiveInput, historyBlock, scratchpad, round === this.maxToolRounds);
-      const llmRes = await this.llm.complete({
-        system: systemPrompt,
-        prompt,
-        vendor: directive && !directive.unsupported ? directive.vendor : undefined,
-        model: directive && !directive.unsupported ? directive.model : undefined,
-        jsonSchema: PLANNER_JSON_SCHEMA,
-      });
-      if (!usedModelLabel && llmRes.model) {
-        usedModelLabel = llmRes.model;
-      }
-
-      const plan = parsePlannerResponse(llmRes.text, llmRes.json);
-
-      // Execute any requested tool calls (unless we hit the final synthesis round)
-      if (plan.tool_calls.length > 0 && round < this.maxToolRounds) {
-        for (const call of plan.tool_calls) {
-          const res = await executeDevTool(call.tool, call.args ?? {}, toolCtx);
-          allToolResults.push(res);
-          if (READ_ONLY_DEV_TOOLS.has(call.tool) && res.ok) readToolsRan++;
-          scratchpad.push(
-            `[Tool ${call.tool}] args=${JSON.stringify(call.args ?? {})}\nresult=${JSON.stringify(res)}`,
-          );
+    const ac = new AbortController();
+    this.activeAborts.set(channelKey, ac);
+    try {
+      for (let round = 0; round <= this.maxToolRounds; round++) {
+        if (ac.signal.aborted) {
+          throw new Error('Turn aborted');
         }
-        continue;
-      }
-
-      // Enforce Act-First / Anti-Menu Policy before finalizing
-      const policy = decideAsk(
-        rawText,
-        { reply: plan.rich?.summary ?? plan.reply, question: plan.question, tool_calls: plan.tool_calls },
-        readToolsRan,
-      );
-
-      if (policy.rewrite && round < this.maxToolRounds) {
-        // Automatically execute suggested read-only tools so the rewrite has concrete workspace data
-        for (const suggested of policy.suggestedReadTools) {
-          const res = await executeDevTool(suggested, {}, toolCtx);
-          allToolResults.push(res);
-          if (res.ok) readToolsRan++;
-          scratchpad.push(`[Auto-Inspect ${suggested}]\nresult=${JSON.stringify(res)}`);
+        const prompt = this.buildRoundPrompt(effectiveInput, historyBlock, scratchpad, round === this.maxToolRounds);
+        const llmRes = await this.llm.complete({
+          system: systemPrompt,
+          prompt,
+          vendor: directive && !directive.unsupported ? directive.vendor : undefined,
+          model: directive && !directive.unsupported ? directive.model : undefined,
+          jsonSchema: PLANNER_JSON_SCHEMA,
+          ...(imageRefs.length ? { images: imageRefs } : {}),
+          signal: ac.signal,
+        });
+        if (!usedModelLabel && llmRes.model) {
+          usedModelLabel = llmRes.model;
         }
-        scratchpad.push(
-          `${REWRITE_SYSTEM_PROMPT}\n<draft_reply>\n${plan.rich?.summary ?? plan.reply}\n</draft_reply>`,
+
+        const plan = parsePlannerResponse(llmRes.text, llmRes.json);
+
+        // Execute any requested tool calls (parallelizing consecutive read-only dev tools)
+        if (plan.tool_calls.length > 0 && round < this.maxToolRounds) {
+          let i = 0;
+          while (i < plan.tool_calls.length) {
+            const cur = plan.tool_calls[i]!;
+            if (READ_ONLY_DEV_TOOLS.has(cur.tool)) {
+              const batch: typeof plan.tool_calls = [];
+              while (i < plan.tool_calls.length && READ_ONLY_DEV_TOOLS.has(plan.tool_calls[i]!.tool)) {
+                batch.push(plan.tool_calls[i]!);
+                i++;
+              }
+              const results = await Promise.all(
+                batch.map((call) => executeDevTool(call.tool, call.args ?? {}, toolCtx)),
+              );
+              for (let j = 0; j < batch.length; j++) {
+                const call = batch[j]!;
+                const res = results[j]!;
+                allToolResults.push(res);
+                if (res.ok) readToolsRan++;
+                scratchpad.push(
+                  `[Tool ${call.tool}] args=${serializeForScratchpad(call.args ?? {}, 2048)}\nresult=${serializeForScratchpad(res)}`,
+                );
+              }
+            } else {
+              const res = await executeDevTool(cur.tool, cur.args ?? {}, toolCtx);
+              allToolResults.push(res);
+              scratchpad.push(
+                `[Tool ${cur.tool}] args=${serializeForScratchpad(cur.args ?? {}, 2048)}\nresult=${serializeForScratchpad(res)}`,
+              );
+              i++;
+            }
+          }
+          continue;
+        }
+
+        // Enforce Act-First / Anti-Menu Policy before finalizing
+        const policy = decideAsk(
+          safeRawText,
+          { reply: plan.rich?.summary ?? plan.reply, question: plan.question, tool_calls: plan.tool_calls },
+          readToolsRan,
         );
-        continue;
-      }
 
-      finalPlan = plan;
-      break;
+        if (policy.rewrite && round < this.maxToolRounds) {
+          // Automatically execute suggested read-only tools in parallel so the rewrite has concrete workspace data
+          const results = await Promise.all(
+            policy.suggestedReadTools.map((suggested) => executeDevTool(suggested, {}, toolCtx)),
+          );
+          for (let j = 0; j < policy.suggestedReadTools.length; j++) {
+            const suggested = policy.suggestedReadTools[j]!;
+            const res = results[j]!;
+            allToolResults.push(res);
+            if (res.ok) readToolsRan++;
+            scratchpad.push(`[Auto-Inspect ${suggested}]\nresult=${serializeForScratchpad(res)}`);
+          }
+          scratchpad.push(
+            `${REWRITE_SYSTEM_PROMPT}\n<draft_reply>\n${redactSecrets(plan.rich?.summary ?? plan.reply)}\n</draft_reply>`,
+          );
+          continue;
+        }
+
+        finalPlan = plan;
+        break;
+      }
+    } finally {
+      if (this.activeAborts.get(channelKey) === ac) {
+        this.activeAborts.delete(channelKey);
+      }
     }
 
     const plan = finalPlan ?? { tool_calls: [], reply: 'Checked current state.', next_actions: [] };
@@ -597,7 +741,7 @@ export class ChiefEngine {
       }
     } else if ('option' in body) {
       const opt = card.options?.find((o) => o.id === body.option);
-      answerLabel = opt?.label ?? body.option;
+      answerLabel = redactSecrets(opt?.label ?? body.option);
       if (body.option === 'merge' && card.prUrl) {
         state = 'approved';
         await this.bridge.runAction('pr.merge', {
@@ -623,16 +767,18 @@ export class ChiefEngine {
       }
     } else if ('select' in body) {
       state = 'approved';
-      answerLabel = body.select.values.join(', ');
+      answerLabel = redactSecrets(body.select.values.map((v) => redactSecrets(v)).join(', '));
       if (card.devSession) {
         await this.works.steerWork(card.devSession, `Developer selected: ${answerLabel}`);
       }
       reply = `Saved selection: ${answerLabel}.`;
     } else if ('form' in body) {
       state = 'approved';
-      answerLabel = Object.entries(body.form.fields)
-        .map(([k, v]) => `${k}=${v}`)
-        .join('; ');
+      answerLabel = redactSecrets(
+        Object.entries(body.form.fields)
+          .map(([k, v]) => `${k}=${redactSecrets(v)}`)
+          .join('; '),
+      );
       if (card.devSession) {
         await this.works.steerWork(card.devSession, `Developer submitted form: ${answerLabel}`);
       }
@@ -689,6 +835,7 @@ export class ChiefEngine {
     if (plan.rich) {
       rich = {
         ...plan.rich,
+        ...(plan.rich.followup ? { followup: oneQuestion(plan.rich.followup) } : {}),
         choices: plan.rich.choices?.length ? plan.rich.choices : toolCtx.emittedChoices,
         nextActions: plan.rich.nextActions?.length ? plan.rich.nextActions : plan.next_actions,
       };
@@ -776,11 +923,9 @@ export class ChiefEngine {
     return parts.join('\n');
   }
 
-  private buildHistoryBlock(): string {
-    const events = this.store.listEvents({ limit: 24 });
-    const raw = events
-      .filter((e): e is MessageEvent => e.type === 'message')
-      .map((e) => ({ role: e.role, text: e.text, proactive: e.proactive }));
+  private buildHistoryBlock(channel?: string): string {
+    const messages = this.store.listMessageEvents({ limit: 24, channel });
+    const raw = messages.map((e) => ({ role: e.role, text: e.text, proactive: e.proactive }));
     const compacted = compactHistory(raw, 2).slice(-12);
     if (!compacted.length) return '';
     return compacted
@@ -810,12 +955,8 @@ export class ChiefEngine {
     return parts.join('\n\n');
   }
 
-  private findLastOwnerText(): string | null {
-    const events = this.store.listEvents({ limit: 20 });
-    for (let i = events.length - 1; i >= 0; i--) {
-      const ev = events[i]!;
-      if (ev.type === 'message' && ev.role === 'owner') return ev.text;
-    }
-    return null;
+  private findLastOwnerText(channel?: string): string | null {
+    const msgs = this.store.listMessageEvents({ limit: 1, role: 'owner', channel });
+    return msgs[0]?.text ?? null;
   }
 }

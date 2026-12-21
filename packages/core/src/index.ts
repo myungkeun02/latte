@@ -6,6 +6,7 @@
 export * from './dev-studio/types.js';
 export {
   MODEL_CATALOG_TTL_MS,
+  MODEL_CATALOG_NEGATIVE_TTL_MS,
   DEFAULT_MODEL_PROBE_TIMEOUT_MS,
   formatModelDisplayName,
   parseAgyModelsOutput,
@@ -40,7 +41,6 @@ export {
   type HubNode,
   type ListQuery,
 } from './dev-studio/hub.js';
-export { RemoteDevBackend } from './dev-studio/remote.js';
 export {
   DEVNODE_PORT,
   isLoopbackOrTailnet,
@@ -61,6 +61,7 @@ export {
   recommendOrchestrationTeam,
   crossFamilyReviewerFor,
   defaultCoordinatorBlock,
+  type RecommendOrchestrationRolesOpts,
 } from './dev-studio/harness.js';
 export {
   isValidSimulatorTarget,
@@ -87,6 +88,7 @@ export {
   DEFAULT_AGY_IMAGE_DRIVER_MODEL,
   FALLBACK_IMAGE_MODELS,
   VALID_ASPECT_RATIOS,
+  VALID_IMAGE_EXTENSIONS,
   detectAgyImageBin,
   resolveConfinedImagePath,
   resolveImageApiKey,
@@ -100,6 +102,7 @@ export {
 } from './dev-studio/image-gen.js';
 export {
   validateBrowserQaUrl,
+  validateCssSelector,
   detectBrowserEngines,
   extractHtmlTitle,
   checkDomSelector,
@@ -302,22 +305,26 @@ export {
   type SshKeyRemoveResult,
 } from './dev-studio/ssh-keys.js';
 export {
-  DEVNODE_API_FALLBACK_REASON,
-  DEVNODE_BROWSER_SHOW_PATH,
-  DEVNODE_CHILD_REPORT_PATH,
-  DEVNODE_CLEANUP_CHILDREN_PATH,
-  DEVNODE_WAIT_FOR_CI_PATH,
   HubApiUnreachableError,
   isHubUnreachableError,
-  validateHubCallbackUrl,
-  createDevNodeTokenAuth,
-  createHubApiCaller,
   type DevApiCaller,
   type DevApiChatMessage,
   type DevApiChatRequest,
   type DevApiReviewRequest,
-  type DevNodeAuth,
 } from './dev-studio/hub-api-proxy.js';
+export {
+  WORKTREE_CONFIG_FILE,
+  worktreeConfigHash,
+  isWorktreeConfigTrusted,
+  trustWorktreeConfig,
+  safeRelativePath,
+  parseSafeSetupCommand,
+  loadWorktreeSetupConfig,
+  applyWorktreeSetup,
+  type WorktreeSetupConfig,
+  type WorktreeSetupResult,
+  type SetupCommandRunner,
+} from './dev-studio/worktree-setup.js';
 
 // Agents & policy
 export {
@@ -337,6 +344,8 @@ export {
   SIMULATOR_TOOLS,
   BROWSER_QA_TOOL,
   AX_TOOLS,
+  type SubsessionImageBlock,
+  type SubsessionToolResult,
 } from './dev-studio/agents/subsession-broker.js';
 export {
   autoVerdict,
@@ -367,6 +376,7 @@ export {
   pricePerMTok,
   isUncachedInputVendor,
   estimateUsd,
+  usdToKrw,
   estimateKrw,
   callEstimateKrw,
 } from './llm/price.js';

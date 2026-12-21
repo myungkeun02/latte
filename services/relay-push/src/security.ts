@@ -9,38 +9,64 @@ export interface RateLimitResult {
   retryAfterSec: number;
 }
 
+export const DEFAULT_LIMITER_MAX_KEYS = 50_000;
+
+interface TokenBucketEntry {
+  tokens: number;
+  lastRefillMs: number;
+}
+
 /**
- * In-memory sliding window rate limiter keyed by client IP or machineId.
+ * O(1) fixed-memory token-bucket rate limiter keyed by client IP or machineId,
+ * bounded to `maxKeys` (default 50,000) to prevent unbounded memory growth under DDoS.
  */
 export class SlidingWindowLimiter {
-  private readonly buckets = new Map<string, number[]>();
+  private readonly buckets = new Map<string, TokenBucketEntry>();
   private readonly maxRequests: number;
   private readonly windowMs: number;
   private readonly now: () => number;
+  private readonly maxKeys: number;
 
-  constructor(maxRequests: number, windowMs: number, now: () => number = () => Date.now()) {
-    this.maxRequests = maxRequests;
-    this.windowMs = windowMs;
+  constructor(
+    maxRequests: number,
+    windowMs: number,
+    now: () => number = () => Date.now(),
+    maxKeys: number = DEFAULT_LIMITER_MAX_KEYS,
+  ) {
+    this.maxRequests = Math.max(1, maxRequests);
+    this.windowMs = Math.max(1, windowMs);
     this.now = now;
+    this.maxKeys = Math.max(1, maxKeys);
   }
 
   consume(key: string): RateLimitResult {
     const t = this.now();
-    const cutoff = t - this.windowMs;
-    let timestamps = this.buckets.get(key);
-    if (!timestamps) {
-      timestamps = [];
-      this.buckets.set(key, timestamps);
+    const refillRatePerMs = this.maxRequests / this.windowMs;
+    let entry = this.buckets.get(key);
+
+    if (entry) {
+      const elapsed = Math.max(0, t - entry.lastRefillMs);
+      if (elapsed > 0) {
+        entry.tokens = Math.min(this.maxRequests, entry.tokens + elapsed * refillRatePerMs);
+        entry.lastRefillMs = t;
+      }
+      // Refresh LRU insertion order in O(1)
+      this.buckets.delete(key);
+      this.buckets.set(key, entry);
+    } else {
+      if (this.buckets.size >= this.maxKeys) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.buckets.delete(oldestKey);
+        }
+      }
+      entry = { tokens: this.maxRequests, lastRefillMs: t };
+      this.buckets.set(key, entry);
     }
 
-    // Drop expired entries from front
-    while (timestamps.length > 0 && (timestamps[0] ?? 0) <= cutoff) {
-      timestamps.shift();
-    }
-
-    if (timestamps.length >= this.maxRequests) {
-      const oldest = timestamps[0] ?? t;
-      const retryAfterMs = Math.max(1_000, oldest + this.windowMs - t);
+    if (entry.tokens < 1) {
+      const deficit = 1 - entry.tokens;
+      const retryAfterMs = Math.max(1_000, Math.ceil(deficit / refillRatePerMs));
       return {
         allowed: false,
         remaining: 0,
@@ -48,21 +74,22 @@ export class SlidingWindowLimiter {
       };
     }
 
-    timestamps.push(t);
+    entry.tokens -= 1;
     return {
       allowed: true,
-      remaining: Math.max(0, this.maxRequests - timestamps.length),
+      remaining: Math.max(0, Math.floor(entry.tokens)),
       retryAfterSec: 0,
     };
   }
 
+  size(): number {
+    return this.buckets.size;
+  }
+
   prune(): void {
-    const cutoff = this.now() - this.windowMs;
-    for (const [key, timestamps] of this.buckets) {
-      while (timestamps.length > 0 && (timestamps[0] ?? 0) <= cutoff) {
-        timestamps.shift();
-      }
-      if (timestamps.length === 0) {
+    const t = this.now();
+    for (const [key, entry] of this.buckets) {
+      if (t - entry.lastRefillMs >= this.windowMs) {
         this.buckets.delete(key);
       }
     }
@@ -137,6 +164,13 @@ export class PairingGuard {
       const consecutiveFailures = (existing && existing.lockedUntilMs <= t ? existing.consecutiveFailures : 0) + 1;
       const lockedUntilMs =
         consecutiveFailures >= this.lockoutThreshold ? t + this.lockoutDurationMs : 0;
+      if (!existing && this.failures.size >= DEFAULT_LIMITER_MAX_KEYS) {
+        const oldestKey = this.failures.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.failures.delete(oldestKey);
+        }
+      }
+      this.failures.delete(ip);
       this.failures.set(ip, {
         consecutiveFailures: lockedUntilMs > 0 ? 0 : consecutiveFailures,
         lockedUntilMs,

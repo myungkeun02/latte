@@ -15,6 +15,7 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { DevProjectInfo, DevStudioBridge } from './bridge.js';
@@ -88,11 +89,18 @@ const DevSessionsSchema = z.object({
   limit: z.number().int().min(1).max(100).optional(),
 });
 
-const DevAttentionSchema = z.object({
-  action: z.enum(['list', 'resolve', 'snooze']).optional().default('list'),
-  attentionId: z.string().optional(),
-  decision: z.string().optional(),
-  snoozeMinutes: z.number().int().min(5).max(1440).optional(),
+const DevAttentionListSchema = z.object({
+  action: z.enum(['list']).optional().default('list'),
+});
+
+const DevAttentionResolveSchema = z.object({
+  attentionId: z.string().min(1),
+  decision: z.string().optional().default('approve'),
+});
+
+const DevAttentionSnoozeSchema = z.object({
+  attentionId: z.string().min(1),
+  snoozeMinutes: z.number().int().min(5).max(1440).optional().default(30),
 });
 
 const DevPrsSchema = z.object({
@@ -176,10 +184,42 @@ async function resolveRegisteredRepo(
   );
 }
 
-/** Confines `relPath` strictly inside `repoRoot` (blocks absolute paths & `..` traversal). */
+const SECRET_BASENAME_RE = [
+  /^\.env(?:\..+)?$/i,
+  /\.(?:pem|p8|key|p12|pfx)$/i,
+  /^id_rsa(?:\..*)?$/i,
+  /^id_ed25519(?:\..*)?$/i,
+  /^\.netrc$/i,
+  /^\.npmrc$/i,
+  /^credentials\.json$/i,
+];
+
+const SECRET_DIR_SEGMENTS = new Set(['.aws', '.ssh', '.gnupg', '.ax-devstudio', '.claude']);
+
+export function isBlockedSecretFilePath(candidate: string): boolean {
+  const normalized = candidate.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized) return false;
+  const segments = normalized.split('/').filter(Boolean).map((s) => s.toLowerCase());
+  const base = segments.at(-1) ?? '';
+  for (const re of SECRET_BASENAME_RE) {
+    if (re.test(base)) return true;
+  }
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const next = segments[i + 1];
+    if (SECRET_DIR_SEGMENTS.has(seg)) return true;
+    if (seg === '.git' && next === 'config') return true;
+    if (seg === '.codex' && next === 'auth.json') return true;
+    if (seg === '.docker' && next === 'config.json') return true;
+    if (seg === '.kube' && next === 'config') return true;
+  }
+  return false;
+}
+
+/** Confines `relPath` strictly inside `repoRoot` (blocks absolute paths, `..` traversal, and secret paths). */
 export function assertSafeRepoRelPath(repoRoot: string, relPath: string): string {
   const trimmed = relPath.trim();
-  if (!trimmed || path.isAbsolute(trimmed)) {
+  if (!trimmed || trimmed.includes('\0') || path.isAbsolute(trimmed)) {
     throw new Error(`Invalid relative file path "${relPath}": must be relative to the project repo.`);
   }
   const root = path.resolve(repoRoot);
@@ -187,7 +227,40 @@ export function assertSafeRepoRelPath(repoRoot: string, relPath: string): string
   if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
     throw new Error(`Path traversal blocked: "${relPath}" escapes repository root.`);
   }
-  return path.relative(root, target);
+  const rel = path.relative(root, target);
+  if (isBlockedSecretFilePath(rel)) {
+    throw new Error(`Blocked sensitive file path: "${relPath}".`);
+  }
+  return rel;
+}
+
+/**
+ * Verifies realpath containment against `repoRoot` when `repoRoot` exists on disk,
+ * preventing symlink escapes and symlinked secret file reads.
+ */
+async function assertRealpathContained(repoRoot: string, safeRel: string): Promise<string | null> {
+  let realRoot: string;
+  try {
+    realRoot = await fs.realpath(path.resolve(repoRoot));
+  } catch {
+    // Virtual / in-memory repo (e.g. unit test mock bridge)
+    return null;
+  }
+  const candidate = path.resolve(realRoot, safeRel);
+  let realTarget: string;
+  try {
+    realTarget = await fs.realpath(candidate);
+  } catch {
+    return null;
+  }
+  if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error(`Symlink escape blocked: "${safeRel}" resolves outside repository root.`);
+  }
+  const relFromRealRoot = path.relative(realRoot, realTarget);
+  if (isBlockedSecretFilePath(relFromRealRoot) || isBlockedSecretFilePath(realTarget)) {
+    throw new Error(`Blocked sensitive file path: "${safeRel}".`);
+  }
+  return relFromRealRoot;
 }
 
 const ASK_DUPLICATE_WINDOW_MS = 60 * 60_000;
@@ -316,32 +389,47 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
     name: 'dev.attention',
     readOnly: true,
     description:
-      'Inspect pending approvals, owner_ask prompts, permissions, and blockers; optionally resolve or snooze one.',
-    schema: DevAttentionSchema,
+      'Inspect pending approvals, owner_ask prompts, permissions, and blockers (strictly read-only).',
+    schema: DevAttentionListSchema,
     async run(raw, ctx) {
-      const args = DevAttentionSchema.parse(raw);
-      if (args.action === 'resolve') {
-        if (!args.attentionId) {
-          return { tool: 'dev.attention', ok: false, error: 'attentionId is required to resolve.' };
-        }
-        const res = await ctx.bridge.runAction('attention.resolve', {
-          attentionId: args.attentionId,
-          decision: args.decision ?? 'approve',
-        });
-        return { tool: 'dev.attention', ok: true, data: res };
+      if (raw.action === 'resolve' || raw.action === 'snooze') {
+        return {
+          tool: 'dev.attention',
+          ok: false,
+          error: `dev.attention is read-only. Use "dev.attention.${raw.action}" for mutating actions.`,
+        };
       }
-      if (args.action === 'snooze') {
-        if (!args.attentionId) {
-          return { tool: 'dev.attention', ok: false, error: 'attentionId is required to snooze.' };
-        }
-        const res = await ctx.bridge.runAction('attention.snooze', {
-          attentionId: args.attentionId,
-          minutes: args.snoozeMinutes ?? 30,
-        });
-        return { tool: 'dev.attention', ok: true, data: res };
-      }
+      DevAttentionListSchema.parse(raw);
       const items = await ctx.bridge.getAttention();
       return { tool: 'dev.attention', ok: true, data: { items } };
+    },
+  },
+  {
+    name: 'dev.attention.resolve',
+    readOnly: false,
+    description: 'Resolve (approve/deny) a pending DevStudio attention item by attentionId.',
+    schema: DevAttentionResolveSchema,
+    async run(raw, ctx) {
+      const args = DevAttentionResolveSchema.parse(raw);
+      const res = await ctx.bridge.runAction('attention.resolve', {
+        attentionId: args.attentionId,
+        decision: args.decision,
+      });
+      return { tool: 'dev.attention.resolve', ok: true, data: res };
+    },
+  },
+  {
+    name: 'dev.attention.snooze',
+    readOnly: false,
+    description: 'Snooze a pending DevStudio attention item for a given number of minutes.',
+    schema: DevAttentionSnoozeSchema,
+    async run(raw, ctx) {
+      const args = DevAttentionSnoozeSchema.parse(raw);
+      const res = await ctx.bridge.runAction('attention.snooze', {
+        attentionId: args.attentionId,
+        minutes: args.snoozeMinutes,
+      });
+      return { tool: 'dev.attention.snooze', ok: true, data: res };
     },
   },
   {
@@ -397,17 +485,29 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
           error: `Project "${args.project}" is not a registered workspace repo.`,
         };
       }
-      const matches = await ctx.bridge.searchFiles(project.repoPath, args.query);
+      const rawMatches = await ctx.bridge.searchFiles(project.repoPath, args.query);
+      const filtered = [];
+      for (const m of rawMatches) {
+        if (filtered.length >= 50) break;
+        try {
+          const safeRel = assertSafeRepoRelPath(project.repoPath, m.relPath);
+          await assertRealpathContained(project.repoPath, safeRel);
+          filtered.push({
+            ...m,
+            relPath: safeRel,
+            preview: m.preview ? redactSecrets(m.preview) : undefined,
+          });
+        } catch {
+          // Drop any blocked secret or symlink-escaping match
+        }
+      }
       return {
         tool: 'files.search',
         ok: true,
         data: {
           project: project.id,
           repoPath: project.repoPath,
-          matches: matches.slice(0, 50).map((m) => ({
-            ...m,
-            preview: m.preview ? redactSecrets(m.preview) : undefined,
-          })),
+          matches: filtered,
         },
       };
     },
@@ -429,9 +529,10 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
         };
       }
       const safeRel = assertSafeRepoRelPath(project.repoPath, args.path);
+      const containedRel = (await assertRealpathContained(project.repoPath, safeRel)) ?? safeRel;
       const snippet = await ctx.bridge.readFileSnippet(
         project.repoPath,
-        safeRel,
+        containedRel,
         args.startLine,
         args.endLine,
       );

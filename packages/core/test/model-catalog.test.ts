@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_MODEL_PROBE_TIMEOUT_MS,
   DEV_MODELS,
+  MODEL_CATALOG_NEGATIVE_TTL_MS,
   OPENCODE_DEV_MODELS,
   devModels,
   formatModelDisplayName,
@@ -129,8 +131,12 @@ describe('Dynamic live AI model catalog', () => {
       'opencode-go/gemini-4-argon',
       'opencode-go/glm-5.3',
       'opencode-go/glm-5.4',
+      'opencode-go/gpt-4o-mini',
       'opencode-go/gpt-5.6-luna',
       'opencode-go/gpt-6-luna',
+      'opencode-go/deepseek-v3.2',
+      'opencode-go/claude-sonnet-4-5',
+      'opencode-go/gemini-2.5-pro',
       'opencode-go/grok-4.7',
       'opencode-go/iceman-contributor-free',
       'opencode-go/kimi-k3',
@@ -158,8 +164,12 @@ describe('Dynamic live AI model catalog', () => {
       'opencode:opencode-go/claude-haiku-5-5',
     ]);
 
-    // Newly released flagship `gemini-4-argon` included automatically
+    // Broadened flagship families (gpt-5, deepseek-v3, gemini-2.5/3/4, claude-4) included automatically
     expect(ids).toContain('opencode:opencode-go/gemini-4-argon');
+    expect(ids).toContain('opencode:opencode-go/gpt-5.6-luna');
+    expect(ids).toContain('opencode:opencode-go/deepseek-v3.2');
+    expect(ids).toContain('opencode:opencode-go/claude-sonnet-4-5');
+    expect(ids).toContain('opencode:opencode-go/gemini-2.5-pro');
     expect(parsed.find((m) => m.id === 'opencode:opencode-go/gemini-4-argon')?.label).toBe('OpenCode · Gemini 4 Argon');
 
     // Noise / free / older models excluded
@@ -167,7 +177,7 @@ describe('Dynamic live AI model catalog', () => {
     expect(ids).not.toContain('opencode:opencode-go/iceman-contributor-free');
     expect(ids).not.toContain('opencode:opencode/big-pickle');
     expect(ids).not.toContain('opencode:opencode-go/glm-5.3');
-    expect(ids).not.toContain('opencode:opencode-go/gpt-5.6-luna');
+    expect(ids).not.toContain('opencode:opencode-go/gpt-4o-mini');
 
     // Korean summaries present on every entry
     for (const m of parsed) {
@@ -274,5 +284,19 @@ describe('Dynamic live AI model catalog', () => {
     expect(fallbackSnap.sources.agy.error).toContain('ETIMEDOUT');
     expect(fallbackSnap.opencodeModels.length).toBeGreaterThan(0);
     expect(fallbackSnap.sources.opencode.error).toContain('ETIMEDOUT');
+  });
+
+  it('broadens agy regexes for gemini-2.5/gemini-3 and uses 6s default timeout + 45s negative cache TTL', () => {
+    expect(DEFAULT_MODEL_PROBE_TIMEOUT_MS).toBe(6_000);
+    expect(MODEL_CATALOG_NEGATIVE_TTL_MS).toBe(45_000);
+    const agyParsed = parseAgyModelsOutput([
+      'gemini-2.5-pro\tGemini 2.5 Pro',
+      'gemini-3-pro\tGemini 3 Pro',
+      'claude-sonnet-4-5\tClaude Sonnet 4.5',
+    ].join('\n'));
+    const ids = agyParsed.map((m) => m.id);
+    expect(ids).toContain('agy:gemini-2.5-pro');
+    expect(ids).toContain('agy:gemini-3-pro');
+    expect(ids).toContain('agy:claude-sonnet-4-5');
   });
 });

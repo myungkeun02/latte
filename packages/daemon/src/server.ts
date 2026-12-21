@@ -98,8 +98,131 @@ const MAX_PROXY_REQ = 12 * 1024 * 1024;
 const MAX_DEV_STREAMS = 32;
 const MAX_DEV_STREAMS_PER_DEVICE = 8;
 const SSE_KEEPALIVE_MS = 20_000;
+const HTTP_REQUEST_TIMEOUT_MS = 30_000;
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_RATE_MAX_FAILURES = 20;
+const PAIR_RATE_WINDOW_MS = 60_000;
+const PAIR_RATE_MAX_ATTEMPTS = 20;
 const WEB_COOKIE = 'ax_web';
 const WEB_COOKIE_TTL_MS = 3600_000;
+
+class SlidingWindowLimiter {
+  private readonly buckets = new Map<string, number[]>();
+
+  constructor(
+    private readonly windowMs: number,
+    private readonly maxHits: number,
+  ) {}
+
+  isLimited(key: string, now = Date.now()): boolean {
+    const arr = this.prune(key, now);
+    return arr.length >= this.maxHits;
+  }
+
+  record(key: string, now = Date.now()): { limited: boolean; remaining: number } {
+    const arr = this.prune(key, now);
+    arr.push(now);
+    this.buckets.set(key, arr);
+    if (this.buckets.size > 2000) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest) this.buckets.delete(oldest);
+    }
+    return { limited: arr.length > this.maxHits, remaining: Math.max(0, this.maxHits - arr.length) };
+  }
+
+  private prune(key: string, now: number): number[] {
+    const arr = this.buckets.get(key);
+    if (!arr) return [];
+    const cutoff = now - this.windowMs;
+    let firstValid = 0;
+    while (firstValid < arr.length && arr[firstValid]! <= cutoff) firstValid++;
+    const next = firstValid > 0 ? arr.slice(firstValid) : arr;
+    if (next.length === 0) this.buckets.delete(key);
+    else this.buckets.set(key, next);
+    return next;
+  }
+}
+
+function isPrivateOrLocalIp(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127 || a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale CGNAT
+  return false;
+}
+
+function extractHostnameFromHostHeader(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s/\\@]/.test(trimmed)) return null;
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    if (end === -1) return null;
+    return trimmed.slice(1, end).toLowerCase();
+  }
+  const colonIdx = trimmed.indexOf(':');
+  const host = (colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx)).toLowerCase();
+  return host || null;
+}
+
+function extractUrlHost(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+export function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  opts: { bindHost: string; allowedHosts?: Iterable<string>; relayHosts?: Iterable<string> },
+): boolean {
+  if (!hostHeader) return true;
+  const hostname = extractHostnameFromHostHeader(hostHeader);
+  if (!hostname) return false;
+  if (isPrivateOrLocalIp(hostname)) return true;
+  if (hostname.endsWith('.ts.net') || hostname.endsWith('.local')) return true;
+  const localHostname = os.hostname().toLowerCase();
+  if (hostname === localHostname || hostname === localHostname.replace(/\.local$/i, '')) return true;
+  if (opts.bindHost && hostname === opts.bindHost.toLowerCase()) return true;
+  if (opts.allowedHosts) {
+    for (const h of opts.allowedHosts) {
+      if (h && hostname === h.toLowerCase()) return true;
+    }
+  }
+  if (opts.relayHosts) {
+    for (const rh of opts.relayHosts) {
+      const low = rh.toLowerCase();
+      if (low && (hostname === low || hostname.endsWith(`.${low}`))) return true;
+    }
+  }
+  return false;
+}
+
+function clientIpOf(req: http.IncomingMessage): string {
+  const remote = req.socket?.remoteAddress ?? 'unknown';
+  const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (isLoopback) {
+    const cf = req.headers['cf-connecting-ip'];
+    if (typeof cf === 'string' && cf.trim()) return cf.trim();
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const first = xff.split(',')[0]?.trim();
+      if (first) return first;
+    }
+  }
+  return remote;
+}
 
 export type LatteRouterHook = (req: http.IncomingMessage, res: http.ServerResponse) => Promise<boolean>;
 
@@ -143,6 +266,15 @@ export interface DaemonServerOptions {
   browserQaOps?: {
     detectBrowserEngines?: () => BrowserQaStatus;
     runBrowserQa?: (input: BrowserQaInput) => Promise<BrowserQaResult>;
+  };
+  /** Allow non-local paired devices to modify sensitive settings (`relayUrl`, `geminiApiKey`) and trigger CLI updates (default: `process.env.AX_ALLOW_REMOTE_ADMIN === '1'`). */
+  allowRemoteAdmin?: boolean;
+  /** Optional override for auth/pairing rate limits (primarily for tests). */
+  rateLimits?: {
+    authWindowMs?: number;
+    authMaxFailures?: number;
+    pairWindowMs?: number;
+    pairMaxAttempts?: number;
   };
   onLog?: (line: string) => void;
 }
@@ -199,7 +331,7 @@ export function parseForwardedPrefix(req: http.IncomingMessage): string {
   return FORWARDED_PREFIX_RE.test(val) ? val : '';
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+function sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
   if (res.headersSent || res.writableEnded) return;
   const text = JSON.stringify(body);
   res.writeHead(status, {
@@ -207,26 +339,71 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Content-Length': Buffer.byteLength(text),
+    ...extraHeaders,
   });
   res.end(text);
 }
 
+function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse): void {
+  if (!res.headersSent && !res.writableEnded) {
+    res.once('finish', () => {
+      try {
+        req.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+    sendJson(res, 413, { ok: false, error: 'too_large' }, { Connection: 'close' });
+  } else {
+    try {
+      req.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | 'too_large'> {
+  const rawLen = req.headers['content-length'];
+  if (typeof rawLen === 'string') {
+    const declared = Number(rawLen.trim());
+    if (Number.isFinite(declared) && declared > limit) {
+      req.pause();
+      return Promise.resolve('too_large');
+    }
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    let over = false;
-    req.on('data', (c: Buffer) => {
+    let settled = false;
+    const onData = (c: Buffer) => {
+      if (settled) return;
       size += c.length;
       if (size > limit) {
-        over = true;
+        settled = true;
         chunks.length = 0;
-      } else if (!over) {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onErr);
+        req.pause();
+        resolve('too_large');
+      } else {
         chunks.push(c);
       }
-    });
-    req.on('end', () => resolve(over ? 'too_large' : Buffer.concat(chunks)));
-    req.on('error', reject);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    };
+    const onErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onErr);
   });
 }
 
@@ -298,7 +475,17 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   const version = opts.version ?? '0.1.0';
   const userHome = opts.userHome ?? os.homedir();
   const bindHost = opts.host ?? '127.0.0.1';
+  const allowRemoteAdmin = opts.allowRemoteAdmin ?? process.env.AX_ALLOW_REMOTE_ADMIN === '1';
   let boundPort = opts.port ?? DEFAULT_DAEMON_PORT;
+
+  const authRateLimiter = new SlidingWindowLimiter(
+    opts.rateLimits?.authWindowMs ?? AUTH_RATE_WINDOW_MS,
+    opts.rateLimits?.authMaxFailures ?? AUTH_RATE_MAX_FAILURES,
+  );
+  const pairRateLimiter = new SlidingWindowLimiter(
+    opts.rateLimits?.pairWindowMs ?? PAIR_RATE_WINDOW_MS,
+    opts.rateLimits?.pairMaxAttempts ?? PAIR_RATE_MAX_ATTEMPTS,
+  );
 
   const settingsStore =
     opts.settings ??
@@ -306,6 +493,55 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       file: path.join(path.dirname(opts.devices.file), 'settings.json'),
       defaultRelayUrl: opts.getRelayStatus?.().relayUrl,
     });
+
+  // Live extraRoots array shared with files view, PTY bridge, and files/read — updates in-place on workspaceRoot change
+  const baseExtraRoots = [...(opts.extraRoots ?? [])];
+  const runtimeExtraRoots: string[] = [...baseExtraRoots];
+  const syncWorkspaceRoot = (s: DaemonSettings) => {
+    const next = [...baseExtraRoots];
+    if (s.workspaceRoot) {
+      const expanded =
+        s.workspaceRoot === '~'
+          ? userHome
+          : s.workspaceRoot.startsWith('~/')
+            ? path.join(userHome, s.workspaceRoot.slice(2))
+            : s.workspaceRoot;
+      const resolved = path.resolve(expanded);
+      if (!next.includes(resolved)) next.push(resolved);
+    }
+    runtimeExtraRoots.splice(0, runtimeExtraRoots.length, ...next);
+  };
+  void settingsStore.read().then(syncWorkspaceRoot).catch(() => undefined);
+  const offSettingsChange = settingsStore.onChange(syncWorkspaceRoot);
+
+  const checkAllowedHost = (hostHeader: string | undefined): boolean => {
+    const relayStatus = opts.getRelayStatus?.();
+    const curSettings = settingsStore.current();
+    const allowedHosts: string[] = [];
+    const relayHosts: string[] = [];
+    for (const u of [opts.publicUrl, relayStatus?.publicUrl, curSettings.tailscaleUrl]) {
+      const h = extractUrlHost(u);
+      if (h) allowedHosts.push(h);
+    }
+    for (const u of [relayStatus?.relayUrl, curSettings.relayUrl]) {
+      const h = extractUrlHost(u);
+      if (h) relayHosts.push(h);
+    }
+    return isAllowedHostHeader(hostHeader, { bindHost, allowedHosts, relayHosts });
+  };
+
+  const checkWsOriginAndHost = (req: http.IncomingMessage): boolean => {
+    if (!checkAllowedHost(req.headers.host)) return false;
+    const rawOrigin = req.headers.origin;
+    if (!rawOrigin) return true;
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      return checkAllowedHost(parsed.host);
+    } catch {
+      return false;
+    }
+  };
   const detectTailscale =
     opts.detectTailscale ?? ((o?: { port?: number }) => detectTailscaleStatus({ port: o?.port ?? boundPort }));
 
@@ -349,22 +585,48 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
   // Active SSE streams across dev/stream AND latte /stream, tracked by deviceId
   const activeStreams = new Set<http.ServerResponse>();
-  const streamsPerDevice = new Map<string, number>();
+  const streamsByDevice = new Map<string, Set<http.ServerResponse>>();
   const webSessions = new Map<string, { caller: DaemonCaller; prefix: string; expiresAt: number }>();
   const openFiles = new Map<string, OpenedFileHandle>();
 
   const trackStreamStart = (deviceId: string, res: http.ServerResponse): (() => void) => {
     activeStreams.add(res);
-    streamsPerDevice.set(deviceId, (streamsPerDevice.get(deviceId) ?? 0) + 1);
+    let set = streamsByDevice.get(deviceId);
+    if (!set) {
+      set = new Set();
+      streamsByDevice.set(deviceId, set);
+    }
+    set.add(res);
     let released = false;
     return () => {
       if (released) return;
       released = true;
       activeStreams.delete(res);
-      const left = (streamsPerDevice.get(deviceId) ?? 1) - 1;
-      if (left > 0) streamsPerDevice.set(deviceId, left);
-      else streamsPerDevice.delete(deviceId);
+      const cur = streamsByDevice.get(deviceId);
+      if (cur) {
+        cur.delete(res);
+        if (cur.size === 0) streamsByDevice.delete(deviceId);
+      }
     };
+  };
+
+  const closeStreamsForDevice = (deviceId: string) => {
+    const set = streamsByDevice.get(deviceId);
+    if (!set) return;
+    for (const res of [...set]) {
+      activeStreams.delete(res);
+      try {
+        res.end();
+      } catch {
+        /* ignore */
+      }
+      try {
+        res.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+    streamsByDevice.delete(deviceId);
   };
 
   const dropWebSessionsForDevice = (deviceId: string) => {
@@ -372,21 +634,29 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   };
 
   const views: Record<string, DaemonView> = {
-    devstudio: createDevStudioView(opts.hub, userHome),
+    devstudio: createDevStudioView(opts.hub, userHome, () => settingsStore.current()),
     devorg: createDevOrgView(opts.devOrg),
     devprs: createDevPrsView(opts.hub),
     devissues: createDevIssuesView(opts.hub),
     usage: createUsageView(opts.hub, opts.telemetry),
     models: createModelsView(opts.hub, userHome),
     devices: createDevicesView(opts.devices),
-    files: createFilesView({ userHome, extraRoots: opts.extraRoots, openTokens: openFiles }),
+    files: createFilesView({ userHome, extraRoots: runtimeExtraRoots, openTokens: openFiles }),
   };
 
-  const authenticateRequest = async (req: http.IncomingMessage, pathname: string): Promise<DaemonCaller | undefined> => {
+  const authenticateRequest = async (
+    req: http.IncomingMessage,
+    pathname: string,
+  ): Promise<{ caller?: DaemonCaller; rateLimited?: boolean }> => {
+    const ip = clientIpOf(req);
+    if (authRateLimiter.isLimited(ip)) {
+      return { rateLimited: true };
+    }
+
     const bearer = extractBearer(req.headers.authorization);
     if (bearer) {
       if (opts.localToken && constantTimeEquals(bearer, opts.localToken)) {
-        return { deviceId: 'local', deviceName: os.hostname() || 'Local Mac', local: true };
+        return { caller: { deviceId: 'local', deviceName: os.hostname() || 'Local Mac', local: true } };
       }
       const dev = await opts.devices.authenticate(bearer);
       if (dev && !dev.revokedAt && !isDeviceLocked(dev)) {
@@ -394,9 +664,15 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         const rawPlatform = typeof req.headers['x-app-platform'] === 'string' ? req.headers['x-app-platform'].trim().toLowerCase() : undefined;
         const appPlatform = rawPlatform === 'ios' || rawPlatform === 'macos' ? rawPlatform : undefined;
         void opts.devices.recordSuccess(dev.id, { appVersion, appPlatform }).catch(() => undefined);
-        return { deviceId: dev.id, deviceName: dev.name, local: false };
+        return { caller: { deviceId: dev.id, deviceName: dev.name, local: false } };
       }
-      return undefined;
+      authRateLimiter.record(ip);
+      const deviceHint = typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'].trim() : undefined;
+      const failDeviceId = dev?.id ?? (await opts.devices.findDeviceForFailure(bearer, deviceHint));
+      if (failDeviceId) {
+        void opts.devices.recordFailure(failDeviceId).catch(() => undefined);
+      }
+      return {};
     }
 
     // Prefix-scoped `ax_web` cookie auth for dev/web/<host>/<port>/* subresources
@@ -414,26 +690,37 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
               const dev = await opts.devices.byId(session.caller.deviceId);
               if (!dev || dev.revokedAt || isDeviceLocked(dev)) {
                 webSessions.delete(cid);
-                return undefined;
+                return {};
               }
             }
-            return session.caller;
+            return { caller: session.caller };
           }
         }
       }
     }
-    return undefined;
+    authRateLimiter.record(ip);
+    return {};
   };
 
   const ptyBridge = new PtyWebSocketBridge({
-    authenticate: (req) => {
+    authenticate: async (req) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      return authenticateRequest(req, url.pathname);
+      const auth = await authenticateRequest(req, url.pathname);
+      return auth.caller;
     },
+    validateOrigin: checkWsOriginAndHost,
     userHome,
-    extraRoots: opts.extraRoots,
+    extraRoots: runtimeExtraRoots,
     onLog: opts.onLog,
   });
+
+  const revokeActiveConnections = (deviceId: string) => {
+    closeStreamsForDevice(deviceId);
+    ptyBridge.closeDevice(deviceId);
+    dropWebSessionsForDevice(deviceId);
+    opts.activity?.unregister(deviceId);
+  };
+  const offDeviceRevoke = opts.devices.onRevoke(revokeActiveConnections);
 
   const openDevSse = (
     req: http.IncomingMessage,
@@ -441,10 +728,13 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     caller: DaemonCaller,
     attach: (write: (event: string, id: number | undefined, data: unknown) => void, end: () => void) => () => void,
   ): void => {
-    if (activeStreams.size >= MAX_DEV_STREAMS || (streamsPerDevice.get(caller.deviceId) ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
+    if (activeStreams.size >= MAX_DEV_STREAMS || (streamsByDevice.get(caller.deviceId)?.size ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
       sendJson(res, 429, { ok: false, error: 'too_many_streams' });
       return;
     }
+    // Clear HTTP request timeout for long-lived SSE streams
+    req.setTimeout(0);
+    res.setTimeout?.(0);
     req.socket?.setNoDelay?.(true);
     req.socket?.setKeepAlive?.(true, 15_000);
     res.writeHead(200, {
@@ -536,6 +826,21 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   };
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    req.setTimeout(HTTP_REQUEST_TIMEOUT_MS, () => {
+      if (!res.headersSent && !req.complete) {
+        sendJson(res, 408, { ok: false, error: 'request_timeout' }, { Connection: 'close' });
+        try {
+          req.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+
+    if (!checkAllowedHost(req.headers.host)) {
+      return sendJson(res, 403, { ok: false, error: 'invalid_host' });
+    }
+
     const method = (req.method ?? 'GET').toUpperCase();
     const url = new URL(req.url ?? '/', 'http://localhost');
     const pathname = url.pathname;
@@ -546,12 +851,16 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       return sendJson(res, 200, { ok: true, server: 'ax-devstudio', version, serverId, startedAt });
     }
 
-    // 2. Unauthenticated 6-digit pairing exchange
+    // 2. Unauthenticated 6-digit pairing exchange (IP rate-limited)
     const pairMatch = PAIR_PATH.exec(pathname);
     if (pairMatch) {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      const pairIp = clientIpOf(req);
+      if (pairRateLimiter.record(pairIp).limited) {
+        return sendJson(res, 429, { ok: false, error: 'rate_limited' }, { 'Retry-After': '60' });
+      }
       const raw = await readBody(req, 4 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       const code = parsed.ok ? String(parsed.value.code ?? '').trim() : '';
       const result = await opts.devices.exchange(pairMatch[1]!, code);
@@ -576,7 +885,11 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     }
 
     // 3. Authenticate all /m/v1/app/* routes
-    const caller = await authenticateRequest(req, pathname);
+    const auth = await authenticateRequest(req, pathname);
+    if (auth.rateLimited) {
+      return sendJson(res, 429, { ok: false, error: 'rate_limited' }, { 'Retry-After': '60' });
+    }
+    const caller = auth.caller;
     if (!caller) {
       return sendJson(res, 401, { ok: false, error: 'unauthorized' });
     }
@@ -655,8 +968,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       if (caller.local) return sendJson(res, 200, { ok: true, local: true });
       await opts.devices.revoke(caller.deviceId);
-      dropWebSessionsForDevice(caller.deviceId);
-      opts.activity?.unregister(caller.deviceId);
+      revokeActiveConnections(caller.deviceId);
       opts.telemetry.recordAudit(caller.deviceId, 'device.unpair', caller.deviceId);
       return sendJson(res, 200, { ok: true });
     }
@@ -669,9 +981,16 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       }
       if (method === 'POST') {
         const raw = await readBody(req, 16 * 1024);
-        if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+        if (raw === 'too_large') return sendTooLarge(req, res);
         const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
         if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
+        if (!caller.local && !allowRemoteAdmin && ('relayUrl' in parsed.value || 'geminiApiKey' in parsed.value)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: 'local_only',
+            message: 'Sensitive settings (relayUrl, geminiApiKey) can only be updated from the local host.',
+          });
+        }
         const updated = await settingsStore.update(parsed.value);
         opts.telemetry.recordAudit(caller.deviceId, 'settings.update', 'daemon', {
           connectionMode: updated.connectionMode,
@@ -686,7 +1005,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       if (!caller.local) return sendJson(res, 403, { ok: false, error: 'local_only' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const body = parsed.value;
@@ -763,8 +1082,9 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
     if (rest === 'cli-tools/update') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      if (!caller.local && !allowRemoteAdmin) return sendJson(res, 403, { ok: false, error: 'local_only' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const toolRaw = typeof parsed.value.tool === 'string' ? parsed.value.tool.trim().toLowerCase() : 'all';
@@ -796,7 +1116,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (rest === 'simulator/boot') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = raw.length ? parseJsonBody(raw) : { ok: true as const, value: {} as Record<string, unknown> };
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const udid = typeof parsed.value.udid === 'string' && parsed.value.udid.trim() ? parsed.value.udid.trim() : undefined;
@@ -839,7 +1159,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (rest === 'simulator/open-url') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const rawUrl = typeof parsed.value.url === 'string' ? parsed.value.url.trim() : '';
@@ -868,7 +1188,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (rest === 'browser/qa') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const raw = await readBody(req, 16 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const rawUrl = typeof parsed.value.url === 'string' ? parsed.value.url.trim() : '';
@@ -881,7 +1201,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         const resolved = path.resolve(parsed.value.screenshotPath.trim());
         const parentDir = path.dirname(resolved);
         if (
-          !isAllowedRepoPath(parentDir, userHome, opts.extraRoots ?? [])
+          !isAllowedRepoPath(parentDir, userHome, runtimeExtraRoots)
           || isBlockedSecretPath(path.basename(resolved), resolved)
         ) {
           return sendJson(res, 403, { ok: false, error: 'forbidden_path', message: '허용된 작업 공간 안의 안전한 경로에만 스크린샷을 저장할 수 있어요.' });
@@ -916,7 +1236,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       if (caller.local) return sendJson(res, 200, { ok: true, local: true });
       const raw = await readBody(req, 16 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       const push = parsePushRegistration(parsed.value);
@@ -949,7 +1269,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       if (!opts.activity || caller.local) return sendJson(res, 404, { ok: false, error: 'not_found' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'shape' });
       const b = parsed.value;
@@ -1023,7 +1343,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (rest === 'dev/attach') {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const body = await readBody(req, MAX_ATTACH_BYTES);
-      if (body === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (body === 'too_large') return sendTooLarge(req, res);
       const rawType = String(req.headers['content-type'] ?? '');
       const contentType = /^[\w.+-]+\/[\w.+-]+/.exec(rawType.trim())?.[0]?.toLowerCase() ?? 'application/octet-stream';
       let name = String(req.headers['x-file-name'] ?? 'file');
@@ -1082,7 +1402,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (simOpenMatch) {
       if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
       const raw = await readBody(req, 8 * 1024);
-      if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (raw === 'too_large') return sendTooLarge(req, res);
       const parsed = parseJsonBody(raw);
       if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
       await opts.hub.simOpen(simOpenMatch[1]!, simOpenMatch[2]!, String(parsed.value.url ?? ''));
@@ -1102,7 +1422,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const fwdPrefix = parseForwardedPrefix(req);
       const externalWebPrefix = `${fwdPrefix}${internalWebPrefix}`;
       const body = method === 'GET' || method === 'HEAD' ? Buffer.alloc(0) : await readBody(req, MAX_PROXY_REQ);
-      if (body === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+      if (body === 'too_large') return sendTooLarge(req, res);
       const out = await opts.hub.web(
         host,
         { method, port, path: `${webMatch[3] ?? '/'}${url.search}`, headers: req.headers, body },
@@ -1137,7 +1457,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const file = await safeReadRepoFile(path.dirname(absPath), path.basename(absPath), {
         userHome,
         extraRoots: [
-          ...(opts.extraRoots ?? []),
+          ...runtimeExtraRoots,
           path.join(studioDataDir, 'dev-studio', 'generated'),
           path.join(studioDataDir, 'dev-studio', 'screenshots'),
         ],
@@ -1171,7 +1491,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       }
       const file = await safeReadRepoFile(handle.repoRoot, handle.relPath, {
         userHome,
-        extraRoots: opts.extraRoots,
+        extraRoots: runtimeExtraRoots,
         maxBytes: FILE_VIEWER_MAX_BYTES,
       });
       res.writeHead(200, {
@@ -1197,9 +1517,14 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
           return sendJson(res, 200, { ok: true, data });
         }
         if (parts.length === 2 && method === 'POST' && view.act) {
-          const action = decodeURIComponent(parts[1]!);
+          let action: string;
+          try {
+            action = decodeURIComponent(parts[1]!);
+          } catch {
+            return sendJson(res, 400, { ok: false, error: 'invalid_path' });
+          }
           const raw = await readBody(req, MAX_JSON_BODY);
-          if (raw === 'too_large') return sendJson(res, 413, { ok: false, error: 'too_large' });
+          if (raw === 'too_large') return sendTooLarge(req, res);
           const parsed = parseJsonBody(raw);
           if (!parsed.ok) return sendJson(res, 400, { ok: false, error: 'json' });
           const data = await view.act(action, parsed.value, caller);
@@ -1213,9 +1538,11 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     if (opts.latteRouter) {
       let releaseLatteStream: (() => void) | undefined;
       if (rest === 'stream' && method === 'GET') {
-        if (activeStreams.size >= MAX_DEV_STREAMS || (streamsPerDevice.get(caller.deviceId) ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
+        if (activeStreams.size >= MAX_DEV_STREAMS || (streamsByDevice.get(caller.deviceId)?.size ?? 0) >= MAX_DEV_STREAMS_PER_DEVICE) {
           return sendJson(res, 429, { ok: false, error: 'too_many_streams' });
         }
+        req.setTimeout(0);
+        res.setTimeout?.(0);
         req.socket?.setNoDelay?.(true);
         req.socket?.setKeepAlive?.(true, 15_000);
         releaseLatteStream = trackStreamStart(caller.deviceId, res);
@@ -1236,14 +1563,22 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         sendJson(res, err.status, { ok: false, error: err.code, message: err.easy });
         return;
       }
-      const status = typeof (err as { status?: unknown })?.status === 'number' ? ((err as { status: number }).status) : 500;
-      const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : 'internal';
+      const rawStatus = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 500;
+      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+      if (status >= 500) {
+        const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+        if (opts.onLog) opts.onLog(`[daemon] unhandled ${status} error on ${req.method} ${req.url}: ${detail}`);
+        else console.error(`[daemon] unhandled ${status} error:`, detail);
+        sendJson(res, status, { ok: false, error: 'internal', message: 'Internal server error' });
+        return;
+      }
+      const code = typeof (err as { code?: unknown })?.code === 'string' ? (err as { code: string }).code : 'bad_request';
       const easy = typeof (err as { easy?: unknown })?.easy === 'string'
         ? (err as { easy: string }).easy
         : err instanceof Error
           ? err.message
-          : 'Internal error';
-      sendJson(res, status >= 400 && status < 600 ? status : 500, { ok: false, error: code, message: easy });
+          : 'Request error';
+      sendJson(res, status, { ok: false, error: code, message: easy });
     });
   });
 
@@ -1264,7 +1599,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     host: bindHost,
     serverId,
     hasActiveStream(deviceId: string): boolean {
-      return (streamsPerDevice.get(deviceId) ?? 0) > 0;
+      return (streamsByDevice.get(deviceId)?.size ?? 0) > 0;
     },
     listen(port = boundPort, host = bindHost): Promise<AddressInfo> {
       return new Promise((resolve, reject) => {
@@ -1288,6 +1623,8 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       });
     },
     async close(): Promise<void> {
+      offSettingsChange();
+      offDeviceRevoke();
       ptyBridge.closeAll();
       for (const s of [...activeStreams]) {
         try {
@@ -1297,7 +1634,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
         }
       }
       activeStreams.clear();
-      streamsPerDevice.clear();
+      streamsByDevice.clear();
       await new Promise<void>((resolve) => {
         if (!server.listening) {
           resolve();

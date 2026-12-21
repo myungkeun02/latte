@@ -266,6 +266,7 @@ export class AppDeviceStore {
   readonly file: string;
   private readonly now: () => Date;
   private readonly random: (n: number) => Buffer;
+  private readonly revokeListeners = new Set<(deviceId: string) => void>();
   private chain: Promise<unknown> = Promise.resolve();
   private tmpSeq = 0;
   private corruptBackedUp = false;
@@ -274,6 +275,13 @@ export class AppDeviceStore {
     this.file = opts.file;
     this.now = opts.now ?? (() => new Date());
     this.random = opts.random ?? ((n) => randomBytes(n));
+  }
+
+  onRevoke(fn: (deviceId: string) => void): () => void {
+    this.revokeListeners.add(fn);
+    return () => {
+      this.revokeListeners.delete(fn);
+    };
   }
 
   async read(): Promise<DeviceFile> {
@@ -433,8 +441,28 @@ export class AppDeviceStore {
     });
   }
 
+  /** Identifies an active device associated with a failed auth attempt (by explicit deviceId hint or expired previous token). */
+  async findDeviceForFailure(token?: string, deviceIdHint?: string): Promise<string | undefined> {
+    const file = await this.load().catch(() => undefined);
+    if (!file) return undefined;
+    if (deviceIdHint) {
+      const byHint = file.devices.find((d) => d.id === deviceIdHint && !d.revokedAt);
+      if (byHint) return byHint.id;
+    }
+    if (typeof token === 'string' && token.length > 0) {
+      const hash = hashToken(token);
+      for (const device of file.devices) {
+        if (device.revokedAt) continue;
+        if (device.previous && typeof device.previous.hash === 'string' && sameHash(device.previous.hash, hash)) {
+          return device.id;
+        }
+      }
+    }
+    return undefined;
+  }
+
   async revoke(id: string): Promise<boolean> {
-    return this.mutate((file) => {
+    const revoked = await this.mutate((file) => {
       const d = file.devices.find((x) => x.id === id && !x.revokedAt);
       if (!d) return { value: false, changed: false };
       d.revokedAt = this.now().toISOString();
@@ -442,6 +470,16 @@ export class AppDeviceStore {
       delete d.previous;
       return { value: true, changed: true };
     });
+    if (revoked) {
+      for (const fn of this.revokeListeners) {
+        try {
+          fn(id);
+        } catch {
+          /* isolate listener errors */
+        }
+      }
+    }
+    return revoked;
   }
 
   async registerPush(id: string, push: { token: string; environment: 'development' | 'production'; topic: string }): Promise<boolean> {
@@ -683,7 +721,22 @@ export class DevOrgStore {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return emptyDevOrg();
       throw e;
     }
-    const raw = JSON.parse(text) as Partial<DevOrg>;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('organize.json must be a JSON object');
+      }
+    } catch {
+      if (!this.corruptBackedUp) {
+        this.corruptBackedUp = true;
+        const backup = `${this.file}.corrupt.${Date.now()}`;
+        await fs.copyFile(this.file, backup).catch(() => undefined);
+      }
+      return emptyDevOrg();
+    }
+    this.corruptBackedUp = false;
+    const raw = parsed as Partial<DevOrg>;
     const obj = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, string>) : {});
     const arr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
     return {
@@ -751,7 +804,9 @@ function tryOpenSqlite(dbPath: string): SqliteDatabaseLike | null {
     fsSync.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     const db = new mod.DatabaseSync(dbPath);
     db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS usage_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         at TEXT NOT NULL,
@@ -799,14 +854,53 @@ function tryOpenSqlite(dbPath: string): SqliteDatabaseLike | null {
   }
 }
 
+function safeJsonParseObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* corrupt JSON row */
+  }
+  return undefined;
+}
+
+const TELEMETRY_RETENTION_DAYS = 60;
+const TELEMETRY_PRUNE_INTERVAL_MS = 24 * 3_600_000;
+
 export class LocalTelemetryStore {
   private readonly db: SqliteDatabaseLike | null;
   private readonly snapshotsMem: StoredUsageSnapshot[] = [];
   private readonly auditMem: StoredAuditEntry[] = [];
   private readonly callsMem: DevUsageEvent[] = [];
+  private lastPrunedAt = 0;
 
   constructor(readonly dbPath: string) {
     this.db = tryOpenSqlite(dbPath);
+    if (this.db) {
+      this.pruneOldRecords();
+    }
+  }
+
+  private maybePrune(): void {
+    if (!this.db) return;
+    if (Date.now() - this.lastPrunedAt < TELEMETRY_PRUNE_INTERVAL_MS) return;
+    this.pruneOldRecords();
+  }
+
+  pruneOldRecords(retentionDays = TELEMETRY_RETENTION_DAYS): void {
+    this.lastPrunedAt = Date.now();
+    if (!this.db) return;
+    const cutoff = new Date(Date.now() - Math.max(1, retentionDays) * 86_400_000).toISOString();
+    try {
+      this.db.prepare('DELETE FROM usage_snapshots WHERE at < ?').run(cutoff);
+      this.db.prepare('DELETE FROM llm_calls WHERE at < ?').run(cutoff);
+      this.db.prepare('DELETE FROM audit_log WHERE at < ?').run(cutoff);
+    } catch {
+      /* non-fatal */
+    }
   }
 
   get usingSqlite(): boolean {
@@ -849,6 +943,7 @@ export class LocalTelemetryStore {
     }
     for (const r of rows) {
       if (this.db) {
+        this.maybePrune();
         this.db
           .prepare(
             `INSERT INTO usage_snapshots (at, account, vendor, window_name, utilization, resets_at, status, estimated, raw_json)
@@ -875,17 +970,20 @@ export class LocalTelemetryStore {
            ) m ON s.id = m.max_id`,
         )
         .all();
-      return rows.map((r) => ({
-        at: String(r.at),
-        account: String(r.account),
-        vendor: String(r.vendor),
-        window: r.window_name === 'seven_day' ? 'seven_day' : 'five_hour',
-        utilization: Number(r.utilization) || 0,
-        resetsAt: typeof r.resets_at === 'string' ? r.resets_at : null,
-        status: typeof r.status === 'string' ? r.status : null,
-        estimated: Number(r.estimated) === 1,
-        ...(typeof r.raw_json === 'string' ? { raw: JSON.parse(r.raw_json) as Record<string, unknown> } : {}),
-      }));
+      return rows.map((r) => {
+        const parsedRaw = safeJsonParseObject(r.raw_json);
+        return {
+          at: String(r.at),
+          account: String(r.account),
+          vendor: String(r.vendor),
+          window: r.window_name === 'seven_day' ? 'seven_day' : 'five_hour',
+          utilization: Number(r.utilization) || 0,
+          resetsAt: typeof r.resets_at === 'string' ? r.resets_at : null,
+          status: typeof r.status === 'string' ? r.status : null,
+          estimated: Number(r.estimated) === 1,
+          ...(parsedRaw ? { raw: parsedRaw } : {}),
+        };
+      });
     }
     const latest = new Map<string, StoredUsageSnapshot>();
     for (const s of this.snapshotsMem) latest.set(`${s.account}:${s.window}`, s);
@@ -894,6 +992,7 @@ export class LocalTelemetryStore {
 
   recordLlmCall(ev: DevUsageEvent): void {
     if (this.db) {
+      this.maybePrune();
       this.db
         .prepare(
           `INSERT INTO llm_calls (at, vendor, model, account, session_id, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens, cost_usd, est_krw, ok, error_kind)
@@ -923,6 +1022,7 @@ export class LocalTelemetryStore {
   recordAudit(actor: string, kind: string, ref: string, detail: Record<string, unknown> = {}): void {
     const at = new Date().toISOString();
     if (this.db) {
+      this.maybePrune();
       this.db
         .prepare(`INSERT INTO audit_log (at, actor, kind, ref, detail_json) VALUES (?, ?, ?, ?, ?)`)
         .run(at, actor, kind, ref, JSON.stringify(detail));
@@ -942,7 +1042,7 @@ export class LocalTelemetryStore {
         actor: String(r.actor),
         kind: String(r.kind),
         ref: String(r.ref),
-        detail: typeof r.detail_json === 'string' ? (JSON.parse(r.detail_json) as Record<string, unknown>) : {},
+        detail: safeJsonParseObject(r.detail_json) ?? {},
       }));
     }
     return this.auditMem.slice(-limit).reverse();
@@ -1120,6 +1220,8 @@ export function validateAndApplySettingsPatch(
 export class DaemonSettingsStore {
   readonly file: string;
   private readonly defaultRelayUrl?: string;
+  private readonly changeListeners = new Set<(settings: DaemonSettings) => void>();
+  private cached?: DaemonSettings;
   private chain: Promise<unknown> = Promise.resolve();
   private tmpSeq = 0;
 
@@ -1128,13 +1230,28 @@ export class DaemonSettingsStore {
     this.defaultRelayUrl = validatePairingBaseUrl(opts.defaultRelayUrl);
   }
 
+  /** Returns the latest known settings synchronously (defaults until first read/update). */
+  current(): DaemonSettings {
+    return this.cached ?? defaultDaemonSettings(this.defaultRelayUrl);
+  }
+
+  /** Subscribes to live settings updates persisted via `update()`. */
+  onChange(fn: (settings: DaemonSettings) => void): () => void {
+    this.changeListeners.add(fn);
+    return () => {
+      this.changeListeners.delete(fn);
+    };
+  }
+
   async read(): Promise<DaemonSettings> {
     let text: string;
     try {
       text = await fs.readFile(this.file, 'utf8');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return defaultDaemonSettings(this.defaultRelayUrl);
+        const defaults = defaultDaemonSettings(this.defaultRelayUrl);
+        this.cached = defaults;
+        return defaults;
       }
       throw err;
     }
@@ -1143,11 +1260,15 @@ export class DaemonSettingsStore {
     try {
       const parsed: unknown = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return defaultDaemonSettings(this.defaultRelayUrl);
+        const defaults = defaultDaemonSettings(this.defaultRelayUrl);
+        this.cached = defaults;
+        return defaults;
       }
       raw = parsed as Record<string, unknown>;
     } catch {
-      return defaultDaemonSettings(this.defaultRelayUrl);
+      const defaults = defaultDaemonSettings(this.defaultRelayUrl);
+      this.cached = defaults;
+      return defaults;
     }
 
     const base = defaultDaemonSettings(this.defaultRelayUrl);
@@ -1178,7 +1299,7 @@ export class DaemonSettingsStore {
         ? raw.imageModel.trim()
         : undefined;
 
-    return {
+    const resolved: DaemonSettings = {
       connectionMode,
       ...(relayUrl ? { relayUrl } : {}),
       ...(tailscaleUrl ? { tailscaleUrl } : {}),
@@ -1195,6 +1316,8 @@ export class DaemonSettingsStore {
       ...(geminiApiKey ? { geminiApiKey } : {}),
       ...(imageModel ? { imageModel } : {}),
     };
+    this.cached = resolved;
+    return resolved;
   }
 
   update(patch: Record<string, unknown>): Promise<DaemonSettings> {
@@ -1205,6 +1328,14 @@ export class DaemonSettingsStore {
       const tmp = `${this.file}.${process.pid}.${++this.tmpSeq}.tmp`;
       await fs.writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
       await fs.rename(tmp, this.file);
+      this.cached = next;
+      for (const fn of this.changeListeners) {
+        try {
+          fn(next);
+        } catch {
+          /* isolate listener errors */
+        }
+      }
       return next;
     });
     this.chain = run;

@@ -39,12 +39,15 @@ function formatMaxFileSize(maxBytes: number): string {
 
 const BLOCKED_BASENAME_PATTERNS = [
   /^\.env(?:\..+)?$/i,
-  /\.(?:pem|key|p8)$/i,
+  /\.(?:pem|key|p8|p12|pfx)$/i,
   /^id_rsa(?:\..*)?$/i,
   /^id_ed25519(?:\..*)?$/i,
   /^\.netrc$/i,
+  /^\.npmrc$/i,
   /^credentials\.json$/i,
 ];
+
+const BLOCKED_DIR_SEGMENTS = new Set(['.aws', '.ssh', '.ax-devstudio', '.claude', '.gnupg']);
 
 function isBlockedSinglePath(candidate: string): boolean {
   const normalized = candidate.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -58,8 +61,12 @@ function isBlockedSinglePath(candidate: string): boolean {
   }
   for (let i = 0; i < lowerSegments.length; i++) {
     const seg = lowerSegments[i]!;
-    if (seg === '.aws' || seg === '.ssh') return true;
-    if (seg === '.git' && lowerSegments[i + 1] === 'config') return true;
+    const next = lowerSegments[i + 1];
+    if (BLOCKED_DIR_SEGMENTS.has(seg)) return true;
+    if (seg === '.git' && next === 'config') return true;
+    if (seg === '.codex' && next === 'auth.json') return true;
+    if (seg === '.docker' && next === 'config.json') return true;
+    if (seg === '.kube' && next === 'config') return true;
   }
   return false;
 }

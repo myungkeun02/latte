@@ -86,7 +86,14 @@ async function startMockMacDaemon(opts: {
   });
 
   const localSseTimers = new Set<NodeJS.Timeout>();
-  const localWss = new WebSocketServer({ noServer: true });
+  const localWss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => {
+      if (protocols.has('ax-pty-v2')) return 'ax-pty-v2';
+      if (protocols.has('ax-pty-v1')) return 'ax-pty-v1';
+      return false;
+    },
+  });
 
   const localServer = http.createServer((req, res) => {
     const url = req.url ?? '/';
@@ -163,6 +170,13 @@ async function startMockMacDaemon(opts: {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ bytes: full.length, sha256 }));
       });
+      return;
+    }
+
+    // Slow hanging non-SSE response (sends headers immediately, then stalls without body/end)
+    if (url.startsWith('/m/v1/app/dev/stall')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
       return;
     }
 
@@ -324,7 +338,11 @@ async function startMockMacDaemon(opts: {
       activeWs.set(frame.streamId, upstreamWs);
       let closedSent = false;
       upstreamWs.on('open', () => {
-        sendFrame({ type: 'ws_opened', streamId: frame.streamId });
+        sendFrame({
+          type: 'ws_opened',
+          streamId: frame.streamId,
+          ...(upstreamWs.protocol ? { protocol: upstreamWs.protocol } : {}),
+        });
       });
       upstreamWs.on('unexpected-response', (_req, res) => {
         if (closedSent) return;
@@ -1314,5 +1332,240 @@ describe('RelayPushServer end-to-end integration', () => {
       ok: false,
       error: 'ws_upgrade_rate_limited',
     });
+  });
+
+  it('supports machine delete & secret rotation, /healthz vs /readyz vs /v1/metrics, and maxMachines capacity', async () => {
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        registrationToken: 'admin-reg-token-123',
+        metricsToken: 'metrics-secret-456',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          maxMachines: 1,
+        },
+        enableLogs: false,
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+
+    // /healthz minimal ok & /readyz ready
+    const healthRes = await httpRequest({ port: addr.port, path: '/healthz' });
+    expect(healthRes.status).toBe(200);
+    expect(JSON.parse(healthRes.body.toString('utf8'))).toEqual({ ok: true, status: 'ok' });
+
+    const readyRes = await httpRequest({ port: addr.port, path: '/readyz' });
+    expect(readyRes.status).toBe(200);
+    expect(JSON.parse(readyRes.body.toString('utf8'))).toMatchObject({ ok: true, status: 'ready' });
+
+    // /v1/metrics requires valid token
+    const badMetrics = await httpRequest({ port: addr.port, path: '/v1/metrics' });
+    expect(badMetrics.status).toBe(401);
+
+    const okMetrics = await httpRequest({
+      port: addr.port,
+      path: '/v1/metrics',
+      headers: { authorization: 'Bearer metrics-secret-456' },
+    });
+    expect(okMetrics.status).toBe(200);
+    expect(JSON.parse(okMetrics.body.toString('utf8'))).toMatchObject({
+      ok: true,
+      registeredMachines: 0,
+      connectedMachines: 0,
+      storageHealthy: true,
+    });
+
+    // Register 1st machine -> 201; 2nd exceeds maxMachines=1 -> 503
+    const reg1 = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: { 'content-type': 'application/json', 'x-registration-token': 'admin-reg-token-123' },
+      body: JSON.stringify({ machineId: 'mac-mgmt01' }),
+    });
+    expect(reg1.status).toBe(201);
+    const m1 = JSON.parse(reg1.body.toString('utf8')) as { machineSecret: string };
+
+    const reg2 = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/register',
+      headers: { 'content-type': 'application/json', 'x-registration-token': 'admin-reg-token-123' },
+      body: JSON.stringify({ machineId: 'mac-mgmt02' }),
+    });
+    expect(reg2.status).toBe(503);
+
+    // Connect daemon then rotate secret -> old secret fails, new secret works
+    const daemon1 = await startMockMacDaemon({
+      relayPort: addr.port,
+      machineId: 'mac-mgmt01',
+      machineSecret: m1.machineSecret,
+    });
+    daemons.push(daemon1);
+    expect(relay.tunnelManager.isMachineOnline('mac-mgmt01')).toBe(true);
+
+    const rotRes = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/mac-mgmt01/rotate-secret',
+      headers: { authorization: `Bearer ${m1.machineSecret}` },
+    });
+    expect(rotRes.status).toBe(200);
+    const rotated = JSON.parse(rotRes.body.toString('utf8')) as { ok: boolean; machineSecret: string };
+    expect(rotated.ok).toBe(true);
+    expect(rotated.machineSecret).not.toBe(m1.machineSecret);
+    expect(relay.registry.verify('mac-mgmt01', m1.machineSecret)).toBe(false);
+    expect(relay.registry.verify('mac-mgmt01', rotated.machineSecret)).toBe(true);
+    expect(relay.tunnelManager.isMachineOnline('mac-mgmt01')).toBe(false);
+
+    // Delete machine with rotated secret
+    const delUnauth = await httpRequest({
+      port: addr.port,
+      method: 'DELETE',
+      path: '/v1/machines/mac-mgmt01',
+      headers: { authorization: `Bearer ${m1.machineSecret}` },
+    });
+    expect(delUnauth.status).toBe(401);
+
+    const delOk = await httpRequest({
+      port: addr.port,
+      method: 'DELETE',
+      path: '/v1/machines/mac-mgmt01',
+      headers: { authorization: `Bearer ${rotated.machineSecret}` },
+    });
+    expect(delOk.status).toBe(200);
+    expect(relay.registry.size()).toBe(0);
+
+    // markShuttingDown causes /readyz to return 503 while /healthz remains 200
+    relay.markShuttingDown();
+    const shuttingDownReady = await httpRequest({ port: addr.port, path: '/readyz' });
+    expect(shuttingDownReady.status).toBe(503);
+    const shuttingDownHealth = await httpRequest({ port: addr.port, path: '/healthz' });
+    expect(shuttingDownHealth.status).toBe(200);
+  });
+
+  it('negotiates WS subprotocols via ws_opened.protocol, supports federation WS, enforces stream caps, idle timeout, and tunnel push rate limit', async () => {
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          maxHttpStreamsPerMachine: 1,
+          maxWsStreamsPerMachine: 1,
+          httpStreamIdleTimeoutMs: 120,
+          machineMaxRequestsPerMinute: 2,
+        },
+        enableLogs: false,
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+
+    const macA = relay.registry.register({ machineId: 'mac-wsfed1', accountId: 'acct-ws' });
+    const macB = relay.registry.register({ machineId: 'mac-wsfed2', accountId: 'acct-ws' });
+    const macEvil = relay.registry.register({ machineId: 'mac-wsevil', accountId: 'acct-other' });
+
+    const daemonB = await startMockMacDaemon({
+      relayPort: addr.port,
+      machineId: 'mac-wsfed2',
+      machineSecret: macB.machineSecret,
+    });
+    daemons.push(daemonB);
+
+    // 1. Subprotocol negotiation + Federation WS upgrade (same account succeeds; client offers ['other', 'ax-pty-v2'] -> daemon picks 'ax-pty-v2')
+    const fedWs = new WebSocket(
+      `ws://127.0.0.1:${addr.port}/v1/federation/mac-wsfed2/m/v1/app/dev/pty`,
+      ['other-proto', 'ax-pty-v2'],
+      {
+        headers: {
+          'x-relay-machine-id': 'mac-wsfed1',
+          'x-relay-machine-secret': macA.machineSecret,
+        },
+      },
+    );
+    await new Promise<void>((resolve, reject) => {
+      fedWs.once('open', () => resolve());
+      fedWs.once('error', reject);
+    });
+    expect(fedWs.protocol).toBe('ax-pty-v2');
+
+    // 2. While 1st WS is open, 2nd WS hits maxWsStreamsPerMachine=1 -> 503
+    const wsCapStatus = await new Promise<number>((resolve) => {
+      const ws2 = new WebSocket(`ws://127.0.0.1:${addr.port}/m/v1/app/dev/pty`, {
+        headers: { host: 'mac-wsfed2.relay.localhost' },
+      });
+      ws2.once('unexpected-response', (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws2.once('error', () => {});
+    });
+    expect(wsCapStatus).toBe(503);
+
+    // Close 1st WS so slot frees up
+    await new Promise<void>((resolve) => {
+      fedWs.once('close', () => resolve());
+      fedWs.close(1000, 'done');
+    });
+
+    // 3. Cross-account Federation WS is rejected with 403
+    const crossFedStatus = await new Promise<number>((resolve) => {
+      const wsCross = new WebSocket(
+        `ws://127.0.0.1:${addr.port}/v1/federation/mac-wsfed2/m/v1/app/dev/pty`,
+        {
+          headers: {
+            'x-machine-id': 'mac-wsevil',
+            authorization: `Bearer ${macEvil.machineSecret}`,
+          },
+        },
+      );
+      wsCross.once('unexpected-response', (_req, res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      wsCross.once('error', () => {});
+    });
+    expect(crossFedStatus).toBe(403);
+
+    // 4. Non-SSE HTTP stream idle timeout cancels stalled stream after res_head
+    const stallErr = await new Promise<boolean>((resolve) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          path: '/m/v1/app/dev/stall',
+          headers: { host: 'mac-wsfed2.relay.localhost' },
+        },
+        (res) => {
+          expect(res.statusCode).toBe(200);
+          res.on('close', () => resolve(true));
+          res.on('error', () => resolve(true));
+        },
+      );
+      req.on('error', () => resolve(true));
+      req.end();
+    });
+    expect(stallErr).toBe(true);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(daemonB.cancelledStreams.some((c) => c.reason === 'stream_idle_timeout')).toBe(true);
+
+    // 5. Tunnel push_send enforces per-machine push rate limit (machineMaxRequestsPerMinute = 2)
+    const p1 = await daemonB.sendTunnelPush({
+      kind: 'background',
+      token: 'device-token-12345678',
+      environment: 'production',
+    });
+    const p2 = await daemonB.sendTunnelPush({
+      kind: 'background',
+      token: 'device-token-12345678',
+      environment: 'production',
+    });
+    const p3 = await daemonB.sendTunnelPush({
+      kind: 'background',
+      token: 'device-token-12345678',
+      environment: 'production',
+    });
+    expect(p1.ok).toBe(true);
+    expect(p2.ok).toBe(true);
+    expect(p3).toMatchObject({ ok: false, status: 429, reason: 'RateLimited' });
   });
 });

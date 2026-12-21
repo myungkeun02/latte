@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import type { RelayLogger } from './security.js';
+
+export const DEFAULT_REGISTRY_MAX_MACHINES = 5_000;
+const DEFAULT_PERSIST_DEBOUNCE_MS = 500;
 
 /** DNS-safe machine ID label (e.g. "mac-a1b2c3"), 2..63 lowercase alphanumeric + hyphens. */
 export const MACHINE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])$/;
@@ -49,6 +54,12 @@ export interface RegisteredMachineResult {
   createdAt: string;
 }
 
+export interface RotatedMachineSecretResult {
+  machineId: string;
+  machineSecret: string;
+  rotatedAt: string;
+}
+
 export interface SeedMachineConfig {
   machineId: string;
   machineSecret?: string;
@@ -61,6 +72,9 @@ export interface RelayMachineRegistryOptions {
   statePath?: string;
   seedMachines?: SeedMachineConfig[];
   now?: () => Date;
+  maxMachines?: number;
+  log?: RelayLogger;
+  persistDebounceMs?: number;
 }
 
 export function isReservedMachineId(machineId: string): boolean {
@@ -99,10 +113,20 @@ export class RelayMachineRegistry {
   private readonly records = new Map<string, MachineRecord>();
   private readonly statePath?: string;
   private readonly now: () => Date;
+  private readonly maxMachines: number;
+  private readonly log?: RelayLogger;
+  private readonly persistDebounceMs: number;
+  private storageError?: string;
+  private persistTimer?: NodeJS.Timeout;
+  private pendingAsyncPersist = false;
+  private activePersistPromise: Promise<void> | null = null;
 
   constructor(options: RelayMachineRegistryOptions = {}) {
     this.statePath = options.statePath;
     this.now = options.now ?? (() => new Date());
+    this.maxMachines = Math.max(1, options.maxMachines ?? DEFAULT_REGISTRY_MAX_MACHINES);
+    this.log = options.log;
+    this.persistDebounceMs = Math.max(0, options.persistDebounceMs ?? DEFAULT_PERSIST_DEBOUNCE_MS);
 
     if (this.statePath) {
       this.loadFromDisk();
@@ -134,7 +158,18 @@ export class RelayMachineRegistry {
     }
   }
 
+  getStorageError(): string | undefined {
+    return this.storageError;
+  }
+
+  isHealthy(): boolean {
+    return this.storageError === undefined;
+  }
+
   register(input: RegisterMachineInput = {}): RegisteredMachineResult {
+    if (this.records.size >= this.maxMachines) {
+      throw new Error(`Machine registry capacity reached (max ${this.maxMachines})`);
+    }
     const machineId = (input.machineId ?? generateMachineId()).toLowerCase();
     if (isReservedMachineId(machineId)) {
       throw new Error(`Reserved machineId: ${machineId}`);
@@ -158,7 +193,7 @@ export class RelayMachineRegistry {
       createdAt,
     };
     this.records.set(machineId, record);
-    this.persistToDisk();
+    this.persistToDiskSync();
 
     return {
       machineId,
@@ -166,6 +201,32 @@ export class RelayMachineRegistry {
       ...(record.accountId ? { accountId: record.accountId } : {}),
       ...(record.label ? { label: record.label } : {}),
       createdAt,
+    };
+  }
+
+  delete(machineId: string): boolean {
+    const normalized = machineId.toLowerCase();
+    if (!this.records.has(normalized)) return false;
+    this.records.delete(normalized);
+    this.persistToDiskSync();
+    return true;
+  }
+
+  rotateSecret(machineId: string, nextSecret?: string): RotatedMachineSecretResult | null {
+    const normalized = machineId.toLowerCase();
+    const record = this.records.get(normalized);
+    if (!record) return null;
+    const machineSecret = nextSecret ?? generateMachineSecret();
+    if (machineSecret.length < 16) {
+      throw new Error('machineSecret must be at least 16 characters');
+    }
+    record.secretHash = hashMachineSecret(machineSecret);
+    const rotatedAt = this.now().toISOString();
+    this.persistToDiskSync();
+    return {
+      machineId: normalized,
+      machineSecret,
+      rotatedAt,
     };
   }
 
@@ -185,6 +246,7 @@ export class RelayMachineRegistry {
     const record = this.records.get(machineId.toLowerCase());
     if (!record) return;
     record.lastSeenAt = this.now().toISOString();
+    this.schedulePersist();
   }
 
   /**
@@ -202,34 +264,123 @@ export class RelayMachineRegistry {
     return this.records.size;
   }
 
+  /**
+   * Schedules a debounced asynchronous atomic write to disk (used for high-frequency updates like `lastSeenAt`).
+   */
+  schedulePersist(): void {
+    if (!this.statePath) return;
+    this.pendingAsyncPersist = true;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+    }
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.triggerAsyncPersist();
+    }, this.persistDebounceMs);
+    this.persistTimer.unref?.();
+  }
+
+  /**
+   * Flushes any pending debounced persistence writes (call during graceful shutdown).
+   */
+  async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    if (this.activePersistPromise) {
+      await this.activePersistPromise;
+    }
+    if (this.pendingAsyncPersist && this.statePath) {
+      await this.triggerAsyncPersist();
+    }
+  }
+
+  private serializeState(): string {
+    return JSON.stringify({ version: 1, machines: Array.from(this.records.values()) }, null, 2);
+  }
+
+  private triggerAsyncPersist(): Promise<void> {
+    if (!this.statePath) return Promise.resolve();
+    if (this.activePersistPromise) {
+      this.pendingAsyncPersist = true;
+      return this.activePersistPromise;
+    }
+
+    const run = async (): Promise<void> => {
+      while (this.pendingAsyncPersist) {
+        this.pendingAsyncPersist = false;
+        await this.persistToDiskAsync();
+      }
+    };
+
+    this.activePersistPromise = run().finally(() => {
+      this.activePersistPromise = null;
+    });
+    return this.activePersistPromise;
+  }
+
   private loadFromDisk(): void {
     if (!this.statePath) return;
     try {
       if (!fs.existsSync(this.statePath)) return;
       const raw = fs.readFileSync(this.statePath, 'utf8');
       const parsed = JSON.parse(raw) as { machines?: MachineRecord[] };
-      if (!Array.isArray(parsed.machines)) return;
+      if (!Array.isArray(parsed.machines)) {
+        const reason = 'Registry state file missing machines array';
+        this.storageError = reason;
+        this.log?.({ level: 'error', event: 'registry_load_failed', reason });
+        return;
+      }
       for (const m of parsed.machines) {
         if (m && isValidMachineId(m.machineId) && typeof m.secretHash === 'string' && /^[a-f0-9]{64}$/.test(m.secretHash)) {
           this.records.set(m.machineId, m);
         }
       }
-    } catch {
-      // Ignore corrupt or unreadable state on boot; caller can inspect via health/logs.
+      this.storageError = undefined;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.storageError = `load_failed: ${reason}`;
+      this.log?.({ level: 'error', event: 'registry_load_failed', reason });
     }
   }
 
-  private persistToDisk(): void {
+  private persistToDiskSync(): void {
     if (!this.statePath) return;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    this.pendingAsyncPersist = false;
     try {
       const dir = path.dirname(this.statePath);
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const tmp = `${this.statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      const payload = JSON.stringify({ version: 1, machines: Array.from(this.records.values()) }, null, 2);
+      const payload = this.serializeState();
       fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, this.statePath);
-    } catch {
-      // Non-fatal persistence failure; keep in-memory state consistent.
+      this.storageError = undefined;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.storageError = `persist_failed: ${reason}`;
+      this.log?.({ level: 'error', event: 'registry_persist_failed', reason });
+    }
+  }
+
+  private async persistToDiskAsync(): Promise<void> {
+    if (!this.statePath) return;
+    try {
+      const dir = path.dirname(this.statePath);
+      await fsPromises.mkdir(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${this.statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      const payload = this.serializeState();
+      await fsPromises.writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 });
+      await fsPromises.rename(tmp, this.statePath);
+      this.storageError = undefined;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.storageError = `persist_failed: ${reason}`;
+      this.log?.({ level: 'error', event: 'registry_persist_failed', reason });
     }
   }
 }

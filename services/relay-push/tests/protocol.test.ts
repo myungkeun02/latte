@@ -173,9 +173,81 @@ describe('RelayMachineRegistry', () => {
     expect(isReservedMachineId('ADMIN')).toBe(true);
     expect(() => reg.register({ machineId: 'ADMIN' })).toThrow(/Reserved machineId/);
   });
+
+  it('enforces maxMachines cap, supports delete/rotateSecret, logs storage errors, and debounces lastSeenAt persistence', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reg-adv-'));
+    const statePath = path.join(tmpDir, 'machines.json');
+    const badPath = path.join(tmpDir, 'corrupt.json');
+    fs.writeFileSync(badPath, '{not valid json', 'utf8');
+
+    try {
+      const loadLogs: Array<{ level: string; event: string }> = [];
+      const badReg = new RelayMachineRegistry({
+        statePath: badPath,
+        log: (e) => loadLogs.push({ level: e.level, event: e.event }),
+      });
+      expect(badReg.isHealthy()).toBe(false);
+      expect(badReg.getStorageError()).toContain('load_failed');
+      expect(loadLogs.some((l) => l.level === 'error' && l.event === 'registry_load_failed')).toBe(true);
+
+      let clockMs = 1_750_000_000_000;
+      const reg = new RelayMachineRegistry({
+        statePath,
+        maxMachines: 2,
+        persistDebounceMs: 25,
+        now: () => new Date(clockMs),
+      });
+
+      const m1 = reg.register({ machineId: 'mac-cap01' });
+      const m2 = reg.register({ machineId: 'mac-cap02' });
+      expect(() => reg.register({ machineId: 'mac-cap03' })).toThrow(/capacity reached/);
+
+      // Rotate secret invalidates old secret
+      const rotated = reg.rotateSecret('mac-cap01');
+      expect(rotated).not.toBeNull();
+      expect(reg.verify('mac-cap01', m1.machineSecret)).toBe(false);
+      expect(reg.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+
+      // Debounced async persistence of lastSeenAt
+      clockMs += 5_000;
+      reg.touchLastSeen('mac-cap01');
+      await reg.flush();
+
+      const reloaded = new RelayMachineRegistry({ statePath });
+      expect(reloaded.get('mac-cap01')?.lastSeenAt).toBe(new Date(clockMs).toISOString());
+      expect(reloaded.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+
+      // Delete frees capacity and persists
+      expect(reg.delete('mac-cap02')).toBe(true);
+      expect(reg.delete('mac-cap02')).toBe(false);
+      expect(reg.verify('mac-cap02', m2.machineSecret)).toBe(false);
+      expect(reg.register({ machineId: 'mac-cap03' }).machineId).toBe('mac-cap03');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Config & Proxy Trust', () => {
+  it('defaults allowOpenRegistration to false in production and parses RELAY_MAX_MACHINES', () => {
+    const prodDefaults = loadConfigFromEnv({ NODE_ENV: 'production' });
+    expect(prodDefaults.allowOpenRegistration).toBe(false);
+    expect(prodDefaults.limits.maxMachines).toBe(5_000);
+
+    const prodExplicit = loadConfigFromEnv({
+      NODE_ENV: 'production',
+      RELAY_ALLOW_OPEN_REGISTRATION: 'true',
+      RELAY_MAX_MACHINES: '250',
+      RELAY_METRICS_TOKEN: 'metrics-tok',
+    });
+    expect(prodExplicit.allowOpenRegistration).toBe(true);
+    expect(prodExplicit.limits.maxMachines).toBe(250);
+    expect(prodExplicit.metricsToken).toBe('metrics-tok');
+
+    const devDefaults = loadConfigFromEnv({ NODE_ENV: 'development' });
+    expect(devDefaults.allowOpenRegistration).toBe(true);
+  });
+
   it('defaults trustProxy to false and parses RELAY_TRUST_PROXY + RELAY_TRUSTED_PROXIES', () => {
     const defaults = loadConfigFromEnv({});
     expect(defaults.trustProxy).toBe(false);
@@ -278,6 +350,24 @@ describe('Security guards', () => {
 
     clock += 15 * 60_000 + 1;
     expect(guard.checkBeforeRequest('10.0.0.1')).toEqual({ status: 'ok' });
+  });
+
+  it('enforces O(1) maxKeys cap on SlidingWindowLimiter', () => {
+    let clock = 1_000_000;
+    const limiter = new SlidingWindowLimiter(5, 60_000, () => clock, 3);
+    expect(limiter.consume('k1').allowed).toBe(true);
+    expect(limiter.consume('k2').allowed).toBe(true);
+    expect(limiter.consume('k3').allowed).toBe(true);
+    expect(limiter.size()).toBe(3);
+
+    // Adding 4th and 5th keys evicts oldest keys while staying capped at 3
+    expect(limiter.consume('k4').allowed).toBe(true);
+    expect(limiter.consume('k5').allowed).toBe(true);
+    expect(limiter.size()).toBe(3);
+
+    clock += 60_001;
+    limiter.prune();
+    expect(limiter.size()).toBe(0);
   });
 
   it('redacts sensitive query parameters from logged paths', () => {

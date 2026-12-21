@@ -25,6 +25,8 @@ export const MUTATING_DEV_TOOLS = new Set<string>([
   'dev.start',
   'dev.stop',
   'dev.steer',
+  'dev.attention.resolve',
+  'dev.attention.snooze',
   'memory.remember',
   'memory.forget',
 ]);
@@ -179,19 +181,49 @@ export function decideAsk(
 }
 
 /**
- * Keeps at most ONE question sentence in a reply ("ask one crisp question at a time").
+ * Keeps at most ONE question sentence in a reply ("ask one crisp question at a time"),
+ * preserving fenced code blocks (```...```) and intentional line breaks.
  */
 export function oneQuestion(reply: string): string {
-  const parts = reply.split(/(?<=[.!?。…])\s+|\n+/).filter((s) => s.trim());
+  if (!reply) return '';
   let seenQuestion = false;
-  const kept = parts.filter((s) => {
-    const isQ = /\?\s*$/.test(s.trim()) || CLARIFYING_ASK_RE.test(s);
-    if (!isQ) return true;
-    if (seenQuestion) return false;
-    seenQuestion = true;
-    return true;
-  });
-  return kept.join(' ').trim();
+  // Split while preserving fenced code blocks intact
+  const segments = reply.split(/(```[\s\S]*?```)/g);
+  const outSegments: string[] = [];
+
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (seg.startsWith('```') && seg.endsWith('```') && seg.length >= 6) {
+      outSegments.push(seg);
+      continue;
+    }
+
+    const lines = seg.split('\n');
+    const keptLines: string[] = [];
+    for (const line of lines) {
+      if (!line.trim()) {
+        keptLines.push(line);
+        continue;
+      }
+      const sentences = line.split(/(?<=[.!?。…])\s+/).filter((s) => s.trim());
+      const keptSentences: string[] = [];
+      for (const s of sentences) {
+        const isQ = /\?\s*$/.test(s.trim()) || CLARIFYING_ASK_RE.test(s);
+        if (!isQ) {
+          keptSentences.push(s);
+        } else if (!seenQuestion) {
+          seenQuestion = true;
+          keptSentences.push(s);
+        }
+      }
+      if (keptSentences.length > 0) {
+        keptLines.push(keptSentences.join(' '));
+      }
+    }
+    outSegments.push(keptLines.join('\n'));
+  }
+
+  return outSegments.join('').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**

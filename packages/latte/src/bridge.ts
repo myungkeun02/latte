@@ -218,7 +218,14 @@ export interface DevStudioBridge {
 /*  LlmExecutor & LocalCliLlmExecutor                                          */
 /* -------------------------------------------------------------------------- */
 
-export type LlmVendor = 'claude' | 'codex' | 'gemini' | 'agy' | 'deepseek' | 'openai-compat';
+export type LlmVendor = 'claude' | 'codex' | 'gemini' | 'opencode' | 'agy' | 'deepseek' | 'openai-compat';
+
+export interface LlmImageRef {
+  path?: string;
+  url?: string;
+  name?: string;
+  contentType?: string;
+}
 
 export interface LlmCompletionRequest {
   prompt: string;
@@ -226,6 +233,7 @@ export interface LlmCompletionRequest {
   model?: string;
   vendor?: LlmVendor;
   jsonSchema?: Record<string, unknown>;
+  images?: LlmImageRef[];
   signal?: AbortSignal;
   timeoutMs?: number;
   cwd?: string;
@@ -257,7 +265,7 @@ export interface LocalCliLlmExecutorOptions {
   /** Preferred order of providers to try when `req.vendor` is not specified. */
   preferredOrder?: LlmVendor[];
   /** Explicit executable overrides (e.g. `{ claude: '/usr/local/bin/claude' }`). */
-  binaries?: Partial<Record<'claude' | 'codex' | 'agy' | 'gemini', string>>;
+  binaries?: Partial<Record<'claude' | 'codex' | 'agy' | 'gemini' | 'opencode', string>>;
   /** Optional OpenAI-compatible HTTP endpoint (Ollama, LM Studio, vLLM, DeepSeek, etc.). */
   openAiCompat?: OpenAiCompatConfig;
   /** Default command timeout in milliseconds (default: 120_000). */
@@ -598,7 +606,7 @@ function buildCombinedPrompt(req: LlmCompletionRequest): string {
  */
 export class LocalCliLlmExecutor implements LlmExecutor {
   private readonly order: LlmVendor[];
-  private readonly binaries: Partial<Record<'claude' | 'codex' | 'agy' | 'gemini', string>>;
+  private readonly binaries: Partial<Record<'claude' | 'codex' | 'agy' | 'gemini' | 'opencode', string>>;
   private readonly openAiCompat?: OpenAiCompatConfig;
   private readonly defaultTimeoutMs: number;
   private readonly defaultCwd?: string;
@@ -633,7 +641,7 @@ export class LocalCliLlmExecutor implements LlmExecutor {
     return os.tmpdir();
   }
 
-  private resolveBin(cli: 'claude' | 'codex' | 'agy' | 'gemini'): string | null {
+  private resolveBin(cli: 'claude' | 'codex' | 'agy' | 'gemini' | 'opencode'): string | null {
     const override = this.binaries[cli];
     if (this.hasBinaryFn) {
       return this.hasBinaryFn(override ?? cli) ? (override ?? cli) : null;
@@ -698,6 +706,11 @@ export class LocalCliLlmExecutor implements LlmExecutor {
       }
       case 'gemini': {
         args = ['-p', ''];
+        if (req.model) args.push('--model', req.model);
+        break;
+      }
+      case 'opencode': {
+        args = ['run'];
         if (req.model) args.push('--model', req.model);
         break;
       }

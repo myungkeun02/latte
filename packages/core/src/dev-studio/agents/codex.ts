@@ -331,6 +331,14 @@ export class CodexConnection implements AgentConnection {
 
   close(): void {
     this._alive = false;
+    const t = this.turn;
+    if (t) {
+      this.turn = undefined;
+      t.resolve({ ok: false, cancelled: true, error: 'Codex 연결이 닫혔어요.' });
+    }
+    if (this.self) {
+      this.endSelf({ ok: false, cancelled: true, error: 'Codex 연결이 닫혔어요.' });
+    }
     this.peer?.wire.close();
   }
 

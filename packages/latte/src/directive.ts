@@ -37,6 +37,15 @@ interface PatternSpec {
   directive: ModelDirective;
 }
 
+const MENTION_PATTERNS: PatternSpec[] = [
+  { re: /(?:^|\s)@claude\b/i, directive: { label: 'Claude', vendor: 'claude' } },
+  { re: /(?:^|\s)@codex\b/i, directive: { label: 'Codex', vendor: 'codex' } },
+  { re: /(?:^|\s)@gemini\b/i, directive: { label: 'Gemini', vendor: 'gemini' } },
+  { re: /(?:^|\s)@opencode\b/i, directive: { label: 'OpenCode', vendor: 'opencode' } },
+  { re: /(?:^|\s)@agy\b/i, directive: { label: 'Antigravity CLI', vendor: 'agy' } },
+  { re: /(?:^|\s)@deepseek\b/i, directive: { label: 'DeepSeek', vendor: 'deepseek' } },
+];
+
 const PATTERNS: PatternSpec[] = [
   {
     re: /\bclaude\s*opus\b|클로드\s*오퍼스|오퍼스/i,
@@ -59,6 +68,10 @@ const PATTERNS: PatternSpec[] = [
     directive: { label: 'Gemini', vendor: 'gemini' },
   },
   {
+    re: /\bopen\s*code\b|오픈\s*코드/i,
+    directive: { label: 'OpenCode', vendor: 'opencode' },
+  },
+  {
     re: /\bdeep\s*seek\b|딥\s*시크|딥\s*식/i,
     directive: { label: 'DeepSeek', vendor: 'deepseek' },
   },
@@ -77,6 +90,15 @@ export function detectModelDirective(
 ): ModelDirective | null {
   const t = text.trim();
   if (!t) return null;
+
+  for (const { re, directive } of MENTION_PATTERNS) {
+    if (!re.test(t)) continue;
+    const disabledReason = opts?.disabledVendors?.[directive.vendor];
+    if (disabledReason) {
+      return { ...directive, unsupported: disabledReason };
+    }
+    return { ...directive };
+  }
 
   for (const { re, directive } of PATTERNS) {
     const m = re.exec(t);

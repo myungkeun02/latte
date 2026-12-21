@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/myungkeun02/latte?style=flat-square&color=111111&label=macOS%20Download)](https://github.com/myungkeun02/latte/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
-[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#apple-native-experience)
 
 **English · [한국어](./README.ko.md)**
@@ -42,7 +42,7 @@ AI coding workflows today shatter across half a dozen terminals, separate vendor
 
 ## 🧠 Built-In Multi-Model Cross-Review Harness
 
-Unlike tools that leave orchestration up to manual prompts, AX DevStudio ships with an **Auto-Orchestrate & Cross-Vendor Review Harness** built directly into the runtime (`packages/core/src/dev-studio/harness.ts`) and turned **ON by default** (toggleable per session with one click in the composer):
+Unlike tools that leave orchestration up to manual prompts, **Latte** ships with an **Auto-Orchestrate & Cross-Vendor Review Harness** built directly into the runtime (`packages/core/src/dev-studio/harness.ts`) and turned **ON by default** (toggleable per session with one click in the composer):
 
 ```mermaid
 flowchart LR
@@ -60,7 +60,7 @@ flowchart LR
 
 - **Dynamic Team Recommendation**: Inspects the actual CLIs installed on your machine via `model-catalog.ts` and assigns complementary flagship models across distinct model families — no stale hardcoded model lists.
 - **Strict Cross-Vendor Verification**: Reviewers are always selected from a **different model family** than the implementer (`collab.ts` enforces this at code level; `harness.ts` encodes it into every orchestration DAG).
-- **3-Strike Circuit Breaker & Auto-Wake**: Worker tasks retry up to 3 times without tripping on rate-limit holds; when all workers settle, AX DevStudio wakes the main session once with an aggregated report.
+- **3-Strike Circuit Breaker & Auto-Wake**: Worker tasks retry up to 3 times without tripping on rate-limit holds; when all workers settle, Latte wakes the main session once with an aggregated report.
 - **Built-In Visual QA Tools (`ax` MCP Server)**: Every agent receives standardized stdio MCP tools across Claude, Codex, and ACP CLIs:
   - Orchestration: `orchestrate_plan`, `worker_status`, `worker_read`, `worker_send`, `propose_subsession`, `consult_agent`, `cleanup_children`, `wait_for_ci`
   - Visual & Interactive QA: `browser_show`, `browser_qa` (`aside` / Chromium), `sim_status`, `sim_boot`, `sim_screenshot`, `sim_open_url`
@@ -117,8 +117,8 @@ flowchart TB
 | [`packages/core`](./packages/core) | `@ax-devstudio/core` | Zero-DB DevStudio engine: live model catalog, multi-model cross-review harness, keep-alive `AgentPool`, Auto-Mode safety policy, `CollabRunner`, `OrchestrationDesk`, `FanoutDesk`, `simulator.ts` (`simctl`), `browser-qa.ts` (`aside`/Chromium), `DevHub`, and stdio `ax` MCP server. |
 | [`packages/latte`](./packages/latte) | `@ax-devstudio/latte` | Zero-Postgres Dev-Only Control Tower (`node:sqlite`, Act-First planner, 14 dev tools, proactive briefings, inline `LatteAsk` HTTP/SSE). |
 | [`packages/daemon`](./packages/daemon) | `@ax-devstudio/daemon` | Standalone HTTP/SSE/PTY daemon, QR pairing, Relay tunnel client, Push/Live Activity monitor, safe CLI auto-updater, and `ax-devstudio` CLI. |
-| [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | Privacy-by-design Cloud Relay (per-machine subdomain isolation, zero-buffered SSE, lockout guard) + APNs HTTP/2 Push server (`Dockerfile` + `fly.toml.example`). |
-| [`apple`](./apple) | `AXDevStudio` + `StudioCore` | Native SwiftUI macOS / iPadOS / iOS / Widgets apps (XcodeGen + Swift Package). |
+| [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | Privacy-by-design Cloud Relay (per-machine subdomain isolation, zero-buffered SSE, lockout guard) + APNs HTTP/2 Push server (`Dockerfile`, `docker-compose.yml`, `Caddyfile.example`, `fly.toml.example`). |
+| [`apple`](./apple) | `Latte` (`AXDevStudio`) + `StudioCore` | Native SwiftUI macOS / iPadOS / iOS / Widgets apps (XcodeGen + Swift Package). |
 
 ---
 
@@ -138,20 +138,20 @@ flowchart TB
 
 ### Option A: One-Line macOS Install (Apple Silicon · No Xcode Required)
 
-Requires **macOS 26.1+** and **Node.js 22+** (`brew install node`):
+Requires **macOS 26.1+** and **Node.js 22.13+** (`brew install node`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/myungkeun02/latte/main/scripts/install.sh | bash
 ```
 
-Or download `Latte-v0.1.0-macOS-arm64.zip` directly from [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest) and drag `Latte.app` into `/Applications`.
+The installer verifies the release archive's SHA-256 checksum (`shasum -a 256 -c`), installs to `/Applications` (falling back to `~/Applications` if non-writable), and supports pinning a tag via `LATTE_VERSION=v0.1.0`. Or download `Latte-v0.1.0-macOS-arm64.zip` (or `.dmg`) directly from [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest) and drag `Latte.app` into `/Applications`.
 
 ### Option B: Build from Source
 
 ### Prerequisites
-- **Node.js 22+** (Node 24 recommended for built-in `node:sqlite`) and **pnpm**
+- **Node.js 22.13+** (Node 24 LTS recommended for unflagged `node:sqlite`) and **pnpm**
 - One or more official coding CLIs installed (`claude`, `codex`, `agy`, `opencode`, `gemini`, optionally `aside`)
-- For Apple native apps: **macOS 26.1+ / Xcode 27+** and [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
+- For Apple native apps: **macOS 26.1+ / Xcode 26+** and [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
 
 ### 1. Clone, Build & Test the Backend
 
@@ -176,7 +176,7 @@ On first launch, **Latte** automatically starts the bundled local daemon, connec
 ### 3. Pair Your iPhone / iPad (Optional)
 
 - **Same Wi-Fi / LAN**: Click the QR icon (`⇧⌘P`) in the sidebar footer and scan from the iOS app.
-- **Anywhere via Self-Hosted Cloud Relay**: See [`services/relay-push/README.md`](./services/relay-push/README.md) for 1-command Docker / Fly.io deployment:
+- **Anywhere via Self-Hosted Cloud Relay**: See [`services/relay-push/README.md`](./services/relay-push/README.md) for 1-command Docker Compose + Caddy / Fly.io deployment:
 
 ```bash
 # 1. Start or deploy the relay

@@ -557,6 +557,7 @@ export class FanoutDesk {
       }
     }
     await deleteStudioSession(this.runner.deps.axHome, v.sessionId).catch(() => false);
+    this.runner.clearDeletedSession(v.sessionId);
     // Delete only temporary fanout branches belonging to this variant (never main/master).
     if (
       v.branch
@@ -758,15 +759,21 @@ export class FanoutDesk {
               );
             }
           }
-          // Also reject modifying any existing symlink on disk (even if the diff omitted mode headers).
+          // Reject modifying any existing symlink or traversing through any symlinked parent directory on disk.
           for (const p of affectedPaths) {
-            try {
-              const st = await fs.lstat(path.resolve(targetDir, p));
-              if (st.isSymbolicLink()) {
-                throw appErr(400, 'invalid_hunk', `기존 심볼릭 링크(${p})는 패치로 수정할 수 없어요.`);
+            const segs = p.split(/[\\/]/).filter(Boolean);
+            let cur = targetDir;
+            for (const seg of segs) {
+              cur = path.resolve(cur, seg);
+              try {
+                const st = await fs.lstat(cur);
+                if (st.isSymbolicLink()) {
+                  throw appErr(400, 'invalid_hunk', `기존 심볼릭 링크(${p})는 패치로 수정할 수 없어요.`);
+                }
+              } catch (e) {
+                if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') break;
+                throw e;
               }
-            } catch (e) {
-              if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
             }
           }
           const check = await gitWithStdin(targetDir, ['apply', '--check', '--recount'], combined);

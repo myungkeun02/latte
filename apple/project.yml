@@ -40,14 +40,6 @@ targets:
       - sdk: AVKit.framework
       - target: AXDevStudioWidgets
         embed: true
-    entitlements:
-      path: Apps/iOS/AXStudioiOS.entitlements
-      properties:
-        aps-environment: development
-        keychain-access-groups:
-          - $(AppIdentifierPrefix)dev.axstudio.shared
-        com.apple.security.application-groups:
-          - group.dev.axstudio
     info:
       path: Apps/iOS/Info.plist
       properties:
@@ -86,6 +78,11 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Apps/iOS/AXStudioiOS.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Apps/iOS/AXStudioiOS.Release.entitlements
   AXDevStudioWidgets:
     type: app-extension
     platform: iOS

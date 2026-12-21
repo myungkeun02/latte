@@ -45,6 +45,12 @@ export interface LiveActivityPushInput {
   alert?: { title: string; body: string; sound?: string };
 }
 
+export interface NotificationPreferences {
+  notifyChat: boolean;
+  notifyApprovals: boolean;
+  notifySessionDone: boolean;
+}
+
 export interface RelayPushClientOptions {
   relayUrl?: string;
   machineId?: string;
@@ -52,27 +58,47 @@ export interface RelayPushClientOptions {
   tunnel?: RelayTunnelClient;
   devices?: AppDeviceStore;
   fetchImpl?: typeof fetch;
+  getNotificationPrefs?: () => NotificationPreferences;
   onLog?: (line: string) => void;
 }
 
 export class RelayPushClient {
   private readonly fetchImpl: typeof fetch;
   private tunnel?: RelayTunnelClient;
+  private relayUrl?: string;
+  private machineId?: string;
+  private machineSecret?: string;
 
   constructor(private readonly opts: RelayPushClientOptions) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.tunnel = opts.tunnel;
+    this.relayUrl = opts.relayUrl;
+    this.machineId = opts.machineId;
+    this.machineSecret = opts.machineSecret;
   }
 
   setTunnel(tunnel: RelayTunnelClient | undefined): void {
     this.tunnel = tunnel;
   }
 
+  setRelayConfig(config: { relayUrl?: string; machineId?: string; machineSecret?: string }): void {
+    this.relayUrl = config.relayUrl;
+    if (config.machineId !== undefined) this.machineId = config.machineId;
+    if (config.machineSecret !== undefined) this.machineSecret = config.machineSecret;
+  }
+
   get enabled(): boolean {
-    return Boolean(this.tunnel?.isConnected || (this.opts.relayUrl && this.opts.machineId && this.opts.machineSecret));
+    return Boolean(this.tunnel?.isConnected || (this.relayUrl && this.machineId && this.machineSecret));
   }
 
   async sendAlert(input: AlertPushInput, deviceId?: string): Promise<RelayPushResult> {
+    const prefs = this.opts.getNotificationPrefs?.();
+    if (prefs && !prefs.notifyChat) {
+      const kind = typeof input.data?.kind === 'string' ? input.data.kind : '';
+      if (input.category === 'AX_CARD' || kind === 'latte_chat' || kind === 'chat') {
+        return { ok: true, status: 204, reason: 'muted_by_settings', shouldClearToken: false };
+      }
+    }
     const payload: Record<string, unknown> = {
       kind: 'alert',
       token: input.token,
@@ -128,18 +154,18 @@ export class RelayPushClient {
   }
 
   private async dispatchHttp(payload: Record<string, unknown>): Promise<RelayPushResult> {
-    if (!this.opts.relayUrl || !this.opts.machineId || !this.opts.machineSecret) {
+    if (!this.relayUrl || !this.machineId || !this.machineSecret) {
       return { ok: false, status: 503, reason: 'relay_not_configured', shouldClearToken: false };
     }
-    const base = this.opts.relayUrl.trim().replace(/\/+$/, '');
+    const base = this.relayUrl.trim().replace(/\/+$/, '');
     const res = await this.fetchImpl(`${base}/v1/push/send`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.opts.machineSecret}`,
-        'X-Machine-Id': this.opts.machineId,
+        Authorization: `Bearer ${this.machineSecret}`,
+        'X-Machine-Id': this.machineId,
       },
-      body: JSON.stringify({ ...payload, machineId: this.opts.machineId }),
+      body: JSON.stringify({ ...payload, machineId: this.machineId }),
     });
     const parsed = (await res.json().catch(() => ({}))) as Partial<RelayPushResult>;
     return {
@@ -186,6 +212,7 @@ export interface DevAlertMonitorOptions {
   devices: AppDeviceStore;
   push: RelayPushClient;
   hasActiveStream: (deviceId: string) => boolean;
+  getNotificationPrefs?: () => NotificationPreferences;
   minTurnMs?: number;
   doneGapMs?: number;
   now?: () => number;
@@ -231,52 +258,62 @@ export class DevAlertMonitor {
 
     if (!wasRunning && running) entry.runningSince = now;
 
+    const prefs = this.opts.getNotificationPrefs?.();
+    const allowApprovals = prefs?.notifyApprovals ?? true;
+    const allowSessionDone = prefs?.notifySessionDone ?? true;
+
     // 1. Permission / Owner Ask wait alerts
     if (s.waiting?.id) {
       const wid = s.waiting.id;
       if (s.waiting.kind === 'owner_ask') {
         if (!entry.asks.has(wid)) {
           entry.asks.add(wid);
-          await this.broadcastAlert({
-            category: 'DEV_ASK',
-            collapseId: devCollapseId('ask', s.id),
-            interruptionLevel: 'time-sensitive',
-            threadId: s.id,
-            alert: {
-              title: `질문 · ${shortTitle(s)}`,
-              body: waitingLineOf(s.waiting),
-            },
-            data: { devSession: s.id, askId: wid, kind: 'dev_ask' },
-          });
+          if (allowApprovals) {
+            await this.broadcastAlert({
+              category: 'DEV_ASK',
+              collapseId: devCollapseId('ask', s.id),
+              interruptionLevel: 'time-sensitive',
+              threadId: s.id,
+              alert: {
+                title: `질문 · ${shortTitle(s)}`,
+                body: waitingLineOf(s.waiting),
+              },
+              data: { devSession: s.id, askId: wid, kind: 'dev_ask' },
+            });
+          }
         }
       } else if (s.waiting.kind === 'proposal') {
         if (!entry.perms.has(wid)) {
           entry.perms.add(wid);
+          if (allowApprovals) {
+            await this.broadcastAlert({
+              category: 'AX_OPEN',
+              collapseId: devCollapseId('wait', s.id),
+              interruptionLevel: 'time-sensitive',
+              threadId: s.id,
+              alert: {
+                title: `제안 확인 · ${shortTitle(s)}`,
+                body: waitingLineOf(s.waiting),
+              },
+              data: { devSession: s.id, proposalId: wid, kind: 'dev_proposal' },
+            });
+          }
+        }
+      } else if (!entry.perms.has(wid)) {
+        entry.perms.add(wid);
+        if (allowApprovals) {
           await this.broadcastAlert({
-            category: 'AX_OPEN',
+            category: 'DEV_PERM',
             collapseId: devCollapseId('wait', s.id),
             interruptionLevel: 'time-sensitive',
             threadId: s.id,
             alert: {
-              title: `제안 확인 · ${shortTitle(s)}`,
+              title: `승인 대기중 · ${shortTitle(s)}`,
               body: waitingLineOf(s.waiting),
             },
-            data: { devSession: s.id, proposalId: wid, kind: 'dev_proposal' },
+            data: { devSession: s.id, permId: wid, kind: 'dev_perm' },
           });
         }
-      } else if (!entry.perms.has(wid)) {
-        entry.perms.add(wid);
-        await this.broadcastAlert({
-          category: 'DEV_PERM',
-          collapseId: devCollapseId('wait', s.id),
-          interruptionLevel: 'time-sensitive',
-          threadId: s.id,
-          alert: {
-            title: `승인 대기중 · ${shortTitle(s)}`,
-            body: waitingLineOf(s.waiting),
-          },
-          data: { devSession: s.id, permId: wid, kind: 'dev_perm' },
-        });
       }
     }
 
@@ -285,33 +322,37 @@ export class DevAlertMonitor {
       const errored = s.status === 'error' || (s.status === 'idle' && s.lastTurnStatus === 'error');
       const stopped = s.lastTurnStatus === 'stopped';
       if (errored) {
-        await this.broadcastAlert({
-          category: 'AX_OPEN',
-          collapseId: devCollapseId('end', s.id),
-          interruptionLevel: 'time-sensitive',
-          threadId: s.id,
-          alert: {
-            title: `세션이 오류로 멈췄어요 · ${shortTitle(s)}`,
-            body: (s.lastLine || '실행 중 오류가 발생했어요.').slice(0, 180),
-          },
-          data: { devSession: s.id, kind: 'dev_error' },
-        });
+        if (allowSessionDone) {
+          await this.broadcastAlert({
+            category: 'AX_OPEN',
+            collapseId: devCollapseId('end', s.id),
+            interruptionLevel: 'time-sensitive',
+            threadId: s.id,
+            alert: {
+              title: `세션이 오류로 멈췄어요 · ${shortTitle(s)}`,
+              body: (s.lastLine || '실행 중 오류가 발생했어요.').slice(0, 180),
+            },
+            data: { devSession: s.id, kind: 'dev_error' },
+          });
+        }
       } else if (!stopped) {
         const ranMs = entry.runningSince !== undefined ? now - entry.runningSince : this.minTurnMs;
         const sinceLastDone = entry.lastDoneAt !== undefined ? now - entry.lastDoneAt : Infinity;
         if (ranMs >= this.minTurnMs && sinceLastDone >= this.doneGapMs) {
           entry.lastDoneAt = now;
-          await this.broadcastAlert({
-            category: 'AX_OPEN',
-            collapseId: devCollapseId('end', s.id),
-            interruptionLevel: 'active',
-            threadId: s.id,
-            alert: {
-              title: `작업을 끝냈어요 · ${shortTitle(s)}`,
-              body: (s.lastLine || '작업이 완료됐어요.').slice(0, 180),
-            },
-            data: { devSession: s.id, kind: 'dev_done' },
-          });
+          if (allowSessionDone) {
+            await this.broadcastAlert({
+              category: 'AX_OPEN',
+              collapseId: devCollapseId('end', s.id),
+              interruptionLevel: 'active',
+              threadId: s.id,
+              alert: {
+                title: `작업을 끝냈어요 · ${shortTitle(s)}`,
+                body: (s.lastLine || '작업이 완료됐어요.').slice(0, 180),
+              },
+              data: { devSession: s.id, kind: 'dev_done' },
+            });
+          }
         }
       }
       delete entry.runningSince;

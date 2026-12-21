@@ -75,7 +75,18 @@ Before exposing `@ax-devstudio/relay-push` to the public internet:
 
 ## Self-Hosting
 
-### Docker
+### Docker Compose + Caddy (Recommended)
+
+```bash
+cd services/relay-push
+cp .env.example .env
+cp Caddyfile.example Caddyfile
+# Edit .env (set RELAY_BASE_DOMAIN, RELAY_REGISTRATION_TOKEN, and optional APNs credentials)
+# Edit Caddyfile (replace relay.example.com with your domain)
+docker compose up -d --build
+```
+
+### Docker (Standalone)
 
 Build from the repository root:
 
@@ -86,12 +97,20 @@ docker run -d \
   -p 8787:8787 \
   -v ax-relay-data:/data \
   -e RELAY_BASE_DOMAIN=relay.your-domain.com \
+  -e RELAY_REGISTRATION_TOKEN="$(openssl rand -hex 32)" \
   -e RELAY_STATE_PATH=/data/machines.json \
   -e APNS_BUNDLE_ID=dev.axstudio.app \
   ax-devstudio/relay-push
 ```
 
 Put a reverse proxy (Caddy, Nginx, Cloudflare, or Fly.io) with wildcard TLS (`*.relay.your-domain.com`) in front of port `8787`.
+
+### Health, Readiness & Metrics Endpoints
+
+- `GET /healthz`: minimal liveness probe (`200 { ok: true, status: "ok" }`).
+- `GET /readyz`: readiness probe — returns `503` during graceful shutdown or if registry storage encounters read/write errors.
+- `GET /v1/metrics`: token-protected operational snapshot (`Authorization: Bearer <RELAY_METRICS_TOKEN>` or `X-Metrics-Token`, falling back to `RELAY_REGISTRATION_TOKEN`).
+- `DELETE /v1/machines/:id` and `POST /v1/machines/:id/rotate-secret`: authenticated by either the machine's current secret or `RELAY_REGISTRATION_TOKEN`.
 
 ### Fly.io (Single Command)
 

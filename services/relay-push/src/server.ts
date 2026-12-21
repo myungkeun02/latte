@@ -31,6 +31,7 @@ export interface RelayPushServer {
   readonly security: RelaySecurityGuards;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   address(): AddressInfo | null;
+  markShuttingDown(): void;
   close(): Promise<void>;
 }
 
@@ -55,12 +56,15 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
   const config = mergeConfig(options.config);
   const log = options.log ?? createDefaultLogger(config.enableLogs);
   const startedAt = Date.now();
+  let shuttingDown = false;
 
   const registry =
     options.registry ??
     new RelayMachineRegistry({
       statePath: config.statePath,
       seedMachines: config.seedMachines,
+      maxMachines: config.limits.maxMachines,
+      log,
     });
 
   const apns =
@@ -105,12 +109,21 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
   const tunnelManager = new TunnelManager({
     registry,
     apns,
+    security,
     log,
     heartbeatIntervalMs: config.limits.heartbeatIntervalMs,
     heartbeatTimeoutMs: config.limits.heartbeatTimeoutMs,
     maxUploadBytes: config.limits.maxUploadBytes,
     maxResponseBytes: config.limits.maxResponseBytes,
     chunkSizeBytes: config.limits.chunkSizeBytes,
+    maxHttpStreamsPerMachine: config.limits.maxHttpStreamsPerMachine,
+    maxWsStreamsPerMachine: config.limits.maxWsStreamsPerMachine,
+    maxConcurrentPushesPerMachine: config.limits.maxConcurrentPushesPerMachine,
+    httpStreamIdleTimeoutMs: config.limits.httpStreamIdleTimeoutMs,
+    clientWsPingIntervalMs: config.limits.clientWsPingIntervalMs,
+    clientWsPongTimeoutMs: config.limits.clientWsPongTimeoutMs,
+    tunnelHighWaterMarkBytes: config.limits.tunnelHighWaterMarkBytes,
+    clientWsMaxBufferedBytes: config.limits.clientWsMaxBufferedBytes,
   });
 
   const routerDeps: RouterDeps = {
@@ -121,6 +134,7 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
     security,
     log,
     startedAt,
+    isShuttingDown: () => shuttingDown,
   };
 
   const server = http.createServer((req, res) => {
@@ -185,10 +199,16 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
       return addr && typeof addr !== 'string' ? addr : null;
     },
 
+    markShuttingDown(): void {
+      shuttingDown = true;
+    },
+
     async close(): Promise<void> {
+      shuttingDown = true;
       clearInterval(pruneTimer);
       tunnelManager.closeAll();
       apns.close();
+      await registry.flush();
       await new Promise<void>((resolve) => {
         if (!server.listening) {
           resolve();

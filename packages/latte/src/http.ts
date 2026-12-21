@@ -23,7 +23,7 @@ import {
   MAX_LATTE_ATTACH_BYTES,
   type LatteService,
 } from './service.js';
-import type { CardAnswerBody, MessageAttachment } from './types.js';
+import type { AppEvent, CardAnswerBody, MessageAttachment } from './types.js';
 
 export interface LatteHttpHandlerOptions {
   /** Base URL prefix (default: `'/m/v1/app'`). */
@@ -45,6 +45,14 @@ export type LatteHttpHandler = (
 
 const ID_RE = /^[A-Za-z0-9._:-]{1,120}$/;
 const SAFE_ATTACHMENT_URL_RE = /^(?:latte\/files\/[A-Za-z0-9_-]{16,40}|dev\/attach\/(?:[a-z0-9][a-z0-9-]{0,30}\/)?[A-Za-z0-9_-]{16,40})$/;
+
+export function safeDecodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
 
 function decodeHeaderValue(raw: string | string[] | undefined): string {
   const s = (Array.isArray(raw) ? raw[0] : raw) ?? '';
@@ -285,24 +293,82 @@ export function createLatteHttpHandler(
         return true;
       }
 
-      // Replay missed events when Last-Event-ID / ?after= is supplied
+      // Subscribe BEFORE replay so no live events emitted during replay are lost or duplicated.
+      let replaying = true;
+      let lastSentSeq = afterSeq ?? 0;
+      const buffered: AppEvent[] = [];
+
+      const writeEvent = (ev: AppEvent): boolean => {
+        if (ev.seq <= lastSentSeq) return true;
+        lastSentSeq = ev.seq;
+        return safeWriteRaw(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      };
+
+      unsub = service.store.subscribe((ev) => {
+        if (replaying) {
+          buffered.push(ev);
+          return;
+        }
+        writeEvent(ev);
+      });
+
+      // Replay missed events when Last-Event-ID / ?after= is supplied; emit `resync` if > 200 missed.
       if (afterSeq !== undefined) {
-        const missed = service.store.listEvents({ afterSeq, limit: 200 });
-        for (const ev of missed) {
-          if (!safeWriteRaw(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`)) {
+        const page = service.store.listEventsPage({ afterSeq, limit: 200 });
+        if (page.hasMore) {
+          lastSentSeq = page.lastSeq;
+          if (
+            !safeWriteRaw(
+              `event: resync\ndata: ${JSON.stringify({ reason: 'too_many_missed', afterSeq, lastSeq: page.lastSeq })}\n\n`,
+            )
+          ) {
             return true;
+          }
+        } else {
+          for (const ev of page.events) {
+            if (!writeEvent(ev)) {
+              return true;
+            }
           }
         }
       }
 
-      unsub = service.store.subscribe((ev) => {
-        safeWriteRaw(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
-      });
+      replaying = false;
+      for (const ev of buffered) {
+        if (!writeEvent(ev)) {
+          return true;
+        }
+      }
+      buffered.length = 0;
 
       keepalive = setInterval(() => {
         safeWriteRaw(': keepalive\n\n');
       }, keepaliveMs);
       keepalive.unref?.();
+      return true;
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /*  GET /m/v1/app/search?q= — Full-Text Timeline Search (FTS5)             */
+    /* ---------------------------------------------------------------------- */
+    if (rest === 'search') {
+      if (method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+      const q = (url.searchParams.get('q') ?? '').trim();
+      if (!q) {
+        sendJson(res, 400, { ok: false, error: 'query_required' });
+        return true;
+      }
+      const limitParam = url.searchParams.get('limit');
+      const limit = limitParam !== null && /^\d+$/.test(limitParam) ? Number(limitParam) : undefined;
+      const channelParam = url.searchParams.get('channel');
+      const results = service.store.searchEvents(q, {
+        limit,
+        ...(channelParam !== null ? { channel: channelParam } : {}),
+      });
+      sendJson(res, 200, { ok: true, query: q, results, count: results.length });
       return true;
     }
 
@@ -388,7 +454,7 @@ export function createLatteHttpHandler(
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         return true;
       }
-      const openStored = service.store.listOpenCards();
+      const openStored = service.store.listOpenCards(undefined, { autoExpire: false });
       const closedStored = service.store.listClosedCards(50);
       const openEvents = openStored.map((c) => c.event);
       const closedEvents = closedStored.map((c) => ({
@@ -558,7 +624,7 @@ export function createLatteHttpHandler(
         sendJson(res, 500, {
           ok: false,
           error: 'internal',
-          message: err instanceof Error ? err.message : 'Failed to share attachment',
+          message: 'Failed to share attachment',
         });
       }
       return true;
@@ -617,7 +683,7 @@ export function createLatteHttpHandler(
         sendJson(res, 500, {
           ok: false,
           error: 'internal',
-          message: err instanceof Error ? err.message : 'Failed to process message',
+          message: 'Failed to process message',
         });
       }
       return true;
@@ -631,7 +697,11 @@ export function createLatteHttpHandler(
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         return true;
       }
-      const cardId = decodeURIComponent(rest.slice('cards/'.length));
+      const cardId = safeDecodePathParam(rest.slice('cards/'.length));
+      if (cardId === null) {
+        sendJson(res, 400, { ok: false, error: 'invalid_path' });
+        return true;
+      }
       if (!ID_RE.test(cardId)) {
         sendJson(res, 404, { ok: false, error: 'not_found' });
         return true;
@@ -659,7 +729,7 @@ export function createLatteHttpHandler(
         sendJson(res, 500, {
           ok: false,
           error: 'internal',
-          message: err instanceof Error ? err.message : 'Failed to answer card',
+          message: 'Failed to answer card',
         });
       }
       return true;
@@ -729,7 +799,11 @@ export function createLatteHttpHandler(
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         return true;
       }
-      const id = decodeURIComponent(rest.slice('latte/ask/'.length));
+      const id = safeDecodePathParam(rest.slice('latte/ask/'.length));
+      if (id === null) {
+        sendJson(res, 400, { ok: false, error: 'invalid_path' });
+        return true;
+      }
       if (!ID_RE.test(id)) {
         sendJson(res, 404, { ok: false, error: 'not_found' });
         return true;
@@ -773,7 +847,11 @@ export function createLatteHttpHandler(
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         return true;
       }
-      const id = decodeURIComponent(rest.slice('latte/memory/'.length));
+      const id = safeDecodePathParam(rest.slice('latte/memory/'.length));
+      if (id === null) {
+        sendJson(res, 400, { ok: false, error: 'invalid_path' });
+        return true;
+      }
       if (!ID_RE.test(id)) {
         sendJson(res, 404, { ok: false, error: 'not_found' });
         return true;

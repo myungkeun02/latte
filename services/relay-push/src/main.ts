@@ -10,6 +10,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    relay.markShuttingDown();
     process.stdout.write(
       `${JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'shutdown_started', reason: signal })}\n`,
     );

@@ -104,7 +104,13 @@ describe('CLI version checker and safe updater', () => {
     expect(claude?.updateAvailable).toBe(true);
     expect(claude?.canAutoUpdate).toBe(true);
 
-    const res = await updateCliTool('claude', { userHome: home, env, execFile: mockExec, fetchImpl: mockFetch });
+    const res = await updateCliTool('claude', {
+      userHome: home,
+      env,
+      execFile: mockExec,
+      fetchImpl: mockFetch,
+      refreshCatalog: async () => undefined,
+    });
     expect(res.ok).toBe(true);
     expect(res.updated).toBe(true);
     expect(res.beforeVersion).toBe('2.1.333');

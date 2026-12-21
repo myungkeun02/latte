@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { DevSimulator, DevWebPreview, HostId } from './types.js';
+import { validateSimulatorUrl } from './simulator.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -116,14 +117,18 @@ export class PreviewService {
   private webCache: { at: number; value: Promise<DevWebPreview[]> } | null = null;
   private pidCwdCache = new Map<string, { cwd: string | undefined; at: number }>();
 
+  private readonly fetchTitle: (port: number) => Promise<string | undefined>;
+
   constructor(
     private readonly host: HostId,
     private readonly exec: Exec = defaultExec,
     private readonly ownPorts: Set<number> = OWN_PORTS,
-    private readonly fetchTitle: (port: number) => Promise<string | undefined> = pageTitle,
+    fetchTitle?: (port: number) => Promise<string | undefined>,
     private readonly now: () => number = () => Date.now(),
     private readonly isAllowedCwd?: (cwd: string) => boolean,
-  ) {}
+  ) {
+    this.fetchTitle = fetchTitle ?? ((port) => pageTitle(port, this.ownPorts));
+  }
 
   async simulators(): Promise<DevSimulator[]> {
     if (process.platform !== 'darwin') return [];
@@ -222,32 +227,41 @@ export class PreviewService {
 
   async openUrl(udid: string, url: string): Promise<void> {
     if (!UDID_RE.test(udid)) throw Object.assign(new Error('udid'), { status: 404, code: 'not_found' });
-    if (typeof url !== 'string' || url.length > 2000 || !/^[A-Za-z][A-Za-z0-9+.-]{0,30}:\S+$/.test(url)) {
-      throw Object.assign(new Error('url'), { status: 400, code: 'shape' });
+    const checked = validateSimulatorUrl(typeof url === 'string' ? url : '');
+    if (!checked.ok) {
+      throw Object.assign(new Error(checked.error), { status: 400, code: 'shape' });
     }
-    await this.exec('xcrun', ['simctl', 'openurl', udid, url], 10_000);
+    await this.exec('xcrun', ['simctl', 'openurl', udid, checked.url], 10_000);
   }
 }
 
-async function pageTitle(port: number): Promise<string | undefined> {
-  const res = await proxyLocal({ method: 'GET', port, path: '/', headers: {}, body: Buffer.alloc(0), timeoutMs: 800 });
+async function pageTitle(port: number, ownPorts: ReadonlySet<number> = OWN_PORTS): Promise<string | undefined> {
+  const res = await proxyLocal({ method: 'GET', port, path: '/', headers: {}, body: Buffer.alloc(0), timeoutMs: 800, ownPorts });
   if (!/text\/html/.test(String(res.headers['content-type'] ?? ''))) return undefined;
   const m = /<title[^>]*>([^<]{1,120})<\/title>/i.exec(res.body.toString('utf8').slice(0, 64 * 1024));
   return m ? m[1]!.trim() : undefined;
 }
 
-export interface ProxyRequest { method: string; port: number; path: string; headers: http.IncomingHttpHeaders; body: Buffer; timeoutMs?: number }
+export interface ProxyRequest {
+  method: string;
+  port: number;
+  path: string;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+  timeoutMs?: number;
+  ownPorts?: ReadonlySet<number>;
+}
 export interface ProxyResponse { status: number; headers: Record<string, string>; body: Buffer }
 
 /** Only the dev-server range `dev/preview` lists (3000–9999), never daemon's own ports. */
-export function validProxyPort(port: number): boolean {
-  return Number.isInteger(port) && port >= 3000 && port <= 9999 && !OWN_PORTS.has(port);
+export function validProxyPort(port: number, ownPorts: ReadonlySet<number> = OWN_PORTS): boolean {
+  return Number.isInteger(port) && port >= 3000 && port <= 9999 && !ownPorts.has(port);
 }
 
 /** One buffered request to http://127.0.0.1:<port><path> (never another host). */
 export function proxyLocal(r: ProxyRequest): Promise<ProxyResponse> {
   return new Promise((resolve, reject) => {
-    if (!validProxyPort(r.port)) return reject(Object.assign(new Error('port'), { status: 400, code: 'port' }));
+    if (!validProxyPort(r.port, r.ownPorts)) return reject(Object.assign(new Error('port'), { status: 400, code: 'port' }));
     const headers: Record<string, string> = {};
     for (const [k, v] of Object.entries(r.headers)) {
       if (v === undefined || HOP_HEADERS.has(k.toLowerCase()) || k.toLowerCase().startsWith('x-app-') || k.toLowerCase().startsWith('cf-')) continue;

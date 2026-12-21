@@ -1,11 +1,15 @@
 import {
   CHUNK_SIZE_BYTES,
+  DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE,
+  DEFAULT_MAX_WS_STREAMS_PER_MACHINE,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_TIMEOUT_MS,
   MAX_RESPONSE_BYTES,
   MAX_UPLOAD_BYTES,
 } from './protocol.js';
 import type { SeedMachineConfig } from './registry.js';
+
+export const DEFAULT_MAX_MACHINES = 5_000;
 
 export interface RelayPushConfig {
   host: string;
@@ -20,9 +24,11 @@ export interface RelayPushConfig {
   trustedProxies: string[];
   /** Always inject X-Forwarded-Proto: https when forwarding to Mac daemons. */
   forceHttpsProto: boolean;
-  /** Allow POST /v1/machines/register (set registrationToken to require an admin/onboarding token). */
+  /** Allow POST /v1/machines/register (defaults to false when NODE_ENV=production, true in dev/test). */
   allowOpenRegistration: boolean;
   registrationToken?: string;
+  /** Optional token protecting GET /v1/metrics (falls back to registrationToken if unset). */
+  metricsToken?: string;
   /** Optional JSON file path to persist registered machine hashes across restarts. */
   statePath?: string;
   /** Pre-seeded machines (from RELAY_MACHINES_JSON env var or programmatic options). */
@@ -43,6 +49,15 @@ export interface RelayPushConfig {
     maxUploadBytes: number;
     maxResponseBytes: number;
     chunkSizeBytes: number;
+    maxMachines: number;
+    maxHttpStreamsPerMachine: number;
+    maxWsStreamsPerMachine: number;
+    maxConcurrentPushesPerMachine: number;
+    httpStreamIdleTimeoutMs: number;
+    clientWsPingIntervalMs: number;
+    clientWsPongTimeoutMs: number;
+    tunnelHighWaterMarkBytes: number;
+    clientWsMaxBufferedBytes: number;
     ipMaxRequestsPerMinute: number;
     machineMaxRequestsPerMinute: number;
     registrationMaxRequestsPerHour: number;
@@ -90,6 +105,7 @@ function parseSeedMachines(raw: string | undefined): SeedMachineConfig[] | undef
 export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayPushConfig {
   const publicScheme = env.RELAY_PUBLIC_SCHEME === 'http' ? 'http' : 'https';
   const relayBaseDomain = (env.RELAY_BASE_DOMAIN ?? 'relay.localhost').trim().toLowerCase();
+  const isProduction = (env.NODE_ENV ?? '').trim().toLowerCase() === 'production';
 
   return {
     host: (env.RELAY_HOST ?? '0.0.0.0').trim(),
@@ -99,8 +115,9 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayPu
     trustProxy: parseBool(env.RELAY_TRUST_PROXY, false),
     trustedProxies: parseCsvList(env.RELAY_TRUSTED_PROXIES),
     forceHttpsProto: parseBool(env.RELAY_FORCE_HTTPS_PROTO, false),
-    allowOpenRegistration: parseBool(env.RELAY_ALLOW_OPEN_REGISTRATION, true),
+    allowOpenRegistration: parseBool(env.RELAY_ALLOW_OPEN_REGISTRATION, !isProduction),
     ...(env.RELAY_REGISTRATION_TOKEN ? { registrationToken: env.RELAY_REGISTRATION_TOKEN } : {}),
+    ...(env.RELAY_METRICS_TOKEN ? { metricsToken: env.RELAY_METRICS_TOKEN } : {}),
     ...(env.RELAY_STATE_PATH ? { statePath: env.RELAY_STATE_PATH } : {}),
     ...(env.RELAY_MACHINES_JSON ? { seedMachines: parseSeedMachines(env.RELAY_MACHINES_JSON) } : {}),
     apns: {
@@ -117,6 +134,21 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): RelayPu
       maxUploadBytes: parsePositiveInt(env.RELAY_MAX_UPLOAD_BYTES, MAX_UPLOAD_BYTES),
       maxResponseBytes: parsePositiveInt(env.RELAY_MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES),
       chunkSizeBytes: parsePositiveInt(env.RELAY_CHUNK_SIZE_BYTES, CHUNK_SIZE_BYTES),
+      maxMachines: parsePositiveInt(env.RELAY_MAX_MACHINES, DEFAULT_MAX_MACHINES),
+      maxHttpStreamsPerMachine: parsePositiveInt(
+        env.RELAY_MAX_HTTP_STREAMS_PER_MACHINE,
+        DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE,
+      ),
+      maxWsStreamsPerMachine: parsePositiveInt(
+        env.RELAY_MAX_WS_STREAMS_PER_MACHINE,
+        DEFAULT_MAX_WS_STREAMS_PER_MACHINE,
+      ),
+      maxConcurrentPushesPerMachine: parsePositiveInt(env.RELAY_MAX_CONCURRENT_PUSHES_PER_MACHINE, 16),
+      httpStreamIdleTimeoutMs: parsePositiveInt(env.RELAY_HTTP_STREAM_IDLE_TIMEOUT_MS, 60_000),
+      clientWsPingIntervalMs: parsePositiveInt(env.RELAY_CLIENT_WS_PING_INTERVAL_MS, 30_000),
+      clientWsPongTimeoutMs: parsePositiveInt(env.RELAY_CLIENT_WS_PONG_TIMEOUT_MS, 10_000),
+      tunnelHighWaterMarkBytes: parsePositiveInt(env.RELAY_TUNNEL_HIGH_WATER_MARK_BYTES, 2 * 1024 * 1024),
+      clientWsMaxBufferedBytes: parsePositiveInt(env.RELAY_CLIENT_WS_MAX_BUFFERED_BYTES, 4 * 1024 * 1024),
       ipMaxRequestsPerMinute: parsePositiveInt(env.RELAY_IP_RPM, 600),
       machineMaxRequestsPerMinute: parsePositiveInt(env.RELAY_MACHINE_RPM, 1_200),
       registrationMaxRequestsPerHour: parsePositiveInt(env.RELAY_REGISTRATION_MAX_PER_HOUR, 10),

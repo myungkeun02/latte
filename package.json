@@ -3,8 +3,30 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Open-source multi-AI coding orchestration studio — Apple-native Mac/iPad/iPhone app, Dev-Only Latte control tower, local daemon, and self-hostable Cloud Relay & APNs Push server.",
+  "description": "Latte — Open-source Apple-native multi-AI coding orchestration studio, local daemon, and self-hostable Cloud Relay & APNs Push server.",
   "license": "MIT",
+  "homepage": "https://github.com/myungkeun02/latte#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/myungkeun02/latte.git"
+  },
+  "bugs": {
+    "url": "https://github.com/myungkeun02/latte/issues"
+  },
+  "keywords": [
+    "latte",
+    "ai-coding",
+    "multi-agent",
+    "orchestration",
+    "swiftui",
+    "macos",
+    "ios",
+    "claude",
+    "codex",
+    "mcp",
+    "relay",
+    "apns"
+  ],
   "scripts": {
     "build": "pnpm -r --if-present build",
     "typecheck": "pnpm -r --if-present typecheck",
@@ -14,11 +36,12 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^5.8.3",
     "vitest": "^3.1.2"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.13.0"
   }
 }

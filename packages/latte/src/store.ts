@@ -24,11 +24,18 @@ import type {
   DevWork,
   DevWorkPhase,
   MemoryFact,
+  MessageEvent,
   NewAppEvent,
+  ProactivePrCardSpec,
   ProactiveQueueItem,
   ProactiveStatus,
   StoredCard,
 } from './types.js';
+
+export interface SearchEventHit {
+  event: AppEvent;
+  snippet: string;
+}
 
 export interface LatteStoreOptions {
   /** Base data directory; database file is created at `<dataDir>/latte/latte.db`. Pass `:memory:` for in-memory mode. */
@@ -52,6 +59,7 @@ export class LatteStore {
       dbPath = path.join(latteDir, 'latte.db');
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     }
@@ -99,6 +107,7 @@ export class LatteStore {
         dev_session TEXT,
         work_id TEXT,
         card_id TEXT,
+        pr_card_json TEXT,
         level TEXT,
         push_title TEXT,
         status TEXT NOT NULL DEFAULT 'pending',
@@ -156,7 +165,43 @@ export class LatteStore {
         read_seq INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        seq UNINDEXED,
+        channel UNINDEXED,
+        text,
+        tokenize = 'unicode61'
+      );
     `);
+
+    // Lightweight migration for existing databases created before pr_card_json existed
+    const pqCols = this.db.prepare('PRAGMA table_info(proactive_queue)').all() as { name: string }[];
+    if (!pqCols.some((c) => c.name === 'pr_card_json')) {
+      this.db.exec('ALTER TABLE proactive_queue ADD COLUMN pr_card_json TEXT');
+    }
+
+    // Backfill FTS5 index if messages exist but FTS table is empty
+    const ftsCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM messages_fts').get() as { cnt: number } | undefined)?.cnt ?? 0;
+    if (ftsCnt === 0) {
+      const msgCnt = (this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get() as { cnt: number } | undefined)?.cnt ?? 0;
+      if (msgCnt > 0) {
+        const rows = this.db.prepare('SELECT seq, channel, payload FROM messages').all() as {
+          seq: number;
+          channel: string | null;
+          payload: string;
+        }[];
+        const ins = this.db.prepare('INSERT INTO messages_fts (seq, channel, text) VALUES (?, ?, ?)');
+        for (const r of rows) {
+          try {
+            const ev = JSON.parse(r.payload) as AppEvent;
+            const searchable = extractSearchableText(ev);
+            if (searchable) ins.run(r.seq, r.channel ?? '', searchable);
+          } catch {
+            /* skip corrupt row */
+          }
+        }
+      }
+    }
   }
 
   close(): void {
@@ -194,31 +239,142 @@ export class LatteStore {
     return row ? (JSON.parse(row.payload) as AppEvent) : null;
   }
 
-  appendEvent(ev: NewAppEvent, atDate?: Date): AppEvent {
+  appendEventIdempotent(ev: NewAppEvent, atDate?: Date): { event: AppEvent; duplicate: boolean } {
     const at = (atDate ?? this.nowFn()).toISOString();
     const role = ev.type === 'message' ? ev.role : null;
     const channel = ev.channel ?? null;
     const clientId = ev.type === 'message' && ev.clientId ? ev.clientId : null;
     const proactive = ev.proactive ? 1 : 0;
 
-    // Insert with placeholder payload, then update with assigned seq so payload JSON carries exact seq & at
-    const stmt = this.db.prepare(
-      `INSERT INTO messages (at, type, role, channel, client_id, proactive, payload)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const info = stmt.run(at, ev.type, role, channel, clientId, proactive, '{}');
-    const seq = Number(info.lastInsertRowid);
-    const full = { ...ev, seq, at } as AppEvent;
-    this.db.prepare('UPDATE messages SET payload = ? WHERE seq = ?').run(JSON.stringify(full), seq);
+    let full: AppEvent;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const stmt = this.db.prepare(
+        `INSERT INTO messages (at, type, role, channel, client_id, proactive, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const info = stmt.run(at, ev.type, role, channel, clientId, proactive, '{}');
+      const seq = Number(info.lastInsertRowid);
+      full = { ...ev, seq, at } as AppEvent;
+      this.db.prepare('UPDATE messages SET payload = ? WHERE seq = ?').run(JSON.stringify(full), seq);
 
-    if (full.type === 'card') {
-      this.upsertCardFromEvent(full);
-    } else if (full.type === 'card_closed') {
-      this.markCardClosed(full.cardId, full.state, full.answer, full.remembered, at);
+      const searchable = extractSearchableText(full);
+      if (searchable) {
+        this.db.prepare('INSERT INTO messages_fts (seq, channel, text) VALUES (?, ?, ?)').run(seq, channel ?? '', searchable);
+      }
+
+      if (full.type === 'card') {
+        this.upsertCardFromEvent(full);
+      } else if (full.type === 'card_closed') {
+        this.markCardClosed(full.cardId, full.state, full.answer, full.remembered, at);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore rollback failure */
+      }
+      if (clientId && isClientIdUniqueConflict(err)) {
+        const existing = this.findByClientId(clientId);
+        if (existing) {
+          return { event: existing, duplicate: true };
+        }
+      }
+      throw err;
     }
 
     this.emit(full);
-    return full;
+    return { event: full, duplicate: false };
+  }
+
+  appendEvent(ev: NewAppEvent, atDate?: Date): AppEvent {
+    return this.appendEventIdempotent(ev, atDate).event;
+  }
+
+  /** Queries strictly `type = 'message'` rows in SQL so cards/notices never crowd out chat history. */
+  listMessageEvents(
+    opts: { limit?: number; channel?: string; role?: 'owner' | 'assistant' } = {},
+  ): MessageEvent[] {
+    const limit = Math.max(1, Math.min(200, opts.limit ?? 24));
+    const where: string[] = ["type = 'message'"];
+    const params: (string | number)[] = [];
+    if (opts.role) {
+      where.push('role = ?');
+      params.push(opts.role);
+    }
+    if (opts.channel !== undefined) {
+      if (opts.channel === '') {
+        where.push("(channel IS NULL OR channel = '')");
+      } else {
+        where.push('channel = ?');
+        params.push(opts.channel);
+      }
+    }
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT payload FROM messages WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .all(...params) as { payload: string }[];
+    rows.reverse();
+    return rows.map((r) => JSON.parse(r.payload) as MessageEvent);
+  }
+
+  /** Full-text search across Latte timeline events using SQLite FTS5. */
+  searchEvents(
+    query: string,
+    opts: { limit?: number; channel?: string } = {},
+  ): SearchEventHit[] {
+    const matchExpr = buildSafeFtsQuery(query);
+    if (!matchExpr) return [];
+    const limit = Math.max(1, Math.min(100, opts.limit ?? 20));
+    const hasChannel = opts.channel !== undefined;
+    const channelClause = !hasChannel ? '' : ' AND f.channel = ?';
+    const params: (string | number)[] = hasChannel ? [matchExpr, opts.channel!, limit] : [matchExpr, limit];
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.payload, snippet(messages_fts, 2, '[', ']', '…', 12) AS snip
+           FROM messages_fts f
+           JOIN messages m ON m.seq = f.seq
+           WHERE messages_fts MATCH ?${channelClause}
+           ORDER BY bm25(messages_fts), m.seq DESC
+           LIMIT ?`,
+        )
+        .all(...params) as { payload: string; snip: string }[];
+      return rows.map((r) => ({
+        event: JSON.parse(r.payload) as AppEvent,
+        snippet: String(r.snip ?? ''),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Prunes historical timeline events, FTS index entries, processed proactive items, and old asked topics. */
+  pruneOldData(retentionDays = 90): { messagesDeleted: number; proactiveDeleted: number; askedDeleted: number } {
+    const cutoff = new Date(this.nowFn().getTime() - Math.max(1, retentionDays) * 86_400_000).toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM messages_fts WHERE seq IN (SELECT seq FROM messages WHERE at < ?)').run(cutoff);
+      const mRes = this.db.prepare('DELETE FROM messages WHERE at < ?').run(cutoff);
+      const pRes = this.db
+        .prepare("DELETE FROM proactive_queue WHERE status != 'pending' AND created_at < ?")
+        .run(cutoff);
+      const aRes = this.db.prepare('DELETE FROM asked_topics WHERE asked_at < ?').run(cutoff);
+      this.db.exec('COMMIT');
+      return {
+        messagesDeleted: Number(mRes.changes ?? 0),
+        proactiveDeleted: Number(pRes.changes ?? 0),
+        askedDeleted: Number(aRes.changes ?? 0),
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    }
   }
 
   listEvents(opts: { afterSeq?: number; beforeSeq?: number; limit?: number; channel?: string } = {}): AppEvent[] {
@@ -444,19 +600,26 @@ export class LatteStore {
     return row ? this.mapCardRow(row) : null;
   }
 
-  listOpenCards(now?: Date): StoredCard[] {
+  expireStaleCards(now?: Date): CardClosedEvent[] {
     const cutoff = (now ?? this.nowFn()).toISOString();
-    // Auto-expire cards past expires_at
     const expired = this.db
       .prepare("SELECT card_id FROM cards WHERE state = 'open' AND expires_at <= ?")
       .all(cutoff) as { card_id: string }[];
+    const closed: CardClosedEvent[] = [];
     for (const row of expired) {
       const closedEv: Omit<CardClosedEvent, 'seq' | 'at'> = {
         type: 'card_closed',
         cardId: row.card_id,
         state: 'expired',
       };
-      this.appendEvent(closedEv, now);
+      closed.push(this.appendEvent(closedEv, now) as CardClosedEvent);
+    }
+    return closed;
+  }
+
+  listOpenCards(now?: Date, opts: { autoExpire?: boolean } = {}): StoredCard[] {
+    if (opts.autoExpire !== false) {
+      this.expireStaleCards(now);
     }
     const rows = this.db
       .prepare("SELECT * FROM cards WHERE state = 'open' ORDER BY created_at DESC")
@@ -521,8 +684,8 @@ export class LatteStore {
       .prepare(
         `INSERT OR IGNORE INTO proactive_queue (
           key, kind, topic, urgent, text, next_actions_json, dev_session, work_id, card_id,
-          level, push_title, status, reason, created_at, not_before, sent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          pr_card_json, level, push_title, status, reason, created_at, not_before, sent_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         item.key,
@@ -534,6 +697,7 @@ export class LatteStore {
         item.devSession ?? null,
         item.workId ?? null,
         item.cardId ?? null,
+        item.prCard ? JSON.stringify(item.prCard) : null,
         item.level ?? null,
         item.pushTitle ?? null,
         status,
@@ -605,6 +769,9 @@ export class LatteStore {
       devSession: row.dev_session != null ? String(row.dev_session) : undefined,
       workId: row.work_id != null ? String(row.work_id) : undefined,
       cardId: row.card_id != null ? String(row.card_id) : undefined,
+      prCard: row.pr_card_json
+        ? (JSON.parse(String(row.pr_card_json)) as ProactivePrCardSpec)
+        : undefined,
       level: row.level != null ? (String(row.level) as ProactiveQueueItem['level']) : undefined,
       pushTitle: row.push_title != null ? String(row.push_title) : undefined,
       status: row.status as ProactiveStatus,
@@ -876,4 +1043,38 @@ export class LatteStore {
       updatedAt: String(row.updated_at),
     };
   }
+}
+
+function isClientIdUniqueConflict(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const msg = String((err as { message?: unknown }).message ?? '');
+  return /UNIQUE constraint failed/i.test(msg) && /client_id/i.test(msg);
+}
+
+function extractSearchableText(ev: AppEvent): string {
+  if (ev.type === 'message') {
+    const parts = [ev.text];
+    if (ev.sections?.length) {
+      for (const s of ev.sections) parts.push(`${s.heading} ${s.body}`);
+    }
+    if (ev.structuredCard) {
+      parts.push(ev.structuredCard.title);
+      for (const it of ev.structuredCard.items) parts.push(`${it.label} ${it.detail}`);
+    }
+    return parts.filter(Boolean).join('\n').trim();
+  }
+  if (ev.type === 'notice') return ev.text.trim();
+  if (ev.type === 'card') return `${ev.summary}${ev.note ? `\n${ev.note}` : ''}`.trim();
+  return '';
+}
+
+function buildSafeFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/["'()*^:]/g, '').trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  if (!tokens.length) return '';
+  return tokens.map((t) => `"${t}"`).join(' AND ');
 }

@@ -188,27 +188,72 @@ export class ClaudeConnection implements AgentConnection {
   get pendingTasks(): number { return this.tasks.size; }
 
   async start(): Promise<void> {
-    this.wire = this.factory(resolveClaudeBin(), claudeArgs(this.spec), this.spec.cwd, this.spec.env);
+    const wire = this.factory(resolveClaudeBin(), claudeArgs(this.spec), this.spec.cwd, this.spec.env);
+    this.wire = wire;
     this._alive = true;
-    this.wire.onMessage((m) => this.handle(m));
-    this.wire.onExit((code, stderr) => {
+    let startupSettled = false;
+    let resolveStartup!: () => void;
+    let rejectStartup!: (err: Error) => void;
+    const startupPromise = new Promise<void>((resolve, reject) => {
+      resolveStartup = resolve;
+      rejectStartup = reject;
+    });
+    const finishStartupOk = () => {
+      if (startupSettled) return;
+      startupSettled = true;
+      resolveStartup();
+    };
+    const finishStartupFail = (code: number | null, stderr: string) => {
+      if (startupSettled) return;
+      startupSettled = true;
+      const detail = (stderr || wire.stderr?.() || '').trim();
+      const suffix = detail ? `: ${clipText(detail, 300)}` : (code !== null ? ` (코드 ${code})` : '.');
+      rejectStartup(new Error(`Claude를 시작하지 못했어요${suffix}`));
+    };
+
+    wire.onMessage((m) => this.handle(m));
+    wire.onExit((code, stderr) => {
       this._alive = false;
+      finishStartupFail(code, stderr);
       if (this.tasks.size) { this.tasks.clear(); this.tasksChanged(); }
       const error = clipText(stderr.trim() || `Claude 프로세스가 끝났어요(코드 ${code ?? '?'}).`, 1200);
-      const t = this.turn;
-      if (t) {
-        this.turn = undefined;
-        const partial = t.parser.partialUsage();
-        if (partial) t.input.onEvent({ kind: 'result', usage: partial, isError: true });
-        t.resolve({ ok: false, ...(t.cancelled ? { cancelled: true } : {}), error });
-      }
-      const selfPartial = this.self?.parser.partialUsage();
-      if (selfPartial) this.self?.sink?.onEvent({ kind: 'result', usage: selfPartial, isError: true });
-      this.endSelf({ ok: false, ...(this.self?.cancelled ? { cancelled: true } : {}), error });
+      this.settleInFlight(error, false);
     });
-    // claude prints nothing until the first message: a binary that is missing or crashes at once shows up here
-    await new Promise((r) => setTimeout(r, 50));
-    if (!this._alive) throw new Error('Claude를 시작하지 못했어요.');
+    if (wire.onSpawn) {
+      wire.onSpawn(() => {
+        // Yield one short tick after OS spawn so immediate binary crash/bad-flag exit still surfaces with stderr.
+        const t = setTimeout(() => {
+          if (this._alive) finishStartupOk();
+        }, 15);
+        t.unref?.();
+      });
+      const fallback = setTimeout(() => {
+        if (this._alive) finishStartupOk();
+        else finishStartupFail(null, wire.stderr?.() ?? '');
+      }, 5_000);
+      fallback.unref?.();
+      try {
+        await startupPromise;
+      } finally {
+        clearTimeout(fallback);
+      }
+    } else {
+      // Fake/test Wire without onSpawn: yield briefly so synchronous/microtask exit handlers run.
+      const t = setTimeout(() => {
+        if (this._alive) finishStartupOk();
+        else finishStartupFail(null, wire.stderr?.() ?? '');
+      }, 10);
+      t.unref?.();
+      try {
+        await startupPromise;
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    if (!this._alive) {
+      const detail = (wire.stderr?.() ?? '').trim();
+      throw new Error(`Claude를 시작하지 못했어요${detail ? `: ${clipText(detail, 300)}` : '.'}`);
+    }
   }
 
   prompt(input: AgentTurnInput): Promise<AgentTurnResult> {
@@ -231,7 +276,25 @@ export class ClaudeConnection implements AgentConnection {
 
   close(): void {
     this._alive = false;
+    if (this.tasks.size) { this.tasks.clear(); this.tasksChanged(); }
+    this.settleInFlight('Claude 연결이 닫혔어요.', true);
     this.wire?.close();
+  }
+
+  private settleInFlight(error: string, forceCancelled: boolean): void {
+    const t = this.turn;
+    if (t) {
+      this.turn = undefined;
+      const partial = t.parser.partialUsage();
+      if (partial) t.input.onEvent({ kind: 'result', usage: partial, isError: true });
+      t.resolve({ ok: false, ...(forceCancelled || t.cancelled ? { cancelled: true } : {}), error });
+    }
+    const s = this.self;
+    if (s) {
+      const selfPartial = s.parser.partialUsage();
+      if (selfPartial) s.sink?.onEvent({ kind: 'result', usage: selfPartial, isError: true });
+      this.endSelf({ ok: false, ...(forceCancelled || s.cancelled ? { cancelled: true } : {}), error });
+    }
   }
 
   private tasksChanged(): void {

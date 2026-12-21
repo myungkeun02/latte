@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/myungkeun02/latte?style=flat-square&color=111111&label=macOS%20%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C)](https://github.com/myungkeun02/latte/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Apple Platforms](https://img.shields.io/badge/Apple-macOS%20%7C%20iPadOS%20%7C%20iOS%2026.1%2B-111111.svg?style=flat-square&logo=apple)](./apple)
-[![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org)
 [![Zero Electron](https://img.shields.io/badge/UI-100%25%20Native%20SwiftUI-F05138.svg?style=flat-square&logo=swift&logoColor=white)](#-apple-네이티브-경험)
 
 **[English](./README.md) · 한국어**
@@ -117,7 +117,7 @@ flowchart TB
 | [`packages/core`](./packages/core) | `@ax-devstudio/core` | Zero-DB 멀티 AI 엔진: 실시간 모델 카탈로그, 멀티모델 교차검수 하네스, 상시 `AgentPool`, Auto-Mode 안전 정책, `CollabRunner`, `OrchestrationDesk`, `FanoutDesk`, `simulator.ts` (`simctl`), `browser-qa.ts` (`aside`/Chromium), `DevHub`, stdio `ax` MCP 서버 |
 | [`packages/latte`](./packages/latte) | `@ax-devstudio/latte` | Zero-Postgres 개발 전용 관제 타워 (`node:sqlite`, Act-First 플래너, 14개 개발 도구, 프로액티브 브리핑, 인라인 `LatteAsk` HTTP/SSE) |
 | [`packages/daemon`](./packages/daemon) | `@ax-devstudio/daemon` | 독립 HTTP/SSE/PTY 데몬, QR 페어링, Relay 터널 클라이언트, Push/Live Activity 모니터, 안전 CLI 업데이터, `ax-devstudio` CLI |
-| [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | 프라이버시 우선 Cloud Relay(머신별 서브도메인 격리, 제로 버퍼링 SSE, 잠금 가드) + APNs HTTP/2 푸시 서버 (`Dockerfile`, `fly.toml.example`) |
+| [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | 프라이버시 우선 Cloud Relay(머신별 서브도메인 격리, 제로 버퍼링 SSE, 잠금 가드) + APNs HTTP/2 푸시 서버 (`Dockerfile`, `docker-compose.yml`, `Caddyfile.example`, `fly.toml.example`) |
 | [`apple`](./apple) | `Latte` + `StudioCore` | macOS / iPadOS / iOS / Widgets 네이티브 SwiftUI 앱 (XcodeGen + Swift Package) |
 
 ---
@@ -138,20 +138,20 @@ flowchart TB
 
 ### 방법 A: macOS 원라인 설치 (Apple Silicon · Xcode 불필요)
 
-**macOS 26.1+** 및 **Node.js 22+** (`brew install node`) 환경에서 한 줄로 설치합니다:
+**macOS 26.1+** 및 **Node.js 22.13+** (`brew install node`) 환경에서 한 줄로 설치합니다:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/myungkeun02/latte/main/scripts/install.sh | bash
 ```
 
-또는 [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest)에서 `Latte-v0.1.0-macOS-arm64.zip`을 직접 받아 `/Applications`로 옮겨 실행하세요.
+설치 스크립트는 릴리즈 아카이브의 SHA-256 체크섬(`shasum -a 256 -c`)을 검증하고 `/Applications`(권한이 없으면 `~/Applications`)에 설치하며, `LATTE_VERSION=v0.1.0`으로 특정 버전을 지정할 수 있습니다. 또는 [GitHub Releases](https://github.com/myungkeun02/latte/releases/latest)에서 `Latte-v0.1.0-macOS-arm64.zip`(또는 `.dmg`)을 직접 받아 `/Applications`로 옮겨 실행하세요.
 
 ### 방법 B: 소스에서 직접 빌드
 
 ### 사전 요구사항
-- **Node.js 22+** (내장 `node:sqlite`를 위해 Node 24 권장) 및 **pnpm**
+- **Node.js 22.13+** (플래그 없는 `node:sqlite`를 위해 Node 24 LTS 권장) 및 **pnpm**
 - 지원하는 공식 코딩 CLI 1개 이상 (`claude`, `codex`, `agy`, `opencode`, `gemini`, 선택적으로 `aside`)
-- Apple 네이티브 앱 빌드 시: **macOS 26.1+ / Xcode 27+** 및 [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
+- Apple 네이티브 앱 빌드 시: **macOS 26.1+ / Xcode 26+** 및 [`xcodegen`](https://github.com/yonaskolb/XcodeGen)
 
 ### 1. 백엔드 클론, 빌드 및 테스트
 
@@ -176,7 +176,7 @@ open /Applications/Latte.app
 ### 3. iPhone / iPad 연결 (선택)
 
 - **같은 Wi-Fi / LAN**: 사이드바 하단의 QR 아이콘(`⇧⌘P`)을 눌러 iOS 앱으로 스캔하세요.
-- **외부 네트워크 (자체 호스팅 Cloud Relay)**: [`services/relay-push/README.md`](./services/relay-push/README.md)에서 Docker / Fly.io 원커맨드 배포 방법을 확인할 수 있습니다.
+- **외부 네트워크 (자체 호스팅 Cloud Relay)**: [`services/relay-push/README.md`](./services/relay-push/README.md)에서 Docker Compose + Caddy / Fly.io 원커맨드 배포 방법을 확인할 수 있습니다.
 
 ```bash
 # 1. Relay 서버 실행 또는 배포

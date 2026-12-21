@@ -19,7 +19,9 @@ import { readCodexConfiguredModel, type AcpVendor, type DevModelOption } from '.
 const execFileAsync = promisify(execFileCb);
 
 export const MODEL_CATALOG_TTL_MS = 10 * 60_000;
-export const DEFAULT_MODEL_PROBE_TIMEOUT_MS = 3_000;
+/** Short negative cache TTL when a CLI model probe fails so transient outages retry promptly. */
+export const MODEL_CATALOG_NEGATIVE_TTL_MS = 45_000;
+export const DEFAULT_MODEL_PROBE_TIMEOUT_MS = 6_000;
 
 const ANSI_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 const SAFE_MODEL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -347,7 +349,7 @@ export function parseAgyModelsOutput(stdout: string): DevModelOption[] {
 
   for (const [model, rawLabel] of discovered) {
     if (seen.has(model) || AGY_SKIP_VARIANTS.has(model)) continue;
-    const isLatestFamily = /^(?:gemini-(?:[4-9]|\d{2,})|gemini-pro-orchestrator|claude-)/i.test(model);
+    const isLatestFamily = /^(?:gemini-(?:2\.5|[3-9]|\d{2,})|gemini-pro-orchestrator|claude-)/i.test(model);
     if (!isLatestFamily) continue;
     // Skip redundant `-low` variants when a higher tier of the same model family exists
     if (/-low$/i.test(model) && hasHigherTier(model)) continue;
@@ -370,7 +372,7 @@ export function parseAgyModelsOutput(stdout: string): DevModelOption[] {
 }
 
 const OPENCODE_NOISE_RE = /(?:^|[-/])(?:free|contributor|big-pickle|longcat|iceman|beam|subq|flint|muse|step|hy4|mimo|nemotron)(?:$|[-.])/i;
-const OPENCODE_NEW_FLAGSHIP_RE = /^(?:gpt-(?:[6-9]|\d{2,})|deepseek-v(?:4\.[2-9]|[5-9])|kimi-k(?:3\.[2-9]|[4-9])|qwen(?:[4-9]|\d{2,})|glm-(?:5\.[4-9]|[6-9])|grok-(?:4\.[7-9]|[5-9])|minimax-m(?:[4-9]|\d{2,})|gemini-(?:[4-9]|\d{2,})|claude-(?:opus|sonnet|haiku)-(?:[5-9]|\d{2,}))/i;
+const OPENCODE_NEW_FLAGSHIP_RE = /^(?:gpt-(?:[5-9]|\d{2,})|deepseek-v(?:[3-9]|\d{2,})|kimi-k(?:2\.5|[3-9]|\d{2,})|qwen(?:[4-9]|\d{2,})|glm-(?:5\.[4-9]|[6-9])|grok-(?:4\.[7-9]|[5-9])|minimax-m(?:[4-9]|\d{2,})|gemini-(?:2\.5|[3-9]|\d{2,})|claude-(?:opus|sonnet|haiku)-(?:[4-9]|\d{2,}))/i;
 
 /**
  * Parses `opencode models` stdout and returns prioritized live `opencode-go/*` flagship models
@@ -504,14 +506,20 @@ export async function refreshLiveModelCatalog(
   const env = opts.env ?? process.env;
   const customExec = Boolean(opts.execFile);
 
+  const hasProbeFailure = (snap: LiveModelCatalogSnapshot): boolean =>
+    (snap.sources.agy.installed && (!snap.sources.agy.probed || Boolean(snap.sources.agy.error)))
+    || (snap.sources.opencode.installed && (!snap.sources.opencode.probed || Boolean(snap.sources.opencode.error)));
+
   if (
     !opts.force &&
     !customExec &&
     liveSnapshot &&
-    liveSnapshot.userHome === userHome &&
-    Date.now() - liveSnapshot.updatedAtMs < MODEL_CATALOG_TTL_MS
+    liveSnapshot.userHome === userHome
   ) {
-    return liveSnapshot;
+    const ttl = hasProbeFailure(liveSnapshot) ? MODEL_CATALOG_NEGATIVE_TTL_MS : MODEL_CATALOG_TTL_MS;
+    if (Date.now() - liveSnapshot.updatedAtMs < ttl) {
+      return liveSnapshot;
+    }
   }
 
   if (!opts.force && !customExec && inflightRefresh && inflightUserHome === userHome) {

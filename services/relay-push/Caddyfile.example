@@ -1,0 +1,35 @@
+# Example Caddyfile for self-hosting @ax-devstudio/relay-push with wildcard subdomains.
+# Copy to Caddyfile and replace `relay.example.com` with your own domain.
+#
+# Note: Wildcard TLS certificates (`*.relay.example.com`) require a DNS-01 ACME provider
+# plugin (e.g. Cloudflare, Route 53, DigitalOcean) or a custom Caddy build via xcaddy.
+# If you do not have wildcard DNS/TLS yet, use only the apex `relay.example.com` block
+# and connect via the `/r/<machineId>` fallback URL.
+
+relay.example.com {
+	encode zstd gzip
+
+	reverse_proxy relay-push:8787 {
+		# Disable response buffering so Server-Sent Events (/m/v1/app/dev/stream) flush immediately.
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+*.relay.example.com {
+	# Uncomment and configure your DNS provider for automatic wildcard certificates:
+	# tls {
+	# 	dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	# }
+
+	encode zstd gzip
+
+	reverse_proxy relay-push:8787 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}

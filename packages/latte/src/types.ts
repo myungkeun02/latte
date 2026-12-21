@@ -265,6 +265,13 @@ export interface DevWork {
 
 export type ProactiveStatus = 'pending' | 'sent' | 'dropped';
 
+export interface ProactivePrCardSpec {
+  prUrl: string;
+  prNumber: number;
+  title: string;
+  project?: string;
+}
+
 export interface ProactiveQueueItem {
   key: string;
   kind: string;
@@ -275,6 +282,7 @@ export interface ProactiveQueueItem {
   devSession?: string;
   workId?: string;
   cardId?: string;
+  prCard?: ProactivePrCardSpec;
   level?: 'info' | 'warn' | 'error';
   pushTitle?: string;
   status: ProactiveStatus;
