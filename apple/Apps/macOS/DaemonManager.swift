@@ -5,8 +5,8 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import StudioCore
 
-/// The local `ax-devstudio` daemon on this Mac: finds and runs it, watches its health, connects the app to it with the
-/// local desktop token, detects installed coding CLIs, keeps the workspace roots, and creates iPhone pairing QR codes.
+/// The local `ax-devstudio` daemon on this Mac: process lifecycle, health monitoring, local desktop token,
+/// CLI detection, workspace folder syncing, and iPhone QR pairing.
 @MainActor @Observable
 final class DaemonManager {
     // MARK: Types
@@ -44,7 +44,6 @@ final class DaemonManager {
         var isRunning: Bool { self == .running }
     }
 
-    /// One coding CLI the daemon can drive.
     struct CLIStatus: Identifiable, Hashable, Sendable {
         var id: String { binaryName }
         var name: String
@@ -54,7 +53,6 @@ final class DaemonManager {
         var installed: Bool { resolvedPath != nil }
     }
 
-    /// A single-use pairing offer for an iPhone / iPad.
     struct PairingSession: Equatable, Sendable {
         var url: String
         var nonce: String
@@ -63,15 +61,11 @@ final class DaemonManager {
         var baseURL: String?
         var mode: RemoteConnectionMode?
 
-        /// The pair link points at this Mac's loopback address: a phone cannot reach it without a relay or tunnel.
-        var isLoopbackOnly: Bool {
-            DaemonManager.isLoopbackURL(baseURL)
-        }
+        var isLoopbackOnly: Bool { DaemonManager.isLoopbackURL(baseURL) }
     }
 
     // MARK: Constants
 
-    /// The daemon's default port (`ax-devstudio serve --port`), then an older port some setups still use.
     static let defaultPort = 47620
     static let legacyPorts = [4319]
     static let portKey = "axstudio.daemonPort"
@@ -99,35 +93,23 @@ final class DaemonManager {
     private(set) var commit: String?
     private(set) var serverId: String?
     private(set) var startedAt: Date?
-    /// Active public URL reported by authenticated `GET /m/v1/app/status` (Relay URL when connected, otherwise local URL).
     private(set) var publicURL: String?
-    /// Active Cloud Relay URL reported by authenticated `GET /m/v1/app/status`.
     private(set) var relayURL: String?
-    /// Whether the daemon's Cloud Relay tunnel is currently connected (from `GET /m/v1/app/status`).
     private(set) var relayConnected = false
-    /// Optional user-configured Cloud Relay URL persisted in `UserDefaults` (`ax.daemon.relayURL`), passed via `--relay`.
     var configuredRelayURL: String {
         didSet {
             guard configuredRelayURL != oldValue else { return }
             let trimmed = configuredRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                UserDefaults.standard.removeObject(forKey: Self.relayURLKey)
-            } else {
-                UserDefaults.standard.set(trimmed, forKey: Self.relayURLKey)
-            }
+            if trimmed.isEmpty { UserDefaults.standard.removeObject(forKey: Self.relayURLKey) }
+            else { UserDefaults.standard.set(trimmed, forKey: Self.relayURLKey) }
         }
     }
     private(set) var connectedDeviceCount: Int?
     private(set) var lastCheckedAt: Date?
-    /// Last lines the app-launched daemon printed (stdout + stderr), for diagnostics.
     private(set) var logTail: String = ""
-    /// True when this app launched the daemon process (and so stops it on quit).
     private(set) var isManagedByApp = false
     private(set) var hasLocalToken = false
-    /// True while `ensureLocalDaemonRunningAndConnect` is finding, starting or connecting to the local daemon.
     private(set) var isPreparingLocal = false
-    /// True when no local daemon is running and none can be launched without a network download (no bundled binary,
-    /// no bundled JS, no monorepo build, no installed `ax-devstudio`).
     private(set) var localLaunchUnavailable = false
 
     private(set) var cliStatuses: [CLIStatus] = DaemonManager.knownCLIs.map {
@@ -154,9 +136,11 @@ final class DaemonManager {
     // MARK: Private
 
     @ObservationIgnored private var process: Process?
+    @ObservationIgnored private var processGen = 0
     @ObservationIgnored private var stopping = false
     @ObservationIgnored private var monitorTask: Task<Void, Never>?
     @ObservationIgnored private var logLines: [String] = []
+    @ObservationIgnored private var utf8Buffer = Data()
     @ObservationIgnored private var cachedLoginPATH: [String]?
 
     init() {
@@ -178,7 +162,6 @@ final class DaemonManager {
         var startedAt: String?
     }
 
-    /// Polls `GET /m/health` every 10 s while the app runs (cheap, unauthenticated, loopback only).
     func startMonitoring() {
         guard monitorTask == nil else { return }
         monitorTask = Task { [weak self] in
@@ -194,7 +177,6 @@ final class DaemonManager {
         monitorTask = nil
     }
 
-    /// Checks the daemon on the configured port (and the known alternatives when nothing answers there).
     @discardableResult
     func refreshStatus() async -> Bool {
         hasLocalToken = Self.readLocalToken() != nil
@@ -214,7 +196,6 @@ final class DaemonManager {
                 }
             }
         }
-        // Keep `.starting` (still booting) and `.error` (shown until the next start) as they are.
         if state == .running {
             state = .stopped
             connectedDeviceCount = nil
@@ -233,7 +214,6 @@ final class DaemonManager {
         startedAt = h.startedAt.flatMap(AXJSON.parseDate)
     }
 
-    /// Reads `publicUrl`, `relayUrl`, and `relayConnected` from authenticated `GET /m/v1/app/status` using `local.token`.
     func refreshAuthenticatedStatus() async {
         guard state.isRunning, let client = localClient() else { return }
         guard let st: ServerStatus = try? await client.get("status") else { return }
@@ -247,9 +227,6 @@ final class DaemonManager {
         relayConnected = st.relayConnected ?? false
     }
 
-    /// The active public URL for remote pairing and display.
-    /// Never advertises loopback URLs (`127.0.0.1`, `localhost`, `::1`), and never advertises a Relay URL
-    /// while `relayConnected == false` (falls back to non-loopback LAN/Tailscale URL or `nil`).
     var activePublicURL: String? {
         Self.resolveActivePublicURL(
             publicURL: publicURL,
@@ -258,12 +235,10 @@ final class DaemonManager {
         )
     }
 
-    /// True when the running daemon has a Cloud Relay configured but the relay tunnel is not yet connected.
     var isRelayPending: Bool {
         state.isRunning && !relayConnected && !relayNeedsRestart && (relayURL != nil || Self.normalizedRelayURL(configuredRelayURL) != nil)
     }
 
-    /// Returns `true` when `raw` points to a loopback address (`127.0.0.1`, `127.x.y.z`, `localhost`, `::1`).
     nonisolated static func isLoopbackURL(_ raw: String?) -> Bool {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
               let url = URL(string: trimmed),
@@ -272,41 +247,28 @@ final class DaemonManager {
         return host == "127.0.0.1" || host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host.hasPrefix("127.")
     }
 
-    /// Returns `true` when `candidate` is hosted on `relayURL`'s host (exact host or subdomain).
     nonisolated static func isRelayHostedURL(_ candidate: String, relayURL: String?) -> Bool {
         guard let relayRaw = normalizedRelayURL(relayURL),
               let relayHost = URL(string: relayRaw)?.host()?.lowercased(), !relayHost.isEmpty,
-              let candHost = URL(string: candidate)?.host()?.lowercased(), !candHost.isEmpty else {
-            return false
-        }
+              let candHost = URL(string: candidate)?.host()?.lowercased(), !candHost.isEmpty else { return false }
         return candHost == relayHost || candHost.hasSuffix("." + relayHost)
     }
 
-    nonisolated static func resolveActivePublicURL(
-        publicURL: String?,
-        relayURL: String?,
-        relayConnected: Bool
-    ) -> String? {
+    nonisolated static func resolveActivePublicURL(publicURL: String?, relayURL: String?, relayConnected: Bool) -> String? {
         let cleanPub = publicURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRelay = normalizedRelayURL(relayURL)
         if let pub = cleanPub, !pub.isEmpty, !isLoopbackURL(pub) {
-            if isRelayHostedURL(pub, relayURL: cleanRelay) && !relayConnected {
-                return nil
-            }
+            if isRelayHostedURL(pub, relayURL: cleanRelay) && !relayConnected { return nil }
             return pub
         }
-        if relayConnected, let relay = cleanRelay, !isLoopbackURL(relay) {
-            return relay
-        }
+        if relayConnected, let relay = cleanRelay, !isLoopbackURL(relay) { return relay }
         return nil
     }
 
-    /// True when the user edited `configuredRelayURL` and the running daemon needs a restart to apply it.
     var relayNeedsRestart: Bool {
         guard state.isRunning else { return false }
         let wanted = Self.normalizedRelayURL(configuredRelayURL)
         let active = Self.normalizedRelayURL(relayURL)
-        // If an external daemon was launched with `--relay` while the app field is empty, don't claim it needs a restart.
         if !isManagedByApp && wanted == nil { return false }
         return wanted != active
     }
@@ -316,8 +278,7 @@ final class DaemonManager {
         guard let u = URL(string: trimmed),
               let scheme = u.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = u.host(),
-              !host.isEmpty else { return nil }
+              let host = u.host(), !host.isEmpty else { return nil }
         return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
     }
 
@@ -334,7 +295,6 @@ final class DaemonManager {
         return h
     }
 
-    /// Number of paired phones / tablets (`views/devices`, local token only).
     func refreshDeviceCount() async {
         guard state.isRunning, let client = localClient() else { return }
         guard let v: JSONValue = try? await client.view("devices") else { return }
@@ -343,7 +303,6 @@ final class DaemonManager {
 
     // MARK: Local token & connect
 
-    /// `~/.ax-devstudio/local.token` (what `ax-devstudio serve` writes), then `desktop.token`.
     nonisolated static var tokenCandidates: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var dirs: [URL] = []
@@ -351,12 +310,7 @@ final class DaemonManager {
             dirs.append(URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true))
         }
         dirs.append(home.appending(path: ".ax-devstudio", directoryHint: .isDirectory))
-        var files: [URL] = []
-        for d in dirs {
-            files.append(d.appending(path: "local.token"))
-            files.append(d.appending(path: "desktop.token"))
-        }
-        return files
+        return dirs.flatMap { [$0.appending(path: "local.token"), $0.appending(path: "desktop.token")] }
     }
 
     nonisolated static func readLocalToken() -> String? {
@@ -368,14 +322,11 @@ final class DaemonManager {
         return nil
     }
 
-    /// A client for the daemon on this Mac using the local desktop token (pairing and device management need it).
     func localClient() -> APIClient? {
         guard let token = Self.readLocalToken() else { return nil }
         return APIClient(config: ServerConfig(baseURL: baseURL, token: token, deviceId: "local", deviceName: "이 맥"))
     }
 
-    /// Connects the app to the daemon on this Mac when it is running and its local token exists.
-    /// Never replaces a pairing with another server; reconnects when the local token changed.
     @discardableResult
     func autoConnectIfAvailable(store: AppStore) async -> Bool {
         if let config = store.config, config.deviceId != "local" { return false }
@@ -386,9 +337,6 @@ final class DaemonManager {
         return true
     }
 
-    /// First-launch path: silently starts the local daemon when it can run from this Mac (bundled binary, bundled JS,
-    /// monorepo build or an installed `ax-devstudio` — never an `npx` download), waits briefly for `local.token`, and
-    /// connects the app to it. Never replaces a pairing with another server. Returns `true` once connected locally.
     @discardableResult
     func ensureLocalDaemonRunningAndConnect(store: AppStore) async -> Bool {
         if let config = store.config, config.deviceId != "local" { return false }
@@ -409,7 +357,6 @@ final class DaemonManager {
         guard state.isRunning else { return false }
         localLaunchUnavailable = false
 
-        // A freshly started daemon may still be writing local.token: poll up to ~3 s.
         var token = Self.readLocalToken()
         var attempts = 0
         while token == nil && attempts < 12 {
@@ -420,7 +367,6 @@ final class DaemonManager {
         hasLocalToken = token != nil
         guard let token else { return false }
 
-        // Another server may have been paired while we waited.
         if let config = store.config, config.deviceId != "local" { return false }
         if let config = store.config, config.token == token, config.baseURL == baseURL {
             await refreshDeviceCount()
@@ -431,14 +377,14 @@ final class DaemonManager {
         return true
     }
 
-    // MARK: Process
+    // MARK: Process (race-safe generation guard + UTF-8 streaming)
 
-    /// Starts `ax-devstudio serve` (bundled, Homebrew, `~/.local/bin`, PATH, then `npx ax-devstudio` / `node`).
     func startDaemon() async {
         if await refreshStatus() { return }
         guard process == nil else { return }
         state = .starting
         logLines = []
+        utf8Buffer = Data()
         logTail = ""
         let searchDirs = await searchDirectories()
         guard let launch = Self.resolveLaunch(port: port, searchDirs: searchDirs, relayURL: configuredRelayURL) else {
@@ -446,6 +392,8 @@ final class DaemonManager {
             appendLog("ax-devstudio, npx, node 중 아무것도 찾지 못했어요. `npm i -g @ax-devstudio/daemon` 후 다시 시도해 주세요.")
             return
         }
+        processGen += 1
+        let gen = processGen
         let p = Process()
         p.executableURL = launch.executable
         p.arguments = launch.arguments
@@ -453,7 +401,6 @@ final class DaemonManager {
         let existing = env["PATH"].map { $0.split(separator: ":").map(String.init) } ?? []
         env["PATH"] = Self.unique(searchDirs + existing).joined(separator: ":")
         env["NO_COLOR"] = "1"
-        // Workspace roots chosen in onboarding, for daemons that read them (colon-separated, like PATH).
         if !workspaceFolders.isEmpty { env["AX_WORKSPACE_ROOTS"] = workspaceFolders.joined(separator: ":") }
         p.environment = env
         p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
@@ -462,13 +409,13 @@ final class DaemonManager {
         p.standardError = out
         out.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor in self?.appendLog(text) }
+            guard !data.isEmpty else { return }
+            Task { @MainActor in self?.appendUTF8Chunk(data, generation: gen) }
         }
         p.terminationHandler = { [weak self] proc in
             let code = proc.terminationStatus
             out.fileHandleForReading.readabilityHandler = nil
-            Task { @MainActor in self?.processEnded(code: code) }
+            Task { @MainActor in self?.processEnded(proc: proc, generation: gen, code: code) }
         }
         appendLog("$ \(([launch.executable.path] + launch.arguments).joined(separator: " "))")
         do {
@@ -482,11 +429,10 @@ final class DaemonManager {
         process = p
         isManagedByApp = true
         stopping = false
-        // `npx` may download the package first: give it up to ~40 s; a local binary is up in a second or two.
         let deadline = Date.now.addingTimeInterval(launch.viaNpx ? 40 : 15)
         while Date.now < deadline {
             try? await Task.sleep(for: .milliseconds(400))
-            guard process === p, p.isRunning else { return }
+            guard process === p, processGen == gen, p.isRunning else { return }
             if let h = await Self.probe(port: port) {
                 apply(h)
                 hasLocalToken = Self.readLocalToken() != nil
@@ -494,21 +440,47 @@ final class DaemonManager {
                 return
             }
         }
-        if state == .starting { state = .error("데몬이 응답하지 않아요") }
+        if process === p && processGen == gen && state == .starting {
+            state = .error("데몬이 응답하지 않아요")
+        }
     }
 
     func stopDaemon() {
         guard let p = process else {
-            // An externally started daemon (launchd, a terminal) is not ours to stop.
             if state.isRunning { appendLog("이 데몬은 앱 밖에서 실행됐어요. 실행한 터미널이나 서비스에서 종료해 주세요.") }
             return
         }
         stopping = true
+        processGen += 1
         p.terminate()
         let pid = p.processIdentifier
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
             if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
         }
+        clearManagedProcessState()
+    }
+
+    /// Gracefully stops the managed daemon and waits for process exit before returning (fixes restart race).
+    func stopDaemonAndWait() async {
+        guard let p = process else {
+            if state.isRunning { appendLog("이 데몬은 앱 밖에서 실행됐어요.") }
+            return
+        }
+        stopping = true
+        processGen += 1
+        p.terminate()
+        let deadline = Date.now.addingTimeInterval(2.5)
+        while p.isRunning && Date.now < deadline {
+            try? await Task.sleep(for: .milliseconds(80))
+        }
+        if p.isRunning {
+            kill(p.processIdentifier, SIGKILL)
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        clearManagedProcessState()
+    }
+
+    private func clearManagedProcessState() {
         process = nil
         isManagedByApp = false
         state = .stopped
@@ -520,17 +492,16 @@ final class DaemonManager {
 
     func restartDaemon() async {
         if process != nil {
-            stopDaemon()
-            try? await Task.sleep(for: .milliseconds(700))
+            await stopDaemonAndWait()
         }
         await startDaemon()
     }
 
-    /// App termination: stop the daemon this app launched (synchronously, before the app exits).
     func shutdown() {
         stopMonitoring()
         guard let p = process, p.isRunning else { return }
         stopping = true
+        processGen += 1
         p.terminate()
         let deadline = Date.now.addingTimeInterval(1.5)
         while p.isRunning && Date.now < deadline { usleep(50_000) }
@@ -538,7 +509,9 @@ final class DaemonManager {
         process = nil
     }
 
-    private func processEnded(code: Int32) {
+    private func processEnded(proc: Process, generation gen: Int, code: Int32) {
+        // Ignore late termination callbacks from superseded processes.
+        guard proc === self.process && gen == self.processGen else { return }
         process = nil
         isManagedByApp = false
         if stopping {
@@ -552,11 +525,41 @@ final class DaemonManager {
         if !last.isEmpty { appendLog("종료: \(last)") }
     }
 
+    /// UTF-8 safe pipe reader: carries trailing incomplete multi-byte sequences across chunk boundaries.
+    private func appendUTF8Chunk(_ data: Data, generation gen: Int) {
+        guard gen == processGen else { return }
+        utf8Buffer.append(data)
+        // Find longest valid UTF-8 prefix (at most 3 trailing bytes can be an incomplete UTF-8 sequence).
+        var validEnd = utf8Buffer.count
+        while validEnd > 0 && (utf8Buffer.count - validEnd) < 4 {
+            let slice = utf8Buffer.prefix(validEnd)
+            if let text = String(data: slice, encoding: .utf8) {
+                utf8Buffer.removeFirst(validEnd)
+                appendLog(text)
+                return
+            }
+            validEnd -= 1
+        }
+        let text = String(decoding: utf8Buffer, as: UTF8.self)
+        utf8Buffer.removeAll(keepingCapacity: true)
+        appendLog(text)
+    }
+
     private func appendLog(_ text: String) {
         let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         logLines.append(contentsOf: lines.filter { !$0.isEmpty })
-        if logLines.count > 60 { logLines.removeFirst(logLines.count - 60) }
-        logTail = logLines.suffix(20).joined(separator: "\n")
+        if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
+        logTail = logLines.suffix(40).joined(separator: "\n")
+    }
+
+    /// Writes the current log buffer to `~/.ax-devstudio/daemon-ui.log` and opens it in Console/TextEdit.
+    func openLogInEditor() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ax-devstudio", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appending(path: "daemon-ui.log")
+        let full = logLines.isEmpty ? logTail : logLines.joined(separator: "\n")
+        try? full.write(to: file, atomically: true, encoding: .utf8)
+        NSWorkspace.shared.open(file)
     }
 
     struct Launch {
@@ -567,39 +570,30 @@ final class DaemonManager {
 
     nonisolated static func resolveLaunch(port: Int, searchDirs: [String], relayURL: String? = nil) -> Launch? {
         var serve = ["serve", "--port", String(port)]
-        if let relay = normalizedRelayURL(relayURL) {
-            serve += ["--relay", relay]
-        }
+        if let relay = normalizedRelayURL(relayURL) { serve += ["--relay", relay] }
         let fm = FileManager.default
-        // 1) A binary bundled in the app (Contents/Resources/ax-devstudio or Contents/Resources/bin/ax-devstudio).
         if let res = Bundle.main.resourceURL {
             for rel in ["ax-devstudio", "bin/ax-devstudio"] {
                 let u = res.appending(path: rel)
                 if fm.isExecutableFile(atPath: u.path) { return Launch(executable: u, arguments: serve, viaNpx: false) }
             }
         }
-        // 2) A bundled JS entry run with node.
         if let node = which("node", in: searchDirs), let res = Bundle.main.resourceURL {
             for rel in ["daemon/cli.js", "daemon/dist/cli.js", "ax-devstudio.mjs"] {
                 let u = res.appending(path: rel)
-                if fm.fileExists(atPath: u.path) {
-                    return Launch(executable: URL(fileURLWithPath: node), arguments: [u.path] + serve, viaNpx: false)
-                }
+                if fm.fileExists(atPath: u.path) { return Launch(executable: URL(fileURLWithPath: node), arguments: [u.path] + serve, viaNpx: false) }
             }
         }
-        // 3) Local monorepo build (`packages/daemon/dist/cli.js`) run with node.
         if let node = which("node", in: searchDirs), let monoCli = resolveMonorepoDaemonCLI(fm: fm) {
             return Launch(executable: URL(fileURLWithPath: node), arguments: [monoCli] + serve, viaNpx: false)
         }
-        // 4) An installed `ax-devstudio` on the usual paths.
         if let bin = which("ax-devstudio", in: searchDirs) {
             return Launch(executable: URL(fileURLWithPath: bin), arguments: serve, viaNpx: false)
         }
-        // 5) The published scoped package through npx.
         if let npx = which("npx", in: searchDirs) {
             return Launch(
                 executable: URL(fileURLWithPath: npx),
-                arguments: ["--yes", "--package", "@ax-devstudio/daemon@0.1.0", "ax-devstudio"] + serve,
+                arguments: ["--yes", "--package", "@ax-devstudio/daemon@latest", "ax-devstudio"] + serve,
                 viaNpx: true
             )
         }
@@ -608,14 +602,8 @@ final class DaemonManager {
 
     nonisolated private static func resolveMonorepoDaemonCLI(fm: FileManager) -> String? {
         if let envCli = ProcessInfo.processInfo.environment["AX_DAEMON_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !envCli.isEmpty,
-           fm.fileExists(atPath: envCli) {
-            return envCli
-        }
-        var roots: [URL] = [
-            Bundle.main.bundleURL,
-            URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true),
-        ]
+           !envCli.isEmpty, fm.fileExists(atPath: envCli) { return envCli }
+        var roots: [URL] = [Bundle.main.bundleURL, URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)]
         #if DEBUG
         roots.append(URL(fileURLWithPath: #filePath).deletingLastPathComponent())
         #endif
@@ -634,7 +622,6 @@ final class DaemonManager {
 
     // MARK: CLI detection
 
-    /// Finds the coding CLIs on this Mac (Homebrew, `/usr/local/bin`, `~/.local/bin`, npm global, nvm, and the login shell PATH).
     func detectCLIs() async {
         guard !isScanningCLIs else { return }
         isScanningCLIs = true
@@ -642,27 +629,19 @@ final class DaemonManager {
         let dirs = await searchDirectories()
         let known = Self.knownCLIs
         let found: [CLIStatus] = await Task.detached(priority: .userInitiated) {
-            known.map { cli in
-                CLIStatus(name: cli.name, vendor: cli.vendor, binaryName: cli.binary, resolvedPath: Self.which(cli.binary, in: dirs))
-            }
+            known.map { CLIStatus(name: $0.name, vendor: $0.vendor, binaryName: $0.binary, resolvedPath: Self.which($0.binary, in: dirs)) }
         }.value
         cliStatuses = found
     }
 
-    /// Directories searched for binaries, most specific first.
     func searchDirectories() async -> [String] {
         if cachedLoginPATH == nil {
             cachedLoginPATH = await Task.detached(priority: .utility) { Self.loginShellPATH() }.value
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var dirs = [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "\(home)/.local/bin",
-            "\(home)/.npm-global/bin",
-            "\(home)/.bun/bin",
-            "\(home)/.volta/bin",
-            "\(home)/Library/pnpm",
+            "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin",
+            "\(home)/.npm-global/bin", "\(home)/.bun/bin", "\(home)/.volta/bin", "\(home)/Library/pnpm",
         ]
         dirs += Self.nvmBinDirectories(home: home)
         dirs += cachedLoginPATH ?? []
@@ -674,13 +653,9 @@ final class DaemonManager {
     nonisolated static func nvmBinDirectories(home: String) -> [String] {
         let root = "\(home)/.nvm/versions/node"
         guard let versions = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
-        // Newest Node first (v22 before v20 …).
-        return versions
-            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
-            .map { "\(root)/\($0)/bin" }
+        return versions.sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(root)/\($0)/bin" }
     }
 
-    /// The user's login-shell PATH (GUI apps launch with a minimal one). Bounded to 3 s.
     nonisolated static func loginShellPATH() -> [String] {
         let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         let p = Process()
@@ -713,7 +688,7 @@ final class DaemonManager {
         return items.filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
-    // MARK: Workspace folders
+    // MARK: Workspace folders (synced with daemon settings #27)
 
     func addFolderViaPanel() {
         let panel = NSOpenPanel()
@@ -732,13 +707,28 @@ final class DaemonManager {
     func addFolders(_ paths: [String]) {
         let cleaned = paths.map { ($0 as NSString).standardizingPath }.filter { !$0.isEmpty }
         workspaceFolders = Self.unique(workspaceFolders + cleaned)
+        syncWorkspaceFoldersToDaemon()
     }
 
     func removeFolder(_ path: String) {
         workspaceFolders.removeAll { $0 == path }
+        syncWorkspaceFoldersToDaemon()
     }
 
-    /// `~/dev` style display path.
+    private func syncWorkspaceFoldersToDaemon() {
+        guard state.isRunning, let client = localClient() else { return }
+        let primary = workspaceFolders.first
+        let roots = workspaceFolders
+        Task {
+            var patch: [String: JSONValue] = [
+                "workspaceRoot": primary.map { .string($0) } ?? .null,
+                "workspaceRoots": .array(roots.map { .string($0) }),
+            ]
+            if roots.isEmpty { patch["workspaceRoots"] = .array([]) }
+            _ = try? await client.post("settings", json: patch, as: JSONValue.self)
+        }
+    }
+
     nonisolated static func displayPath(_ path: String) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
@@ -746,7 +736,6 @@ final class DaemonManager {
 
     // MARK: Pairing
 
-    /// Fetches `GET /m/v1/app/settings` (Tailscale status, connection mode, preferences) from the daemon.
     @discardableResult
     func refreshDaemonSettings(using client: APIClient? = nil) async -> AppSettingsPayload? {
         guard let c = localClient() ?? client else { return nil }
@@ -756,8 +745,6 @@ final class DaemonManager {
         return env.data
     }
 
-    /// Asks the daemon for a single-use pairing link (`POST /m/v1/app/pairing/create`, then `pair/create`),
-    /// and renders it as a QR code. Pairing creation is local-only, so the local desktop token is tried first.
     func createPairingSession(using client: APIClient?, mode: RemoteConnectionMode? = nil) async {
         guard !isCreatingPairing else { return }
         if let mode { pairingMode = mode }
@@ -767,8 +754,7 @@ final class DaemonManager {
         defer { isCreatingPairing = false }
 
         guard await refreshStatus() else {
-            pairing = nil
-            pairingQRImage = nil
+            pairing = nil; pairingQRImage = nil
             pairingError = "로컬 데몬이 꺼져 있어요. 데몬을 시작하거나 터미널에서 `ax-devstudio pair`를 실행해 QR을 만들어 주세요."
             return
         }
@@ -797,9 +783,7 @@ final class DaemonManager {
                 fallbackBase = baseURL.absoluteString
             }
         case .tailscale:
-            // Let the daemon resolve tailscaleUrl / suggestedHttpsUrl / suggestedHttpUrl automatically.
-            let tsCandidate = daemonSettings?.tailscaleUrl ?? tailscaleInfo.bestSuggestedURL
-            fallbackBase = tsCandidate ?? baseURL.absoluteString
+            fallbackBase = daemonSettings?.tailscaleUrl ?? tailscaleInfo.bestSuggestedURL ?? baseURL.absoluteString
         }
 
         var lastError: Error?
@@ -820,18 +804,16 @@ final class DaemonManager {
                 }
             }
         }
-        // Older daemons: an unversioned `/m/pair` endpoint.
         if let local = clients.first, let session = await legacyPair(token: local.config.token) {
             pairing = session
             pairingQRImage = Self.makeQRImage(from: session.url)
             return
         }
-        pairing = nil
-        pairingQRImage = nil
+        pairing = nil; pairingQRImage = nil
         if case APIError.server(let status, _, _)? = lastError as? APIError, status == 403 {
             pairingError = "이 연결로는 QR을 만들 수 없어요. 맥에서 직접 실행 중인 데몬에서만 만들 수 있어요."
         } else {
-            pairingError = "이 데몬은 아직 앱에서 QR 만들기를 지원하지 않아요. 터미널에서 `ax-devstudio pair`를 실행하거나 설정 › 연결 & 원격에서 직접 연결해 주세요."
+            pairingError = "이 데몬은 아직 앱에서 QR 만들기를 지원하지 않아요. 터미널에서 `ax-devstudio pair`를 실행해 주세요."
         }
     }
 
@@ -849,7 +831,6 @@ final class DaemonManager {
         return Self.parsePairing(v, fallbackBase: activePublicURL ?? baseURL.absoluteString, fallbackMode: pairingMode)
     }
 
-    /// Accepts `{ pairUrl | url, nonce, code, expiresAt, baseUrl, mode }` (optionally inside `data`).
     nonisolated static func parsePairing(_ reply: JSONValue, fallbackBase: String, fallbackMode: RemoteConnectionMode? = nil) -> PairingSession? {
         let root: JSONValue = reply["data"].flatMap { $0.object.isEmpty ? nil : $0 } ?? reply
         let rawURL = root["pairUrl"]?.string ?? root["url"]?.string
@@ -861,12 +842,9 @@ final class DaemonManager {
         let url: String = {
             if let rawURL, parsed != nil { return rawURL }
             var comps = URLComponents()
-            comps.scheme = "axstudio"
-            comps.host = "pair"
-            comps.queryItems = [
-                URLQueryItem(name: "u", value: base),
-                URLQueryItem(name: "n", value: nonce),
-            ] + (code.map { [URLQueryItem(name: "c", value: $0)] } ?? [])
+            comps.scheme = "axstudio"; comps.host = "pair"
+            comps.queryItems = [URLQueryItem(name: "u", value: base), URLQueryItem(name: "n", value: nonce)]
+                + (code.map { [URLQueryItem(name: "c", value: $0)] } ?? [])
             return comps.string ?? ""
         }()
         guard !url.isEmpty else { return nil }
@@ -876,15 +854,11 @@ final class DaemonManager {
     }
 
     func clearPairing() {
-        pairing = nil
-        pairingQRImage = nil
-        pairingError = nil
+        pairing = nil; pairingQRImage = nil; pairingError = nil
     }
 
     // MARK: QR rendering
 
-    /// A pixel-exact QR code: CoreImage renders one pixel per module, then it is scaled by an integer factor with
-    /// interpolation off, so every module stays a crisp square at any display size.
     nonisolated static func makeQRImage(from string: String, targetSize: CGFloat = 600) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)

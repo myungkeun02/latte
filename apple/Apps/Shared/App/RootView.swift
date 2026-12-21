@@ -1,5 +1,10 @@
 import SwiftUI
 import StudioCore
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 /// iPhone: four-tab Liquid Glass bar with a live accessory. iPad / Mac: sidebar split view.
 struct RootView: View {
@@ -11,12 +16,14 @@ struct RootView: View {
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(DaemonManager.self) private var daemon: DaemonManager?
     #endif
     @State private var sceneId = UUID()
     #if !os(macOS)
     @State private var showUsageLocal = false
     #endif
     @State private var pairLink: PairLink?
+    @State private var restartingDaemon = false
     #if DEBUG
     @State private var debugPreview: FileViewerPresentation? = RootView.initialDebugPreview
     private let debugDark: Bool = ProcessInfo.processInfo.arguments.contains("--preview-dark")
@@ -47,10 +54,17 @@ struct RootView: View {
             pairLink = link
             if store.config != nil { router.showPairing = true }
         }
-        let host = url.host?.lowercased()
-        if host == "usage-roster", router.showUsageRoster || router.usageOverlays.pendingOverlay != nil {
+        if url.host?.lowercased() == "usage-roster", router.showUsageRoster || router.usageOverlays.pendingOverlay != nil {
             router.usageTargetSceneId = sceneId
         }
+    }
+
+    private var toastBottomPadding: CGFloat {
+        #if os(macOS)
+        return 38
+        #else
+        return sizeClass == .compact ? 96 : 28
+        #endif
     }
 
     var body: some View {
@@ -93,16 +107,13 @@ struct RootView: View {
                 .onOpenURL { handleURL($0) }
         }
         .onChange(of: showUsageLocal) { _, open in
-            // Removal happens in `onDismiss` and `onDisappear` after dismissal animation finishes.
             if open { router.openUsageSheetIds.insert(sceneId) }
         }
         .onChange(of: router.dismissUsageNonce) { _, _ in
             if showUsageLocal { showUsageLocal = false }
         }
         #endif
-        .onChange(of: router.showUsage) { _, requested in
-            if requested { consumeUsageSheetIfEligible() }
-        }
+        .onChange(of: router.showUsage) { _, requested in if requested { consumeUsageSheetIfEligible() } }
         .onChange(of: router.usageRequestNonce) { _, _ in consumeUsageSheetIfEligible() }
         .onChange(of: scenePhase) { _, _ in consumeUsageSheetIfEligible() }
         #if os(macOS)
@@ -115,26 +126,34 @@ struct RootView: View {
                 router.usageOverlays.consumePendingOverlayAfterDismiss(dismissed: .usage)
             }
         }
-        .overlay(alignment: .top) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             if store.status?.stopped == true {
-                Label("서버가 비상 정지 상태예요. 데몬을 다시 켜면 에이전트가 이어서 작업해요.", systemImage: "exclamationmark.octagon.fill")
-                    .font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(2)
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .frame(maxWidth: .infinity)
-                    .background(.red)
+                emergencyStopBanner
             }
         }
         .overlay(alignment: .bottom) {
             if let t = store.toast {
-                Text(t).font(.footnote.weight(.semibold)).multilineTextAlignment(.center)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .glassEffect(.regular, in: .capsule)
-                    .padding(.bottom, 96).padding(.horizontal, 24)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .task(id: t) {
-                        try? await Task.sleep(for: .seconds(3))
-                        withAnimation { if store.toast == t { store.toast = nil } }
-                    }
+                Button {
+                    withAnimation(.snappy) { store.toast = nil }
+                } label: {
+                    Text(t)
+                        .font(.footnote.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .studioGlassFloating(cornerRadius: 999, interactive: true)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, toastBottomPadding)
+                .padding(.horizontal, 24)
+                .accessibilityLabel(t)
+                .accessibilityHint("탭하여 닫기")
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .task(id: t) {
+                    announceToast(t)
+                    try? await Task.sleep(for: .seconds(3.2))
+                    withAnimation(.snappy) { if store.toast == t { store.toast = nil } }
+                }
             }
         }
         .animation(.snappy, value: store.toast)
@@ -160,6 +179,69 @@ struct RootView: View {
         }
     }
 
+    private var emergencyStopBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .font(.subheadline.weight(.semibold))
+            Text("서버가 비상 정지 상태예요. 데몬을 다시 켜면 에이전트가 이어서 작업해요.")
+                .font(.footnote.weight(.semibold))
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button("연결 설정") {
+                router.openFleet(.connection)
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .controlSize(.small)
+            #if os(macOS)
+            if let daemon, daemon.isManagedByApp {
+                Button {
+                    Task {
+                        restartingDaemon = true
+                        await daemon.restartDaemon()
+                        await store.resume(forceReconnect: true)
+                        restartingDaemon = false
+                    }
+                } label: {
+                    if restartingDaemon {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Text("데몬 재시작")
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.white.opacity(0.24))
+                .controlSize(.small)
+                .disabled(restartingDaemon)
+            }
+            #endif
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.red)
+    }
+
+    private func announceToast(_ text: String) {
+        #if os(iOS)
+        UIAccessibility.post(notification: .announcement, argument: text)
+        #else
+        if let element = NSApp.mainWindow ?? NSApp.keyWindow {
+            NSAccessibility.post(
+                element: element,
+                notification: .announcementRequested,
+                userInfo: [
+                    .announcement: text,
+                    .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+                ]
+            )
+        }
+        #endif
+    }
+
     @ViewBuilder
     private var mainContent: some View {
         if store.config == nil {
@@ -178,16 +260,13 @@ struct RootView: View {
     }
 
     #if DEBUG
-    /// Debug-only launch argument (`--preview-file <path>`, `--preview-gallery <p1> <p2> …`, `--preview-dark`) for QA/screenshots.
     private static var initialDebugPreview: FileViewerPresentation? {
         let args = ProcessInfo.processInfo.arguments
         if let idx = args.firstIndex(of: "--preview-file"), idx + 1 < args.count {
-            let url = URL(fileURLWithPath: args[idx + 1])
-            return .single(.localFile(url: url))
+            return .single(.localFile(url: URL(fileURLWithPath: args[idx + 1])))
         }
         if let idx = args.firstIndex(of: "--preview-gallery"), idx + 1 < args.count {
-            let paths = args[(idx + 1)...].prefix { !$0.hasPrefix("--") }
-            let items = paths.map { FileDescriptor.localFile(url: URL(fileURLWithPath: $0)) }
+            let items = args[(idx + 1)...].prefix { !$0.hasPrefix("--") }.map { FileDescriptor.localFile(url: URL(fileURLWithPath: $0)) }
             return items.isEmpty ? nil : .gallery(items, startAt: 0)
         }
         return nil
@@ -206,7 +285,6 @@ struct SectionContent: View {
             NavigationStack { RoomView(roomId: router.room ?? "") }
                 .id("room-\(router.room ?? "")")
         case .dev:
-            // DevRoot manages its own NavigationStack(s); never nest it inside another one.
             DevRoot()
         case .inbox:
             NavigationStack { InboxView() }
@@ -248,7 +326,6 @@ struct TabRoot: View {
     }
 
     var body: some View {
-        // VStack (not `.safeAreaInset`) so the NavigationStack inline header sits cleanly below the usage bar.
         VStack(spacing: 0) {
             if showUsageBar {
                 iOSCompactUsageBar()
@@ -367,26 +444,18 @@ struct TabRoot: View {
                         ) {
                             UsageGlobalRosterSheet(
                                 focusedFamily: rosterFocusedFamilyLocal,
-                                onOpenDetails: {
-                                    // Route through UsageOverlayRouteState so a competing deep link during dismissal cancels handoff.
-                                    router.openUsageScreen(inScene: usageSceneId)
-                                },
+                                onOpenDetails: { router.openUsageScreen(inScene: usageSceneId) },
                                 onDismiss: { showRosterLocal = false }
                             )
                         }
                 }
                 .onChange(of: showRosterLocal) { _, open in
-                    // Removal happens in `onDismiss` and `onDisappear` after UIKit finishes the dismissal animation.
                     if open { router.openCompactRosterSheetIds.insert(rosterModalId) }
                 }
-                .onChange(of: router.showUsageRoster) { _, requested in
-                    if requested { consumeIfEligible() }
-                }
+                .onChange(of: router.showUsageRoster) { _, req in if req { consumeIfEligible() } }
                 .onChange(of: router.rosterRequestNonce) { _, _ in consumeIfEligible() }
                 .onChange(of: scenePhase) { _, _ in consumeIfEligible() }
-                .onChange(of: router.dismissRosterNonce) { _, _ in
-                    if showRosterLocal { showRosterLocal = false }
-                }
+                .onChange(of: router.dismissRosterNonce) { _, _ in if showRosterLocal { showRosterLocal = false } }
                 .onAppear { consumeIfEligible() }
                 .onDisappear {
                     if router.usageTargetSceneId == usageSceneId { router.usageTargetSceneId = nil }
@@ -425,11 +494,14 @@ struct TabRoot: View {
         )
     }
 
-    var showAccessory: Bool { !dev.running.isEmpty || dev.effectiveAttention.counts.urgent > 0 || !store.connection.isLive }
+    var showAccessory: Bool {
+        !dev.running.isEmpty
+            || dev.effectiveAttention.counts.urgent > 0
+            || store.approvalCount > 0
+            || !store.connection.isLive
+    }
     var barHeight: CGFloat { showAccessory ? 116 : 64 }
 
-    /// Live usage bar on the 개발 tab (always) and elsewhere when real telemetry or a host warning exists;
-    /// hidden on 플릿 (it shows the full dashboard), inside pushed sessions, while typing, and in landscape.
     var showUsageBar: Bool {
         guard showBar, vSizeClass != .compact, router.section != .fleet else { return false }
         if router.section == .dev { return true }
@@ -439,10 +511,8 @@ struct TabRoot: View {
         return !bar.items.isEmpty || bar.todayTokens > 0 || hasDailyAccounts || hasHostIssue
     }
 
-    /// The bar steps aside while typing and inside a pushed dev session (full-height conversation).
     var showBar: Bool {
-        if keyboardUp { return false }
-        if router.fullHeightScreens > 0 { return false }
+        if keyboardUp || router.fullHeightScreens > 0 { return false }
         if router.section == .dev && router.devSession != nil { return false }
         return true
     }
@@ -450,7 +520,6 @@ struct TabRoot: View {
     func select(_ t: AppSection) {
         Haptics.tap()
         if t == router.section {
-            // Tapping the current tab goes back to its top.
             if t == .dev { router.devSession = nil }
             if t == .latte { router.room = nil }
         }
@@ -519,13 +588,14 @@ struct GlassTabBar: View {
     }
 }
 
-/// What's live right now, docked above the tab bar: an item needing you, running agents, or the connection state.
+/// Live accessory docked above the iPhone tab bar: urgent attention / approvals, running agents, or offline state.
 struct LiveAccessory: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
 
     var body: some View {
+        let totalNeeds = dev.attentionCount + store.approvalCount
         if let urgent = dev.effectiveAttention.items.first(where: \.urgent) {
             Button { router.openInbox() } label: {
                 HStack(spacing: 10) {
@@ -535,8 +605,21 @@ struct LiveAccessory: View {
                         Text(urgent.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer()
-                    let total = dev.attentionCount
-                    if total > 1 { Pill(text: "\(total)", tint: .orange) }
+                    if totalNeeds > 1 { StudioBadge(text: "\(totalNeeds)", tint: .orange) }
+                }
+                .padding(.horizontal, 14)
+            }
+            .buttonStyle(.plain)
+        } else if store.approvalCount > 0, let card = store.approvals.first {
+            Button { router.openInbox() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "hand.raised.fill").foregroundStyle(.orange).font(.subheadline.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("확인 필요 · \(card.summary ?? "결정 요청")").font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(card.author?.name ?? "라떼").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    if totalNeeds > 1 { StudioBadge(text: "\(totalNeeds)", tint: .orange) }
                 }
                 .padding(.horizontal, 14)
             }
@@ -556,7 +639,7 @@ struct LiveAccessory: View {
                 .padding(.horizontal, 14)
             }
             .buttonStyle(.plain)
-        } else {
+        } else if !store.connection.isLive {
             Button { router.openFleet(.connection) } label: {
                 Label(store.connection.label, systemImage: "wifi.exclamationmark").font(.footnote).foregroundStyle(.orange)
             }
@@ -567,13 +650,9 @@ struct LiveAccessory: View {
 #endif
 
 extension EnvironmentValues {
-    /// Height of the floating iPhone tab bar that screens must keep clear at the bottom (0 elsewhere).
     @Entry var tabBarInset: CGFloat = 0
-    /// False while this screen sits in a hidden iPhone tab (kept alive, not shown): polling pauses.
     @Entry var isActiveTab = true
-    /// macOS-only: opens the in-window iPhone pairing sheet. Nil on iOS/iPadOS (callers fall back to `router.showPairing`).
     @Entry var openMacPairingSheet: (() -> Void)? = nil
-    /// True inside `SplitRoot` (Mac & regular iPad), where `AppSidebar` already renders the full Dev session list.
     @Entry var isDesktopSplitShell = false
 }
 
@@ -587,16 +666,12 @@ private struct TabBarMargins: ViewModifier {
 private struct ReservesTabBar: ViewModifier {
     @Environment(\.tabBarInset) private var inset
     func body(content: Content) -> some View {
-        // Applied inside the NavigationStack: an inset outside it does not reach the screen's own bottom insets.
         content.safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: inset) }
     }
 }
 
 extension View {
-    /// Keeps the floating tab bar from covering this screen's bottom (composer, last rows).
     func reservesTabBar() -> some View { modifier(ReservesTabBar()) }
-    /// For a whole tab's NavigationStack: every scroll view in it — the root and every screen pushed later — ends
-    /// above the floating tab bar (content margins travel through the environment; a safe-area inset does not).
     func tabBarMargins() -> some View { modifier(TabBarMargins()) }
 }
 
@@ -617,7 +692,6 @@ struct SplitRoot: View {
     @State private var pendingQuickOpen: QuickOpenItem.Destination?
     @State private var windowActions = AXWindowActions()
 
-    /// Debug builds only: `-ax.sidebar hidden` starts with the sidebar tucked away (full-width detail screenshots).
     static var launchColumns: NavigationSplitViewVisibility {
         #if DEBUG
         UserDefaults.standard.string(forKey: "ax.sidebar") == "hidden" ? .detailOnly : .all
@@ -634,10 +708,8 @@ struct SplitRoot: View {
         VStack(spacing: 0) {
             NavigationSplitView(columnVisibility: $columns) {
                 AppSidebar()
-                    .navigationSplitViewColumnWidth(min: 224, ideal: 268, max: 340)
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.width.rounded()
-                    } action: { _, w in
+                    .navigationSplitViewColumnWidth(min: 224, ideal: 264, max: 340)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { _, w in
                         if w >= 180 && w <= 420 && sidebarWidth != w { sidebarWidth = w }
                     }
             } detail: {
@@ -665,7 +737,6 @@ struct SplitRoot: View {
                 lastPreferSidebar = prefer
                 columns = prefer ? .all : .detailOnly
                 if isFirst && !prefer {
-                    // iPadOS UISplitViewController can ignore a synchronous .detailOnly set during its first layout pass.
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(60))
                         if lastPreferSidebar == false { columns = .detailOnly }
@@ -673,17 +744,13 @@ struct SplitRoot: View {
                 }
             }
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width.rounded()
-        } action: { _, w in
+        .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded() } action: { _, w in
             if w > 0, containerWidth != w { containerWidth = w }
             let ideal = w <= 0 ? 360 : DesktopLayoutMetrics.inspectorIdealWidth(containerWidth: w)
             if inspectorWidth != ideal { inspectorWidth = ideal }
         }
         .onChange(of: router.sidebarToggleTrigger) { _, _ in
-            withAnimation(.snappy) {
-                columns = columns == .detailOnly ? .all : .detailOnly
-            }
+            withAnimation(.snappy) { columns = columns == .detailOnly ? .all : .detailOnly }
         }
         .sheet(
             isPresented: Binding(get: { router.showQuickOpen }, set: { router.showQuickOpen = $0 }),
@@ -751,7 +818,6 @@ struct SplitRoot: View {
         )
     }
 
-    /// Maps the sidebar to the router so deep links, Handoff and notifications land in the right place.
     var selection: Binding<AppSection?> {
         Binding(
             get: { router.section },
@@ -796,8 +862,6 @@ private struct TopSearchableModifier: ViewModifier {
 }
 
 extension View {
-    /// Search under the title on iPhone: iOS 26 puts a pushed screen's search field at the bottom, where the floating tab bar covers it.
-    /// Also responds to ⌘F (`router.searchTrigger`) on Mac and iPad when the view is topmost and active.
     func topSearchable(text: Binding<String>, prompt: String? = nil, active: Bool = true) -> some View {
         modifier(TopSearchableModifier(text: text, prompt: prompt, active: active))
     }

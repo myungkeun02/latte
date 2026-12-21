@@ -5,10 +5,7 @@ import SwiftUI
 import Quartz
 #endif
 
-/// Native embedded QuickLook viewer for Office/iWork documents (PPTX, Keynote, DOCX, Pages, XLSX, Numbers, RTF, etc.)
-/// and arbitrary system-previewable files:
-/// - iOS / iPadOS: embedded `QLPreviewController`
-/// - macOS: embedded `QLPreviewView` (`Quartz.QuickLookUI`)
+/// Native embedded QuickLook viewer for Office/iWork documents and system-previewable files.
 struct QuickLookViewer: View {
     var url: URL
     var descriptor: FileDescriptor
@@ -21,21 +18,15 @@ struct QuickLookViewer: View {
                 if let slideCount, slideCount > 0 {
                     Label("슬라이드 \(slideCount)장", systemImage: "rectangle.on.rectangle.angled")
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
                         .glassEffect(.regular, in: .capsule)
                         .padding(.bottom, 14)
                 }
             }
             .task(id: url) {
-                if descriptor.fileExtension == "pptx" {
-                    let target = url
-                    slideCount = await Task.detached(priority: .utility) {
-                        ZipInspector.pptxSlideCount(at: target)
-                    }.value
-                } else {
-                    slideCount = nil
-                }
+                guard descriptor.fileExtension == "pptx" else { slideCount = nil; return }
+                let target = url
+                slideCount = await Task.detached(priority: .utility) { ZipInspector.pptxSlideCount(at: target) }.value
             }
     }
 }
@@ -51,10 +42,7 @@ private struct EmbeddedQuickLook: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: QLPreviewController, context: Context) {
-        if context.coordinator.url != url {
-            context.coordinator.url = url
-            controller.reloadData()
-        }
+        if context.coordinator.url != url { context.coordinator.url = url; controller.reloadData() }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(url: url) }
@@ -62,11 +50,8 @@ private struct EmbeddedQuickLook: UIViewControllerRepresentable {
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
         var url: URL
         init(url: URL) { self.url = url }
-
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
-            url as NSURL
-        }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem { url as NSURL }
     }
 }
 #else
@@ -82,16 +67,10 @@ private struct EmbeddedQuickLook: NSViewRepresentable {
     }
 
     func updateNSView(_ view: QLPreviewView, context: Context) {
-        if context.coordinator.url != url {
-            context.coordinator.url = url
-            view.previewItem = url as NSURL
-        }
+        if context.coordinator.url != url { context.coordinator.url = url; view.previewItem = url as NSURL }
     }
 
-    static func dismantleNSView(_ view: QLPreviewView, coordinator: Coordinator) {
-        view.close()
-    }
-
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: Coordinator) { view.close() }
     func makeCoordinator() -> Coordinator { Coordinator(url: url) }
 
     final class Coordinator {

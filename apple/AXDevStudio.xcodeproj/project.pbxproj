@@ -20,6 +20,7 @@
 		1F33D53EEAFCB54D861870E9 /* CliUpdatesSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D2F0DFCC1335ADC196BBE1D /* CliUpdatesSection.swift */; };
 		1FF6BDA03E78E4646C5CA08D /* DiffAnnotatorViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29096390DF0DDB093F2D6A4A /* DiffAnnotatorViews.swift */; };
 		2238001E57E8499B91396B14 /* Composer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B74D879C94DC10ECBA5A422 /* Composer.swift */; };
+		22B6563795BA08838744BF2E /* StudioDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585956983B1E6C5EAB223591 /* StudioDesignSystem.swift */; };
 		234C50E396C4969565648FFF /* PDFViewerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE07825F0D9D274F954AAD63 /* PDFViewerView.swift */; };
 		267AB854B5751F3A6A7508F6 /* RoomView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 741E5E7BE0BBCEC27CD99F9F /* RoomView.swift */; };
 		2938F10D852A9F6156E14B7E /* Intents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D78B8BA5089A087316F3205 /* Intents.swift */; };
@@ -90,6 +91,7 @@
 		A7CC482C0ADB197A5D6576C4 /* DevFleetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29D2AA4361FA9ABB0EDDD0EB /* DevFleetViews.swift */; };
 		A8C2FA9429F02EFB0E69BB19 /* RelayPTYSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BEAD1133E628096A21A0941 /* RelayPTYSession.swift */; };
 		AE05F2FACE967C4BA8EC08DF /* QuickOpenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C2E3B16258880EC6D666E78 /* QuickOpenSheet.swift */; };
+		AE64E7E45F1A779196B6E33A /* StudioDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 585956983B1E6C5EAB223591 /* StudioDesignSystem.swift */; };
 		B099D778198E22E4C8370D51 /* AIScreenKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96CB8D6F6E68F4C0A630C0A1 /* AIScreenKit.swift */; };
 		B1AB3B358BDCB71CA3EBDD56 /* DaemonManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A584E9059FBA55650E5B5B6B /* DaemonManager.swift */; };
 		B3556C1FC834F661F0576BFC /* DevIssuesDrawer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 721B6F53AE1C3312D57B150F /* DevIssuesDrawer.swift */; };
@@ -163,6 +165,7 @@
 		0B743E0F89A0EE86EDC9199D /* DesktopKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopKit.swift; sourceTree = "<group>"; };
 		0BEAD1133E628096A21A0941 /* RelayPTYSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayPTYSession.swift; sourceTree = "<group>"; };
 		0D878F2BEB24892019CACD8C /* TextCodeViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextCodeViewer.swift; sourceTree = "<group>"; };
+		11282F989EDA08270CB832FB /* AXStudioiOS.Release.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AXStudioiOS.Release.entitlements; sourceTree = "<group>"; };
 		17CE1FF9BFD683345C93BDF7 /* AXStudioiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AXStudioiOSApp.swift; sourceTree = "<group>"; };
 		187E348E7DD4A71E8964AD48 /* VoiceInputView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceInputView.swift; sourceTree = "<group>"; };
 		19A477EAC1E7C441FFC5B81F /* DevSessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevSessionView.swift; sourceTree = "<group>"; };
@@ -184,6 +187,7 @@
 		53FF69813FEF2E007BAF6B77 /* UsageChipsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageChipsView.swift; sourceTree = "<group>"; };
 		56E8CCCF89D7FB0BBFB73630 /* DevPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevPanel.swift; sourceTree = "<group>"; };
 		56EEB2926A183B644AB785B9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		585956983B1E6C5EAB223591 /* StudioDesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDesignSystem.swift; sourceTree = "<group>"; };
 		5CD276F18C64D453F9466A97 /* FileViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileViewer.swift; sourceTree = "<group>"; };
 		5F7397CA07C69E295BC29959 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		6095358F4E2FD8BA876FC1DD /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
@@ -339,6 +343,7 @@
 			isa = PBXGroup;
 			children = (
 				695186B9B63EB5B72B9A6162 /* AXStudioiOS.entitlements */,
+				11282F989EDA08270CB832FB /* AXStudioiOS.Release.entitlements */,
 				17CE1FF9BFD683345C93BDF7 /* AXStudioiOSApp.swift */,
 				7130BED907A1ED48DD7CC078 /* Info.plist */,
 				2A5EE8243DC0B584AE752951 /* QRScanner.swift */,
@@ -387,6 +392,7 @@
 				2D78B8BA5089A087316F3205 /* Intents.swift */,
 				4E702C29E600869DF2D7F770 /* LatteAsk.swift */,
 				8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */,
+				585956983B1E6C5EAB223591 /* StudioDesignSystem.swift */,
 				A41EC35377EA6C817F5BC33E /* TodoFlow.swift */,
 				53FF69813FEF2E007BAF6B77 /* UsageChipsView.swift */,
 				EADBD1AEFC9D8B55C8818CBF /* UsageStatusBar.swift */,
@@ -672,6 +678,7 @@
 				9CAE615AD11351ED53EB734D /* RootView.swift in Sources */,
 				E6DA747C42B5C15D854880F6 /* Shortcuts.swift in Sources */,
 				8C888C56EB0D32B11F07CD4F /* Sidebar.swift in Sources */,
+				22B6563795BA08838744BF2E /* StudioDesignSystem.swift in Sources */,
 				77A70B74BFE401AF92E4EA1B /* TextCodeViewer.swift in Sources */,
 				320061BAD871D9F6611F4040 /* TodoFlow.swift in Sources */,
 				EA058A1DD25F18381B0A4CD2 /* UsageChipsView.swift in Sources */,
@@ -733,6 +740,7 @@
 				DDEDE82BCCABE7E8D07992A5 /* RootView.swift in Sources */,
 				66A1B452EF10F8ABF5446CBD /* Shortcuts.swift in Sources */,
 				73DBEAEA88EDBDF4D14D8F3F /* Sidebar.swift in Sources */,
+				AE64E7E45F1A779196B6E33A /* StudioDesignSystem.swift in Sources */,
 				A18B339D6AA66FDDE57A667F /* TextCodeViewer.swift in Sources */,
 				63E79C192FBA5051391F20D7 /* TodoFlow.swift in Sources */,
 				4FC465978CDD7B3D5DCA580C /* UsageChipsView.swift in Sources */,
@@ -921,7 +929,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = Apps/iOS/AXStudioiOS.entitlements;
+				CODE_SIGN_ENTITLEMENTS = Apps/iOS/AXStudioiOS.Release.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Apps/iOS/Info.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

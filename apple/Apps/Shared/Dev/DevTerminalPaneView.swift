@@ -66,12 +66,15 @@ struct DevTerminalPaneView: View {
     @State private var search = ""
     @State private var expanded: Set<String> = []
     @State private var fullOutputs: [String: DevTool] = [:]
+    @State private var loadingTools: Set<String> = []
     @State private var confirmBusyResume = false
     @State private var pendingReplaceAction: (() -> Void)?
     @State private var didInitMode = false
     @State private var nearBottom = true
+    @State private var hasUnreadLogs = false
     @State private var cachedLogs: [DevTerminalBridge.LogEntry] = []
     @State private var paneWidth: CGFloat = 420
+    @AppStorage("ax.dev.terminalFontSize") private var terminalFontSize: Double = 12.0
 
     private var isNarrow: Bool { paneWidth < 390 }
     private var isVeryNarrow: Bool { paneWidth < 360 }
@@ -128,7 +131,9 @@ struct DevTerminalPaneView: View {
         .onChange(of: sessionId) { _, _ in
             expanded = []
             fullOutputs = [:]
+            loadingTools = []
             search = ""
+            hasUnreadLogs = false
             if let m = Mode(stored: initialMode) { mode = m }
         }
         .onChange(of: initialMode) { _, next in
@@ -264,8 +269,9 @@ struct DevTerminalPaneView: View {
                     }
                 }
                 .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .frame(minWidth: 88, maxWidth: 160)
+                fontControls
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
 
@@ -297,28 +303,81 @@ struct DevTerminalPaneView: View {
                     }
                     .background(Color.black.opacity(0.88))
                     .environment(\.colorScheme, .dark)
-                    .onScrollGeometryChange(for: Bool.self) { g in g.visibleRect.maxY >= g.contentSize.height - 120 } action: { _, near in nearBottom = near }
-                    .onChange(of: entries.last?.id) { _, lastId in
-                        if nearBottom, let lastId { withAnimation(.snappy) { proxy.scrollTo(lastId, anchor: .bottom) } }
+                    .onScrollGeometryChange(for: Bool.self) { g in g.visibleRect.maxY >= g.contentSize.height - 120 } action: { _, near in
+                        nearBottom = near
+                        if near { hasUnreadLogs = false }
                     }
+                    .onChange(of: entries.last?.id) { _, lastId in
+                        if nearBottom, let lastId {
+                            withAnimation(.snappy) { proxy.scrollTo(lastId, anchor: .bottom) }
+                        } else if lastId != nil {
+                            hasUnreadLogs = true
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !nearBottom, let lastId = entries.last?.id {
+                            Button {
+                                hasUnreadLogs = false
+                                withAnimation(.snappy) { proxy.scrollTo(lastId, anchor: .bottom) }
+                            } label: {
+                                Label(hasUnreadLogs ? "새 로그 ↓" : "맨 아래로", systemImage: "arrow.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.small)
+                            .padding(12)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            .help("맨 아래 로그로 이동")
+                            .accessibilityLabel("맨 아래 로그로 이동")
+                        }
+                    }
+                    .animation(.snappy, value: nearBottom)
                 }
             }
         }
     }
 
+    private var fontControls: some View {
+        HStack(spacing: 2) {
+            Button {
+                terminalFontSize = max(9.5, terminalFontSize - 1)
+            } label: {
+                Text("A-").font(.caption2.weight(.semibold)).frame(minWidth: 22, minHeight: 20)
+            }
+            .buttonStyle(.glass).controlSize(.mini).fixedSize()
+            .disabled(terminalFontSize <= 9.5)
+            .accessibilityLabel("글자 작게")
+            .help("글자 작게")
+            Button {
+                terminalFontSize = min(18.0, terminalFontSize + 1)
+            } label: {
+                Text("A+").font(.caption2.weight(.semibold)).frame(minWidth: 22, minHeight: 20)
+            }
+            .buttonStyle(.glass).controlSize(.mini).fixedSize()
+            .disabled(terminalFontSize >= 18.0)
+            .accessibilityLabel("글자 크게")
+            .help("글자 크게")
+        }
+    }
+
     private func logRow(_ entry: DevTerminalBridge.LogEntry) -> some View {
         let isOpen = expanded.contains(entry.id)
+        let isLoadingFull = loadingTools.contains(entry.id)
         let full = fullOutputs[entry.id]
         let shownInput = full?.input ?? entry.input
         let shownOutput = full?.output ?? entry.output
+        let monoSize = CGFloat(terminalFontSize - 1.0)
         return VStack(alignment: .leading, spacing: 4) {
             Button {
                 if isOpen {
                     expanded.remove(entry.id)
                 } else {
                     expanded.insert(entry.id)
-                    if fullOutputs[entry.id] == nil && !entry.toolId.isEmpty {
+                    if fullOutputs[entry.id] == nil && !entry.toolId.isEmpty && !loadingTools.contains(entry.id) {
+                        loadingTools.insert(entry.id)
                         Task {
+                            defer { loadingTools.remove(entry.id) }
                             if let loaded = await dev.fullTool(sessionId, entry.toolId) {
                                 fullOutputs[entry.id] = loaded
                             }
@@ -331,16 +390,19 @@ struct DevTerminalPaneView: View {
                         .fill(entry.status == "running" ? Color.orange : entry.isError ? .red : .green)
                         .frame(width: 6, height: 6)
                     Text(entry.toolName)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .font(.system(size: monoSize, weight: .bold, design: .monospaced))
                         .foregroundStyle(entry.isCommand ? .cyan : .purple)
                     Text(entry.summary)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: monoSize, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.9))
                         .lineLimit(isOpen ? nil : 1)
                         .multilineTextAlignment(.leading)
                     Spacer(minLength: 4)
+                    if isLoadingFull {
+                        ProgressView().controlSize(.mini)
+                    }
                     Text(entry.at.formatted(date: .omitted, time: .shortened))
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: max(9, monoSize - 1), design: .monospaced))
                         .foregroundStyle(.secondary)
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -351,15 +413,21 @@ struct DevTerminalPaneView: View {
 
             if isOpen {
                 VStack(alignment: .leading, spacing: 6) {
+                    if isLoadingFull && (shownOutput ?? "").isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("전체 출력 불러오는 중…").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                     if let shownInput, !shownInput.isEmpty {
                         Text("$ " + shownInput)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: monoSize, design: .monospaced))
                             .foregroundStyle(.green.opacity(0.92))
                             .textSelection(.enabled)
                     }
                     if let shownOutput, !shownOutput.isEmpty {
                         Text(shownOutput)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: monoSize, design: .monospaced))
                             .foregroundStyle(entry.isError ? .red.opacity(0.9) : .white.opacity(0.8))
                             .textSelection(.enabled)
                     }
@@ -452,6 +520,14 @@ struct DevTerminalPaneView: View {
                 .layoutPriority(-1)
                 .help("터미널이 실행되는 곳: \(connectionSource.label)")
             Spacer(minLength: 4)
+            Button {
+                quoteClipboardOrTerminalContextToChat()
+            } label: {
+                Image(systemName: "text.quote")
+            }
+            .buttonStyle(.glass).controlSize(.mini).fixedSize()
+            .help("터미널 작업 위치·클립보드 내용을 채팅에 인용")
+            .accessibilityLabel("채팅에 인용")
             Button(isNarrow ? "새 셸" : RelayPTYMode.shell.title, systemImage: "folder.badge.plus") {
                 if hasLiveShell {
                     pendingReplaceAction = { launch(.shell, forceNew: true) }
@@ -535,6 +611,25 @@ struct DevTerminalPaneView: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .help(shortcut)
+    }
+
+    private func quoteClipboardOrTerminalContextToChat() {
+        #if os(macOS)
+        let pasted = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        #else
+        let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        #endif
+        let cwd = session?.attach?.cwd ?? session?.repoPath ?? ""
+        let snippet: String
+        if !pasted.isEmpty {
+            let fence = DevDesignModeFormatter.codeFence(for: pasted)
+            snippet = "[터미널 발췌\(cwd.isEmpty ? "" : " · \((cwd as NSString).lastPathComponent)")]\n\(fence)\n\(String(pasted.prefix(1500)))\n\(fence)"
+        } else {
+            snippet = "[터미널 · \(cwd.isEmpty ? sessionId : cwd)] "
+        }
+        dev.injectIntoComposer(sessionId, text: snippet)
+        onQuoteToChat?()
+        store.toast = pasted.isEmpty ? "터미널 경로를 채팅 입력창에 넣었어요." : "복사한 터미널 출력을 채팅 입력창에 넣었어요."
     }
 
     /// Opens a working-folder shell the first time the terminal tab is shown (an existing terminal is reused as is).

@@ -4,8 +4,7 @@ import Network
 import UserNotifications
 import StudioCore
 
-/// App-lifetime 60s clock for the macOS MenuBarExtra label so closing the main window never stalls expiry updates
-/// and opening multiple windows never spawns duplicate loops (TimelineView in MenuBarExtra.label deadlocks on macOS 26+).
+/// App-lifetime 60s clock for the macOS MenuBarExtra label.
 @MainActor
 @Observable
 final class MenuBarClock {
@@ -54,9 +53,9 @@ struct AXMacApp: App {
         d.onSessionDone = { session in MacNotifier.maybeNotifySessionDone(session) }
     }
 
+    private var dockBadgeCount: Int { dev.attentionCount + store.approvalCount }
+
     var body: some Scene {
-        // The one main window: 라떼 · 개발 · 확인 필요 · 플릿 (⌘1…⌘4). A single `Window` so notifications, the menu bar
-        // and `axstudio://` links always bring the same window forward instead of stacking duplicates.
         Window("Latte", id: "main") {
             RootView()
                 .background(MacLaunchTasks())
@@ -68,22 +67,15 @@ struct AXMacApp: App {
                 .environment(\.supportsMultiWindow, true)
                 .environment(\.openMacPairingSheet, { [onboarding] in onboarding.request(.pair) })
                 .frame(minWidth: 980, minHeight: 640)
-                // First-launch welcome and iPhone pairing live on the main window as sheets (never a second window).
                 .sheet(isPresented: $onboarding.showWelcomeSheet) {
                     WelcomeSheetView()
-                        .environment(store)
-                        .environment(dev)
-                        .environment(router)
-                        .environment(daemon)
-                        .environment(onboarding)
+                        .environment(store).environment(dev).environment(router)
+                        .environment(daemon).environment(onboarding)
                 }
                 .sheet(isPresented: $onboarding.showPairSheet) {
                     PairPhoneSheetView()
-                        .environment(store)
-                        .environment(dev)
-                        .environment(router)
-                        .environment(daemon)
-                        .environment(onboarding)
+                        .environment(store).environment(dev).environment(router)
+                        .environment(daemon).environment(onboarding)
                 }
                 .onAppear {
                     MacDelegate.store = store
@@ -92,8 +84,10 @@ struct AXMacApp: App {
                     MacDelegate.daemon = daemon
                     store.onEvent = { e in MacNotifier.maybeNotify(e, store: store) }
                     dev.onSessionDone = { session in MacNotifier.maybeNotifySessionDone(session) }
+                    MacDelegate.syncDockBadge(dockBadgeCount)
                     if let u = PendingRoute.take() { _ = router.handle(u, store: store) }
                 }
+                .onChange(of: dockBadgeCount) { _, n in MacDelegate.syncDockBadge(n) }
         }
         .defaultSize(width: 1320, height: 860)
         .windowToolbarStyle(.unified)
@@ -103,16 +97,12 @@ struct AXMacApp: App {
             MacSetupCommands(onboarding: onboarding)
         }
 
-        // Detached secondary windows (a Dev session, a section or a Latte room on its own).
         WindowGroup("Latte 창", id: "detached", for: DetachedWindowTarget.self) { $target in
             DetachedWindowView(target: Binding(
                 get: { target ?? .room("") },
                 set: { target = $0 }
             ))
-            .environment(store)
-            .environment(dev)
-            .environment(daemon)
-            .environment(onboarding)
+            .environment(store).environment(dev).environment(daemon).environment(onboarding)
             .frame(minWidth: 640, minHeight: 480)
         }
         .defaultSize(width: 960, height: 740)
@@ -121,9 +111,7 @@ struct AXMacApp: App {
 
         Window("토큰 사용량 · 한도", id: "usage") {
             NavigationStack { UsageScreen(isSheet: false) }
-                .environment(store)
-                .environment(dev)
-                .environment(router)
+                .environment(store).environment(dev).environment(router)
                 .focusedSceneValue(\.axWindowActions, AXWindowActions.disabled)
                 .frame(minWidth: 760, idealWidth: 960, minHeight: 620, idealHeight: 760)
                 .onDisappear { router.usageAnchor = nil }
@@ -134,51 +122,55 @@ struct AXMacApp: App {
         MenuBarExtra {
             MenuBarPanel()
                 .background(MainWindowOpenerRegistrar())
-                .environment(store)
-                .environment(dev)
-                .environment(router)
-                .environment(daemon)
-                .environment(onboarding)
+                .environment(store).environment(dev).environment(router)
+                .environment(daemon).environment(onboarding)
         } label: {
-            let devBadge = dev.attentionCount > 0 ? dev.attentionCount : dev.running.count
-            let n = store.approvalCount + devBadge
+            let needsYou = dev.attentionCount + store.approvalCount
+            let running = dev.running.count
             let bar = dev.usageStatusBar(now: menuBarClock.now)
+            let tightPct: String? = (bar.tightest?.level != .ok)
+                ? bar.tightest.map { $0.isBlocked ? "한도" : "\($0.usedPercent)%" }
+                : nil
             let badgeText: String? = {
-                if let tight = bar.tightest, tight.level != .ok {
-                    let pct = tight.isBlocked ? "한도" : "\(tight.usedPercent)%"
-                    return n > 0 ? "\(n)·\(pct)" : pct
-                }
-                return n > 0 ? "\(n)" : nil
+                var parts: [String] = []
+                if needsYou > 0 { parts.append("!\(needsYou)") }
+                else if running > 0 { parts.append("\(running)") }
+                if let tightPct { parts.append(tightPct) }
+                return parts.isEmpty ? nil : parts.joined(separator: "·")
             }()
-            let icon = bar.hasCritical ? "gauge.with.dots.needle.100percent"
-                : bar.hasLimitWarning ? "gauge.with.dots.needle.67percent"
-                : dev.attentionCount > 0 ? "hand.raised.fill"
-                : (dev.running.isEmpty ? "chevron.left.forwardslash.chevron.right" : "gearshape.2")
+            let icon: String = {
+                if needsYou > 0 { return "hand.raised.fill" }
+                if bar.hasCritical { return "gauge.with.dots.needle.100percent" }
+                if bar.hasLimitWarning { return "gauge.with.dots.needle.67percent" }
+                return running > 0 ? "bolt.fill" : "chevron.left.forwardslash.chevron.right"
+            }()
             if let badgeText {
                 Label(badgeText, systemImage: icon)
             } else {
-                Label("Latte", systemImage: icon)
-                    .labelStyle(.iconOnly)
+                Label("Latte", systemImage: icon).labelStyle(.iconOnly)
             }
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             MacSettingsView()
-                .environment(store)
-                .environment(dev)
-                .environment(router)
-                .environment(daemon)
-                .environment(onboarding)
+                .environment(store).environment(dev).environment(router)
+                .environment(daemon).environment(onboarding)
                 .focusedSceneValue(\.axWindowActions, AXWindowActions.disabled)
         }
     }
 }
 
+// MARK: - Unified macOS Settings (`⌘,`)
+
+struct MacSettingsView: View {
+    var body: some View {
+        FleetView(isSettingsWindow: true)
+    }
+}
+
 // MARK: - Launch
 
-/// First appearance of the main window: register window openers, silently start / connect the local daemon,
-/// and show the welcome sheet on first launch.
 private struct MacLaunchTasks: View {
     @Environment(AppStore.self) private var store
     @Environment(DaemonManager.self) private var daemon
@@ -196,11 +188,9 @@ private struct MacLaunchTasks: View {
                 guard !MacDelegate.didRunLaunchTasks else { return }
                 MacDelegate.didRunLaunchTasks = true
                 #if DEBUG
-                // screenshot / debug-server launches stay offline and never raise the welcome sheet
                 if Router.debugArgValue("-ax.debugServer") != nil || UserDefaults.standard.string(forKey: "ax.section") != nil { return }
                 #endif
                 daemon.startMonitoring()
-                // Shown right away on this window: its status line follows the daemon as it comes up.
                 if !onboardingDone { onboarding.showWelcomeSheet = true }
                 async let connect = daemon.ensureLocalDaemonRunningAndConnect(store: store)
                 async let clis: Void = daemon.detectCLIs()
@@ -210,168 +200,23 @@ private struct MacLaunchTasks: View {
     }
 }
 
-/// Registers SwiftUI's `openWindow(id: "main")` with `MacDelegate` so clicking a notification reopens a closed main window.
 private struct MainWindowOpenerRegistrar: View {
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .onAppear {
-                MacDelegate.openMainWindow = { openWindow(id: "main") }
-            }
+            .onAppear { MacDelegate.openMainWindow = { openWindow(id: "main") } }
     }
 }
 
-/// App menu: welcome sheet and iPhone pairing (next to Settings…). Both open as sheets on the main window.
 private struct MacSetupCommands: Commands {
     var onboarding: OnboardingCoordinator
 
     var body: some Commands {
         CommandGroup(after: .appSettings) {
-            Button("시작하기…") {
-                onboarding.request(.cli)
-            }
-            Button("QR로 iPhone 연결…") {
-                onboarding.request(.pair)
-            }
-            .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button("시작하기…") { onboarding.request(.cli) }
+            Button("QR로 iPhone 연결…") { onboarding.request(.pair) }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
         }
-    }
-}
-
-// MARK: - Settings
-
-/// Settings window: local daemon, workspace folders, coding CLIs and the server connection.
-struct MacSettingsView: View {
-    var body: some View {
-        TabView {
-            Tab("일반", systemImage: "gearshape") { GeneralSettingsPane() }
-            Tab("워크스페이스", systemImage: "folder") { SettingsPane { WorkspaceFolderList() } }
-            Tab("코딩 CLI", systemImage: "terminal") { CLISettingsPane() }
-            Tab("연결", systemImage: "link") { ConnectionSettingsPane() }
-        }
-        .frame(width: 620, height: 520)
-    }
-}
-
-private struct SettingsPane<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) { content }
-                .padding(22)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-private struct GeneralSettingsPane: View {
-    @Environment(DaemonManager.self) private var daemon
-    @Environment(OnboardingCoordinator.self) private var onboarding
-    @AppStorage("axstudio.onboardingDone") private var onboardingDone = false
-
-    var body: some View {
-        @Bindable var daemon = daemon
-        SettingsPane {
-            DaemonStatusCard(showsConnect: true)
-            HStack(spacing: 10) {
-                Text("데몬 포트").font(.callout)
-                TextField("포트", value: $daemon.port, format: .number.grouping(.never))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
-                    .onSubmit { Task { await daemon.refreshStatus() } }
-                Text("기본 \(String(DaemonManager.defaultPort))").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-            }
-            CloudRelaySection()
-            HStack(spacing: 10) {
-                Button("시작 화면 다시 보기", systemImage: "sparkles") {
-                    onboarding.request(.cli)
-                }
-                Button("QR로 iPhone 연결", systemImage: "qrcode") {
-                    onboarding.request(.pair)
-                }
-            }
-            .buttonStyle(.glass)
-            Toggle("첫 실행 시작 화면을 이미 봤어요", isOn: $onboardingDone)
-                .toggleStyle(.checkbox)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct CLISettingsPane: View {
-    @Environment(DaemonManager.self) private var daemon
-
-    var body: some View {
-        SettingsPane {
-            HStack {
-                Text("이 맥에서 찾은 코딩 CLI").font(.headline)
-                Spacer()
-                Button("다시 찾기", systemImage: "arrow.clockwise") { Task { await daemon.detectCLIs() } }
-                    .buttonStyle(.glass)
-                    .disabled(daemon.isScanningCLIs)
-            }
-            CLIStatusGrid()
-        }
-        .task { if !daemon.didScanCLIs { await daemon.detectCLIs() } }
-    }
-}
-
-private struct ConnectionSettingsPane: View {
-    @Environment(AppStore.self) private var store
-    @Environment(DaemonManager.self) private var daemon
-    @State private var confirmUnpair = false
-
-    var body: some View {
-        SettingsPane {
-            HStack(spacing: 12) {
-                ConnectionBadge(size: 10)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(store.config.map { $0.deviceId == "local" ? "이 맥의 데몬" : $0.deviceName } ?? "연결 안 됨").font(.headline)
-                    Text(store.config?.baseURL.absoluteString ?? "페어링하거나 로컬 데몬에 연결해 주세요.")
-                        .font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-                Spacer()
-                Text(store.connection.label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .padding(16)
-            .glassEffect(.regular, in: .rect(cornerRadius: 16))
-            relayRow
-            if store.config != nil {
-                Button("연결 해제", systemImage: "xmark.circle", role: .destructive) { confirmUnpair = true }
-                    .buttonStyle(.glass)
-                    .confirmationDialog("이 서버와의 연결을 끊을까요?", isPresented: $confirmUnpair) {
-                        Button("연결 해제", role: .destructive) { Task { await store.unpair() } }
-                        Button("취소", role: .cancel) {}
-                    } message: {
-                        Text("저장된 토큰과 캐시가 지워져요. 다시 쓰려면 다시 연결해야 해요.")
-                    }
-            }
-        }
-        .task { await daemon.refreshStatus() }
-    }
-
-    /// The local daemon's Cloud Relay: live badge and the public address iPhones reach it through.
-    private var relayRow: some View {
-        HStack(spacing: 12) {
-            Image(systemName: daemon.relayConnected ? "cloud.fill" : "cloud")
-                .font(.title3)
-                .foregroundStyle(daemon.relayConnected ? Color.green : Color.secondary)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("클라우드 릴레이").font(.headline)
-                Text(daemon.activePublicURL ?? (daemon.isRelayPending ? "Relay 연결 대기 중…" : (daemon.state.isRunning ? "공개 주소 없음 · 같은 네트워크에서만 연결돼요" : "로컬 데몬이 꺼져 있어요")))
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-            Spacer()
-            RelayStatusBadge()
-        }
-        .padding(16)
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
-        .help("릴레이 URL은 ‘일반’ 탭에서 바꿀 수 있어요.")
     }
 }
 
@@ -385,6 +230,7 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @MainActor static var openMainWindow: (() -> Void)?
     @MainActor static var openOnboarding: ((OnboardingView.Step) -> Void)?
     @MainActor static var didRunLaunchTasks = false
+    @MainActor static var keepDaemonOnTerminate = false
 
     private var wakeObserver: NSObjectProtocol?
     private var pathMonitor: NWPathMonitor?
@@ -392,16 +238,20 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @MainActor private var lastNetworkSatisfied: Bool?
     @MainActor private var reconnectDebounceTask: Task<Void, Never>?
 
+    @MainActor static func syncDockBadge(_ count: Int) {
+        NSApp.dockTile.badgeLabel = count > 0 ? (count > 99 ? "99+" : "\(count)") : nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.setNotificationCategories(NotificationIDs.categories)
         #if DEBUG
-        // screenshot launches: `-ax.appearance dark|light` without touching the system setting
         switch UserDefaults.standard.string(forKey: "ax.appearance") {
         case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
         case "light": NSApp.appearance = NSAppearance(named: .aqua)
         default: break
         }
-        // screenshot launches: `-ax.windowSize 980x640` resizes the main window in-process (no Accessibility needed)
         if let raw = UserDefaults.standard.string(forKey: "ax.windowSize") {
             let parts = raw.lowercased().split(separator: "x").compactMap { Double($0) }
             if parts.count == 2, parts[0] >= 640, parts[1] >= 480 {
@@ -418,7 +268,7 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
         }
         #endif
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         startReconnectMonitors()
     }
 
@@ -428,13 +278,9 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if Router.debugArgValue("-ax.debugServer") != nil || UserDefaults.standard.string(forKey: "ax.section") != nil { return }
         #endif
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.scheduleReconnect(delay: .seconds(1), forceReconnect: true)
-            }
+            Task { @MainActor [weak self] in self?.scheduleReconnect(delay: .seconds(1), forceReconnect: true) }
         }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -444,9 +290,9 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let prev = self.lastNetworkSatisfied
                 self.lastNetworkSatisfied = satisfied
                 guard satisfied else { return }
-                let recoveredFromDrop = (prev == false)
-                if recoveredFromDrop || MacDelegate.store?.connection.isLive != true {
-                    self.scheduleReconnect(delay: .milliseconds(1200), forceReconnect: recoveredFromDrop)
+                let recovered = (prev == false)
+                if recovered || MacDelegate.store?.connection.isLive != true {
+                    self.scheduleReconnect(delay: .milliseconds(1200), forceReconnect: recovered)
                 }
             }
         }
@@ -469,8 +315,43 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    /// The menu bar keeps working with every window closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Confirms before quitting when coding agents or live PTY terminals are active (#38).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            let runningAgents = MacDelegate.dev?.running.count ?? 0
+            let livePTYs = RelayPTYStore.shared.liveCount
+            guard runningAgents > 0 || livePTYs > 0 else { return .terminateNow }
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "진행 중인 작업이 있어요"
+            var parts: [String] = []
+            if runningAgents > 0 { parts.append("실행 중인 에이전트 \(runningAgents)개") }
+            if livePTYs > 0 { parts.append("열린 터미널 \(livePTYs)개") }
+            alert.informativeText = "\(parts.joined(separator: ", "))가 동작 중이에요. 앱만 닫고 데몬을 백그라운드에서 계속 실행하거나, 모든 작업을 정리하고 종료할 수 있어요."
+            alert.addButton(withTitle: "앱만 닫고 데몬 유지")
+            alert.addButton(withTitle: "작업 취소 후 종료")
+            alert.addButton(withTitle: "취소")
+
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                MacDelegate.keepDaemonOnTerminate = true
+                return .terminateNow
+            case .alertSecondButtonReturn:
+                MacDelegate.keepDaemonOnTerminate = false
+                if let dev = MacDelegate.dev {
+                    for s in dev.running where s.canStop {
+                        Task { await dev.stop(s.id) }
+                    }
+                }
+                return .terminateNow
+            default:
+                return .terminateCancel
+            }
+        }
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let wakeObserver {
@@ -483,13 +364,13 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             reconnectDebounceTask?.cancel()
             reconnectDebounceTask = nil
             RelayPTYStore.shared.closeAll()
-            MacDelegate.daemon?.shutdown()
+            if !MacDelegate.keepDaemonOnTerminate {
+                MacDelegate.daemon?.shutdown()
+            }
         }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        // Keep macOS MenuBarExtra & window status bar polling always active; quietly refresh on focus if >=60s elapsed
-        // and heal disconnected SSE streams immediately.
         Task { @MainActor in
             await MacDelegate.dev?.refreshUsageIfStale(minInterval: 60)
             await MacDelegate.daemon?.refreshStatus()
@@ -506,8 +387,50 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let content = response.notification.request.content
-        let target = NotificationTarget(category: content.categoryIdentifier, userInfo: content.userInfo)
+        let info = content.userInfo
+        let action = response.actionIdentifier
+        let text = (response as? UNTextInputNotificationResponse)?.userText
+        let target = NotificationTarget(category: content.categoryIdentifier, userInfo: info)
+        let approveId = info["approve"] as? String
+        let denyId = info["deny"] as? String
+        let devSessionId = (info["devSession"] as? String) ?? (info["sessionId"] as? String)
+        let permissionId = (info["permissionId"] as? String) ?? (info["permId"] as? String)
+
         Task { @MainActor in
+            defer { completionHandler() }
+
+            // Interactive notification actions (#44)
+            if let decision = NotificationIDs.permissionDecision(for: action),
+               let sid = devSessionId, let pid = permissionId, let dev = MacDelegate.dev {
+                await dev.answer(sid, permission: DevPermission(id: pid, tool: "tool", title: ""), decision: decision)
+                await dev.loadAttention(host: dev.hostFilter)
+                return
+            }
+            if let store = MacDelegate.store {
+                switch action {
+                case NotificationIDs.cardApprove, NotificationIDs.cardDeny:
+                    if case .card(let id) = target.reply {
+                        let decision = action == NotificationIDs.cardApprove ? "approve" : "deny"
+                        if let opt = action == NotificationIDs.cardApprove ? approveId : denyId, !opt.isEmpty {
+                            await store.answerCard(id, ["option": .string(opt)])
+                        } else {
+                            await store.answerCard(id, ["decision": .string(decision)])
+                        }
+                        return
+                    }
+                case NotificationIDs.reply:
+                    if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        switch target.reply {
+                        case .card(let id): await store.answerCard(id, ["text": .string(text)]); return
+                        case .room(let ch): store.send(text, in: ch); return
+                        case nil: break
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+
             NSApp.activate()
             if let router = MacDelegate.router {
                 switch target.route {
@@ -524,7 +447,6 @@ final class MacDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             } else {
                 MacDelegate.openMainWindow?()
             }
-            completionHandler()
         }
     }
 }
@@ -538,15 +460,22 @@ enum MacNotifier {
         switch e.kind {
         case .card:
             c.title = "확인이 필요해요"
+            c.categoryIdentifier = NotificationIDs.card
         case .delegation:
             c.title = e.state == "done" ? "작업이 완료됐어요" : "작업 상태를 확인해 주세요"
+            c.categoryIdentifier = NotificationIDs.open
         default:
             c.title = e.author?.name ?? store.status?.assistant?.name ?? "라떼"
+            c.categoryIdentifier = NotificationIDs.message
         }
         c.body = e.previewLine
         c.threadIdentifier = e.channel ?? "chat"
         var info: [String: Any] = ["channel": e.channel ?? ""]
         if let id = e.cardId { info["cardId"] = id }
+        if let opts = e.options {
+            if let a = opts.first(where: \.isPrimary)?.id { info["approve"] = a }
+            if let d = opts.first(where: \.isDanger)?.id { info["deny"] = d }
+        }
         if let sid = e.devSession ?? e.botChannel, !sid.isEmpty { info["devSession"] = sid }
         c.userInfo = info
         c.sound = .default
@@ -560,10 +489,9 @@ enum MacNotifier {
         c.title = session.status == "error" ? "세션 오류 · \(session.repoName)" : "세션 완료 · \(session.repoName)"
         c.body = session.title.isEmpty ? session.displayLine : "\(session.title) — \(session.displayLine)"
         c.threadIdentifier = session.id
+        c.categoryIdentifier = NotificationIDs.open
         c.userInfo = ["devSession": session.id]
         c.sound = .default
-        UNUserNotificationCenter.current().add(
-            UNNotificationRequest(identifier: "ax-dev-done-\(session.id)", content: c, trigger: nil)
-        )
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "ax-dev-done-\(session.id)", content: c, trigger: nil))
     }
 }

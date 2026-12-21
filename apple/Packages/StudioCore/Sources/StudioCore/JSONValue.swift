@@ -145,4 +145,36 @@ extension KeyedDecodingContainer {
     public func decode<T>(_ type: Lenient<T>.Type, forKey key: Key) throws -> Lenient<T> {
         (try? decodeIfPresent(type, forKey: key)) ?? Lenient(wrappedValue: nil)
     }
+
+    func decodeLossy<T: Decodable>(_ key: Key) -> T? { try? decodeIfPresent(T.self, forKey: key) }
+    func decodeLossy<T: Decodable>(_ key: Key, default fallback: T) -> T { (try? decodeIfPresent(T.self, forKey: key)) ?? fallback }
+    func decodeString(_ key: Key, default fallback: String = "") -> String { decodeLossy(key, default: fallback) }
+    func decodeInt(_ key: Key, default fallback: Int = 0) -> Int { decodeLossy(key, default: fallback) }
+    func decodeBool(_ key: Key, default fallback: Bool = false) -> Bool { decodeLossy(key, default: fallback) }
+
+    func decodeDate(_ key: Key) -> Date? {
+        if let d: Date = decodeLossy(key) { return d }
+        return (decodeLossy(key) as String?).flatMap(AXJSON.parseDate)
+    }
+
+    func decodeEpochOrISODate(_ key: Key) -> Date? {
+        if let n: Double = decodeLossy(key) {
+            return (n.isFinite && n > 0) ? Date(timeIntervalSince1970: n > 1e12 ? n / 1000.0 : n) : nil
+        }
+        return (decodeLossy(key) as String?).flatMap(AXJSON.parseDate)
+    }
+}
+
+extension JSONValue {
+    func decode<T: Decodable>(_ type: T.Type = T.self) -> T? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return try? AXJSON.decoder.decode(type, from: data)
+    }
+    var nonEmptyString: String? { string.flatMap { $0.isEmpty ? nil : $0 } }
+    var date: Date? { nonEmptyString.flatMap(AXJSON.parseDate) }
+}
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var nonEmptyTrimmed: String? { let t = trimmed; return t.isEmpty ? nil : t }
 }

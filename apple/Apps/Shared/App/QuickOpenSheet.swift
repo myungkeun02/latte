@@ -1,13 +1,19 @@
 import SwiftUI
 import StudioCore
 
-/// ⌘K Quick Open / Command Palette for iPad and Mac: jump straight to any screen, room, dev session, or action.
+/// ⌘K Command Palette for Mac & iPad: jump to any screen, session, settings category, host filter, or session action.
 struct QuickOpenSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
     @Environment(\.supportsMultiWindow) private var supportsMultiWindow
+    @Environment(\.usageSceneId) private var usageSceneId
+    @Environment(\.openMacPairingSheet) private var openMacPairingSheet
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
+
     var canToggleSidebar: Bool = true
     var canToggleInspector: Bool = true
     var canRefresh: Bool = true
@@ -16,37 +22,58 @@ struct QuickOpenSheet: View {
 
     @State private var query = ""
     @State private var selectedIndex = 0
-    @State private var results: [QuickOpenItem] = []
+    @State private var results: [PaletteEntry] = []
     @FocusState private var queryFocused: Bool
+
+    private enum PaletteAction: Hashable {
+        case core(QuickOpenItem.Destination)
+        case settingsCategory(FleetTab)
+        case filterHost(String?)
+        case stopActiveSession(String)
+        case archiveActiveSession(String)
+        case togglePinActiveSession(String)
+        case openUsage
+        case openPairing
+    }
+
+    private struct PaletteEntry: Identifiable, Hashable {
+        var id: String
+        var group: String
+        var title: String
+        var subtitle: String?
+        var symbol: String
+        var badge: String?
+        var shortcutHint: String?
+        var urgent: Bool = false
+        var action: PaletteAction
+    }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    /// Lightweight fingerprint of inputs affecting Quick Open results so live session renames,
-    /// unread count updates, and "확인 필요" badges refresh while the palette stays open.
     private var refreshSignature: Int {
         var h = Hasher()
         h.combine(query)
         h.combine(store.approvalCount)
         h.combine(store.unread(""))
         h.combine(dev.attentionCount)
+        h.combine(dev.hostFilter)
+        h.combine(router.devSession)
         h.combine(canToggleSidebar)
         h.combine(canToggleInspector)
         h.combine(canRefresh)
+        h.combine(dev.hosts.count)
         h.combine(dev.sessions.count)
         for s in dev.sessions {
-            h.combine(s.id)
-            h.combine(s.title)
-            h.combine(s.updatedAt)
-            h.combine(s.waiting?.id)
+            h.combine(s.id); h.combine(s.title); h.combine(s.updatedAt); h.combine(s.waiting?.id)
         }
         return h.finalize()
     }
 
     private func refreshResults() {
-        results = QuickOpenEngine.items(
+        let q = trimmedQuery.lowercased()
+        let core = QuickOpenEngine.items(
             query: query,
             capabilities: store.capabilities,
-            // Dev-only shell: sections, agent sessions and actions (team rooms are not listed).
             channels: [],
             unread: { store.unread($0) },
             sessions: dev.sessions,
@@ -58,7 +85,125 @@ struct QuickOpenSheet: View {
             canRefresh: canRefresh,
             sidebarShortcutHint: DeviceIdiom.isMac ? "⌃⌘S" : "⌥⌘S"
         )
+        var entries: [PaletteEntry] = core.map { item in
+            PaletteEntry(
+                id: item.id,
+                group: item.category.rawValue,
+                title: item.title,
+                subtitle: item.subtitle,
+                symbol: item.symbol,
+                badge: item.badge,
+                shortcutHint: item.shortcutHint,
+                urgent: item.urgent,
+                action: .core(item.destination)
+            )
+        }
+
+        // Session-context commands when a dev session is active
+        if let sid = router.devSession, let active = dev.session(sid) {
+            var sessionCmds: [(PaletteEntry, [String])] = [
+                (PaletteEntry(
+                    id: "cmd-pin-\(sid)",
+                    group: "현재 세션",
+                    title: dev.org.isPinned(sid) ? "현재 세션 고정 해제" : "현재 세션 상단 고정",
+                    subtitle: active.title,
+                    symbol: dev.org.isPinned(sid) ? "pin.slash" : "pin",
+                    action: .togglePinActiveSession(sid)
+                ), ["pin", "고정", "상단"]),
+                (PaletteEntry(
+                    id: "cmd-archive-\(sid)",
+                    group: "현재 세션",
+                    title: "현재 세션 보관하기",
+                    subtitle: active.title,
+                    symbol: "archivebox",
+                    action: .archiveActiveSession(sid)
+                ), ["archive", "보관"]),
+            ]
+            if active.canStop {
+                sessionCmds.insert((PaletteEntry(
+                    id: "cmd-stop-\(sid)",
+                    group: "현재 세션",
+                    title: "현재 세션 멈추기",
+                    subtitle: active.title,
+                    symbol: "stop.circle.fill",
+                    urgent: true,
+                    action: .stopActiveSession(sid)
+                ), ["stop", "cancel", "멈추기", "중지"]), at: 0)
+            }
+            for (entry, aliases) in sessionCmds where matches(q, title: entry.title, subtitle: entry.subtitle, aliases: aliases) {
+                entries.append(entry)
+            }
+        }
+
+        // Quick utility commands (Usage & QR Pairing)
+        let extras: [(PaletteEntry, [String])] = [
+            (PaletteEntry(id: "cmd-usage", group: "빠른 동작", title: "토큰 사용량 · 한도 대시보드", subtitle: "5시간 · 7일 한도 및 차트", symbol: "gauge.with.dots.needle.67percent", action: .openUsage),
+             ["usage", "quota", "limit", "token", "사용량", "한도", "토큰"]),
+            (PaletteEntry(id: "cmd-pair", group: "빠른 동작", title: "iPhone QR 페어링 열기", subtitle: "Cloud Relay · Tailscale QR", symbol: "qrcode", shortcutHint: "⇧⌘P", action: .openPairing),
+             ["pair", "qr", "iphone", "페어링", "연결"]),
+        ]
+        for (entry, aliases) in extras where matches(q, title: entry.title, subtitle: entry.subtitle, aliases: aliases) {
+            entries.append(entry)
+        }
+
+        // Settings categories
+        for tab in FleetTab.settingsCategories {
+            let entry = PaletteEntry(
+                id: "settings-\(tab.rawValue)",
+                group: "설정",
+                title: "설정 › \(tab.title)",
+                subtitle: tab.subtitle,
+                symbol: tab.symbol,
+                shortcutHint: tab == .connection && DeviceIdiom.isMac ? "⌘," : nil,
+                action: .settingsCategory(tab)
+            )
+            if matches(q, title: entry.title, subtitle: entry.subtitle, aliases: ["settings", "설정", tab.rawValue, tab.title]) {
+                entries.append(entry)
+            }
+        }
+
+        // Hosts filter
+        if !dev.hosts.isEmpty {
+            if dev.hostFilter != nil {
+                let clearEntry = PaletteEntry(
+                    id: "host-all",
+                    group: "호스트",
+                    title: "모든 호스트 보기 (필터 해제)",
+                    subtitle: "현재 필터 해제",
+                    symbol: "server.rack",
+                    action: .filterHost(nil)
+                )
+                if matches(q, title: clearEntry.title, subtitle: clearEntry.subtitle, aliases: ["host", "all", "호스트", "전체"]) {
+                    entries.append(clearEntry)
+                }
+            }
+            for h in dev.hosts {
+                let isSelected = dev.hostFilter == h.id
+                let entry = PaletteEntry(
+                    id: "host-\(h.id)",
+                    group: "호스트",
+                    title: h.label,
+                    subtitle: h.online ? (h.latencyLabel.isEmpty ? "온라인" : "온라인 · \(h.latencyLabel)") : "오프라인",
+                    symbol: isSelected ? "checkmark.circle.fill" : "server.rack",
+                    badge: isSelected ? "필터 중" : (h.online ? nil : "오프라인"),
+                    urgent: !h.online,
+                    action: .filterHost(isSelected ? nil : h.id)
+                )
+                if matches(q, title: h.label, subtitle: entry.subtitle, aliases: ["host", "mac", "호스트", "맥", h.id]) {
+                    entries.append(entry)
+                }
+            }
+        }
+
+        results = entries
         if selectedIndex >= results.count { selectedIndex = max(0, results.count - 1) }
+    }
+
+    private func matches(_ q: String, title: String, subtitle: String?, aliases: [String]) -> Bool {
+        guard !q.isEmpty else { return true }
+        if title.lowercased().contains(q) { return true }
+        if let sub = subtitle, sub.lowercased().contains(q) { return true }
+        return aliases.contains { $0.lowercased().contains(q) }
     }
 
     var body: some View {
@@ -68,7 +213,7 @@ struct QuickOpenSheet: View {
                 Image(systemName: "magnifyingglass")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.secondary)
-                TextField("화면·세션·동작 이름으로 찾기", text: $query)
+                TextField("화면 · 세션 · 설정 · 호스트 · 명령 찾기", text: $query)
                     .font(.title3)
                     .textFieldStyle(.plain)
                     .focused($queryFocused)
@@ -77,15 +222,12 @@ struct QuickOpenSheet: View {
                     .textInputAutocapitalization(.never)
                     #endif
                     .onSubmit { activateSelected(in: items) }
-                    .onKeyPress(.return, phases: .down) { press in
-                        handleOptionReturn(press, in: items)
-                    }
+                    .onKeyPress(.return, phases: .down) { handleOptionReturn($0, in: items) }
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 22)
-                            .contentShape(.rect)
+                            .frame(width: 22, height: 22).contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("검색어 지우기")
@@ -103,28 +245,32 @@ struct QuickOpenSheet: View {
             Divider()
 
             if items.isEmpty {
-                ContentUnavailableView("일치하는 항목이 없어요", systemImage: "magnifyingglass",
-                                       description: Text("세션 제목, 저장소 이름이나 영문 별칭(dev, inbox, fleet, usage 등)으로 찾아보세요."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ContentUnavailableView(
+                    "일치하는 항목이 없어요",
+                    systemImage: "magnifyingglass",
+                    description: Text("세션 제목, 저장소, 설정 카테고리, 호스트 이름으로 찾아보세요.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 4) {
+                        LazyVStack(alignment: .leading, spacing: 3) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                                // When query is empty, items are grouped by category; during active search,
-                                // results are ranked purely by relevance so suppress repeating headers.
-                                if trimmedQuery.isEmpty && (idx == 0 || items[idx - 1].category != item.category) {
-                                    Text(item.category.rawValue)
+                                if trimmedQuery.isEmpty && (idx == 0 || items[idx - 1].group != item.group) {
+                                    Text(item.group)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 12)
-                                        .padding(.top, idx == 0 ? 8 : 14)
+                                        .padding(.top, idx == 0 ? 8 : 12)
                                         .padding(.bottom, 2)
                                 }
                                 Button { activate(item) } label: {
                                     row(item, selected: idx == selectedIndex)
                                 }
                                 .buttonStyle(.plain)
+                                .onHover { hovering in
+                                    if hovering { selectedIndex = idx }
+                                }
                                 .id(item.id)
                             }
                         }
@@ -144,19 +290,15 @@ struct QuickOpenSheet: View {
             HStack(spacing: 14) {
                 keyHint("↑↓", "이동")
                 keyHint("↩", "열기")
-                if supportsMultiWindow && onOpenNewWindow != nil {
-                    keyHint("⌥↩", "새 창")
-                }
+                if supportsMultiWindow && onOpenNewWindow != nil { keyHint("⌥↩", "새 창") }
                 Spacer()
-                Text("\(items.count)개")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                Text("\(items.count)개").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 16).padding(.vertical, 9)
             .background(.bar)
         }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 500)
+        .frame(minWidth: 480, idealWidth: 560, minHeight: 420, idealHeight: 520)
         #else
         .frame(maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
         .presentationSizing(.form)
@@ -165,34 +307,26 @@ struct QuickOpenSheet: View {
             refreshResults()
             queryFocused = true
         }
-        .onChange(of: query) { _, _ in
-            selectedIndex = 0
-        }
-        .onChange(of: refreshSignature) { _, _ in
-            refreshResults()
-        }
+        .onChange(of: query) { _, _ in selectedIndex = 0 }
+        .onChange(of: refreshSignature) { _, _ in refreshResults() }
         .onKeyPress(.downArrow) {
             guard !items.isEmpty else { return .ignored }
-            selectedIndex = min(items.count - 1, selectedIndex + 1)
+            selectedIndex = (selectedIndex + 1) % items.count
             return .handled
         }
         .onKeyPress(.upArrow) {
             guard !items.isEmpty else { return .ignored }
-            selectedIndex = max(0, selectedIndex - 1)
+            selectedIndex = (selectedIndex - 1 + items.count) % items.count
             return .handled
         }
         .onKeyPress(.escape) {
             dismiss()
             return .handled
         }
-        // Plain Return is handled solely by TextField.onSubmit (safe for Korean IME composition);
-        // Option+Return opens the selected destination in a secondary window.
-        .onKeyPress(.return, phases: .down) { press in
-            handleOptionReturn(press, in: items)
-        }
+        .onKeyPress(.return, phases: .down) { handleOptionReturn($0, in: items) }
     }
 
-    private func row(_ item: QuickOpenItem, selected: Bool) -> some View {
+    private func row(_ item: PaletteEntry, selected: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: item.symbol)
                 .font(.body.weight(.semibold))
@@ -204,17 +338,14 @@ struct QuickOpenSheet: View {
                     .lineLimit(1)
                 let subText: String? = trimmedQuery.isEmpty
                     ? item.subtitle
-                    : [item.category.rawValue, item.subtitle].compactMap { $0 }.joined(separator: " · ")
+                    : [item.group, item.subtitle].compactMap { $0 }.joined(separator: " · ")
                 if let sub = subText {
-                    Text(sub)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
             if let badge = item.badge {
-                Pill(text: badge, tint: item.urgent ? .orange : .accentColor)
+                StudioBadge(text: badge, tint: item.urgent ? .orange : .accentColor)
             }
             if let hint = item.shortcutHint {
                 Text(hint)
@@ -224,12 +355,12 @@ struct QuickOpenSheet: View {
                     .background(Color.primary.opacity(0.06), in: .rect(cornerRadius: 6))
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
+        .padding(.horizontal, 10).padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
                 .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
         )
-        .desktopHoverHighlight(cornerRadius: 10)
+        .contentShape(.rect(cornerRadius: StudioRadius.control))
     }
 
     private func keyHint(_ key: String, _ label: String) -> some View {
@@ -242,23 +373,24 @@ struct QuickOpenSheet: View {
         }
     }
 
-    private func activateSelected(in items: [QuickOpenItem]) {
+    private func activateSelected(in items: [PaletteEntry]) {
         guard items.indices.contains(selectedIndex) else { return }
         activate(items[selectedIndex])
     }
 
-    private func handleOptionReturn(_ press: KeyPress, in items: [QuickOpenItem]) -> KeyPress.Result {
+    private func handleOptionReturn(_ press: KeyPress, in items: [PaletteEntry]) -> KeyPress.Result {
         guard press.modifiers.contains(.option),
               items.indices.contains(selectedIndex),
               let openNew = onOpenNewWindow,
-              let target = detachedTarget(for: items[selectedIndex]) else { return .ignored }
+              case .core(let dest) = items[selectedIndex].action,
+              let target = detachedTarget(for: dest) else { return .ignored }
         openNew(target)
         dismiss()
         return .handled
     }
 
-    private func detachedTarget(for item: QuickOpenItem) -> DetachedWindowTarget? {
-        switch item.destination {
+    private func detachedTarget(for dest: QuickOpenItem.Destination) -> DetachedWindowTarget? {
+        switch dest {
         case .room(let id): .room(id)
         case .devSession(let id): .devSession(id)
         case .section(let key): .section(key)
@@ -266,13 +398,51 @@ struct QuickOpenSheet: View {
         }
     }
 
-    private func activate(_ item: QuickOpenItem) {
-        if let onNavigate, onNavigate(item.destination) {
+    private func activate(_ item: PaletteEntry) {
+        switch item.action {
+        case .core(let dest):
+            if let onNavigate, onNavigate(dest) {
+                dismiss()
+                return
+            }
+            Self.apply(dest, router: router, onOpenNewWindow: onOpenNewWindow)
             dismiss()
-            return
+        case .settingsCategory(let tab):
+            router.fleetTab = tab
+            dismiss()
+            #if os(macOS)
+            openSettings()
+            #else
+            router.openFleet(tab)
+            #endif
+        case .filterHost(let hostId):
+            dev.hostFilter = hostId
+            Task {
+                async let r: () = dev.reload()
+                async let a: () = dev.loadAttention(host: hostId)
+                async let o: () = dev.loadOpenAsks(host: hostId)
+                _ = await (r, a, o)
+            }
+            router.openDevList()
+            dismiss()
+        case .stopActiveSession(let sid):
+            dismiss()
+            Task { await dev.stop(sid) }
+        case .archiveActiveSession(let sid):
+            if router.devSession == sid { router.devSession = nil }
+            dismiss()
+            Task { await dev.archive([sid], true) }
+        case .togglePinActiveSession(let sid):
+            let next = !dev.org.isPinned(sid)
+            dismiss()
+            Task { await dev.pin(sid, next) }
+        case .openUsage:
+            dismiss()
+            router.openUsage(inScene: usageSceneId)
+        case .openPairing:
+            dismiss()
+            if let open = openMacPairingSheet { open() } else { router.showPairing = true }
         }
-        Self.apply(item.destination, router: router, onOpenNewWindow: onOpenNewWindow)
-        dismiss()
     }
 
     @MainActor

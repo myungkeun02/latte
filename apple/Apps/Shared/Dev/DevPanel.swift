@@ -1,37 +1,190 @@
 import SwiftUI
-import WebKit
 import StudioCore
 
+/// Unified 4-tab inspector & split-pane taxonomy (replaces the old 7-tab duplication).
 enum DevPanelTab: String, CaseIterable, Identifiable {
-    case changes, pr, issues, preview, simulator, terminal, sessions
+    case diff, preview, terminal, context
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .changes: "변경"
-        case .pr: "PR"
-        case .issues: "이슈"
+        case .diff: "변경 · Git"
         case .preview: "미리보기"
-        case .simulator: "시뮬레이터"
         case .terminal: "터미널"
-        case .sessions: "세션"
+        case .context: "컨텍스트"
         }
     }
     var symbol: String {
         switch self {
-        case .changes: "plusminus"
-        case .pr: "arrow.triangle.pull"
-        case .issues: "smallcircle.filled.circle"
+        case .diff: "plusminus"
         case .preview: "globe"
-        case .simulator: "iphone"
         case .terminal: "terminal"
-        case .sessions: "point.3.connected.trianglepath.dotted"
+        case .context: "square.stack.3d.up"
         }
+    }
+
+    /// Maps a persisted `DevPaneKind` (StudioCore) to its unified 4-tab bucket.
+    static func from(paneKind: DevPaneKind) -> DevPanelTab? {
+        switch paneKind {
+        case .chat: nil
+        case .diff: .diff
+        case .preview, .simulator: .preview
+        case .terminal: .terminal
+        case .pr, .issues, .sessions: .context
+        }
+    }
+
+    /// Canonical `DevPaneKind` stored in `DevWorkspaceLayoutStore` for each unified tab.
+    var primaryPaneKind: DevPaneKind {
+        switch self {
+        case .diff: .diff
+        case .preview: .preview
+        case .terminal: .terminal
+        case .context: .pr
+        }
+    }
+
+    /// All legacy `DevPaneKind` values that collapse into this unified tab.
+    var matchingPaneKinds: [DevPaneKind] {
+        switch self {
+        case .diff: [.diff]
+        case .preview: [.preview, .simulator]
+        case .terminal: [.terminal]
+        case .context: [.pr, .issues, .sessions]
+        }
+    }
+}
+
+enum DevPreviewSubTab: String, CaseIterable, Identifiable {
+    case web, simulator
+    var id: String { rawValue }
+    var title: String { self == .web ? "웹 브라우저" : "iOS 시뮬레이터" }
+    var symbol: String { self == .web ? "globe" : "iphone" }
+}
+
+enum DevContextSubTab: String, CaseIterable, Identifiable {
+    case pr, issues, sessions
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .pr: "PR"
+        case .issues: "이슈"
+        case .sessions: "세션"
+        }
+    }
+}
+
+/// Unified Preview pane: segmented switch between Web Browser Preview and iOS Simulator Mirror.
+struct DevUnifiedPreviewPane: View {
+    var sessionId: String
+    var initialSubTab: DevPreviewSubTab = .web
+    var browserController: DevBrowserController? = nil
+    var previewURL: String? = nil
+    var previewHost: String? = nil
+    var onTargetChange: ((_ urlText: String, _ host: String?) -> Void)? = nil
+    var onOpenChatPane: (() -> Void)? = nil
+
+    @State private var subTab: DevPreviewSubTab
+
+    init(
+        sessionId: String,
+        initialSubTab: DevPreviewSubTab = .web,
+        browserController: DevBrowserController? = nil,
+        previewURL: String? = nil,
+        previewHost: String? = nil,
+        onTargetChange: ((_ urlText: String, _ host: String?) -> Void)? = nil,
+        onOpenChatPane: (() -> Void)? = nil
+    ) {
+        self.sessionId = sessionId
+        self.initialSubTab = initialSubTab
+        self.browserController = browserController
+        self.previewURL = previewURL
+        self.previewHost = previewHost
+        self.onTargetChange = onTargetChange
+        self.onOpenChatPane = onOpenChatPane
+        _subTab = State(initialValue: initialSubTab)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("미리보기 모드", selection: $subTab) {
+                    ForEach(DevPreviewSubTab.allCases) { m in
+                        Label(m.title, systemImage: m.symbol).tag(m)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 260)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Color.primary.opacity(0.02))
+            Divider()
+            switch subTab {
+            case .web:
+                DevBrowserPreviewView(
+                    sessionId: sessionId,
+                    initialURLText: previewURL,
+                    initialHost: previewHost,
+                    externalController: browserController,
+                    onTargetChange: onTargetChange,
+                    onOpenChatPane: onOpenChatPane,
+                    onSwitchToSimulator: { withAnimation(.snappy) { subTab = .simulator } }
+                )
+                .id(sessionId)
+            case .simulator:
+                DevSimulatorPaneView(sessionId: sessionId, onAttachToChat: onOpenChatPane)
+                    .id(sessionId)
+            }
+        }
+        .onChange(of: initialSubTab) { _, next in subTab = next }
+    }
+}
+
+/// Unified Context pane: segmented switch between PR details, Issues, and Subsessions/Usage.
+struct DevContextPane: View {
+    var sessionId: String
+    var initialSubTab: DevContextSubTab = .pr
+    var onOpenChangesTab: () -> Void = {}
+
+    @State private var subTab: DevContextSubTab
+
+    init(sessionId: String, initialSubTab: DevContextSubTab = .pr, onOpenChangesTab: @escaping () -> Void = {}) {
+        self.sessionId = sessionId
+        self.initialSubTab = initialSubTab
+        self.onOpenChangesTab = onOpenChangesTab
+        _subTab = State(initialValue: initialSubTab)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("컨텍스트 섹션", selection: $subTab) {
+                    ForEach(DevContextSubTab.allCases) { s in Text(s.title).tag(s) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 240)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Color.primary.opacity(0.02))
+            Divider()
+            switch subTab {
+            case .pr: PRPanel(sessionId: sessionId, onOpenChangesTab: onOpenChangesTab)
+            case .issues: IssuesPanel(sessionId: sessionId)
+            case .sessions: SessionsPanel(sessionId: sessionId)
+            }
+        }
+        .onChange(of: initialSubTab) { _, next in subTab = next }
     }
 }
 
 struct DevPanel: View {
     var sessionId: String
     @Binding var tab: DevPanelTab
+    var previewSubTab: DevPreviewSubTab = .web
+    var contextSubTab: DevContextSubTab = .pr
     var browserController: DevBrowserController? = nil
     var previewURL: String? = nil
     var previewHost: String? = nil
@@ -42,62 +195,41 @@ struct DevPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Scrollable compact glass pill strip with auto-scroll to active tab; fits all 7 tabs cleanly at any split width.
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(DevPanelTab.allCases) { t in
-                            let selected = tab == t
-                            Button { withAnimation(.snappy) { tab = t } } label: {
-                                Label(t.title, systemImage: t.symbol)
-                                    .font(.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 6)
-                                    .contentShape(.capsule)
-                            }
-                            .buttonStyle(.plain)
-                            .glassEffect(selected ? .regular.tint(Color.accentColor.opacity(0.35)).interactive() : .regular.interactive(), in: .capsule)
-                            .help(t.title)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                            .id(t)
+            HStack(spacing: 4) {
+                ForEach(DevPanelTab.allCases) { t in
+                    let selected = tab == t
+                    Button { withAnimation(.snappy) { tab = t } } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: t.symbol).font(.caption2.weight(.semibold))
+                            Text(t.title).font(.caption.weight(selected ? .semibold : .medium)).lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? Color.accentColor.opacity(0.14) : .clear))
+                        .contentShape(.rect(cornerRadius: 8, style: .continuous))
                     }
-                    .padding(.leading, 12)
-                    .padding(.trailing, 20)
-                    .padding(.vertical, 10)
+                    .buttonStyle(.plain)
+                    .help(t.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .mask(
-                    HStack(spacing: 0) {
-                        Color.black
-                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 16)
-                    }
-                )
-                .onAppear { proxy.scrollTo(tab, anchor: .center) }
-                .onChange(of: tab) { _, next in withAnimation(.snappy) { proxy.scrollTo(next, anchor: .center) } }
             }
+            .padding(.horizontal, 10).padding(.vertical, 8)
             .background(.background)
             Divider()
             switch tab {
-            case .changes: ChangesPanel(sessionId: sessionId, onOpenPRTab: { tab = .pr })
-            case .pr: PRPanel(sessionId: sessionId, onOpenChangesTab: { tab = .changes })
-            case .issues: IssuesPanel(sessionId: sessionId)
+            case .diff:
+                ChangesPanel(sessionId: sessionId, onOpenPRTab: { tab = .context })
             case .preview:
-                DevBrowserPreviewView(
+                DevUnifiedPreviewPane(
                     sessionId: sessionId,
-                    initialURLText: previewURL,
-                    initialHost: previewHost,
-                    externalController: browserController,
+                    initialSubTab: previewSubTab,
+                    browserController: browserController,
+                    previewURL: previewURL,
+                    previewHost: previewHost,
                     onTargetChange: onPreviewTargetChange,
                     onOpenChatPane: onClosePanel
                 )
-                .id(sessionId)
-            case .simulator:
-                DevSimulatorPaneView(sessionId: sessionId)
-                    .id(sessionId)
             case .terminal:
                 DevTerminalPaneView(
                     sessionId: sessionId,
@@ -106,7 +238,8 @@ struct DevPanel: View {
                     onQuoteToChat: onClosePanel
                 )
                 .id(sessionId)
-            case .sessions: SessionsPanel(sessionId: sessionId)
+            case .context:
+                DevContextPane(sessionId: sessionId, initialSubTab: contextSubTab, onOpenChangesTab: { tab = .diff })
             }
         }
         .background(.background)
@@ -114,43 +247,129 @@ struct DevPanel: View {
 }
 
 struct ChangesPanel: View {
+    @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
+    @Environment(\.openFile) private var openFile
     var sessionId: String
     var onOpenPRTab: () -> Void = {}
-    @State private var file: String?
+    @State private var expandedFiles: Set<String> = []
+    @State private var fileFilter = ""
     @State private var loaded = false
+    @State private var refreshing = false
     @State private var parsedFiles: [ParsedDiffFile] = []
     @State private var lastParsedPatch: String?
     @State private var visibleAnchors: Set<String> = []
 
+    private var sessionRepoPath: String? {
+        let p = dev.session(sessionId)?.repoPath ?? ""
+        return p.isEmpty ? nil : p
+    }
+
     var body: some View {
         let diff = dev.diffs[sessionId]
+        let allFiles = diff?.files ?? []
+        let trimmedFilter = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shownFiles = trimmedFilter.isEmpty ? allFiles : allFiles.filter { $0.path.localizedCaseInsensitiveContains(trimmedFilter) }
+        let prBadge = dev.session(sessionId)?.pr ?? dev.prs[sessionId]?.first(where: { $0.state == "OPEN" }).map {
+            DevPRBadge(number: $0.number, state: $0.state, checks: $0.checks?.state, url: $0.url)
+        }
+
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    GitLoopBar(sessionId: sessionId, git: diff?.git, files: diff?.files ?? [], onOpenPRTab: onOpenPRTab)
+                    HStack(spacing: 8) {
+                        if let pr = prBadge {
+                            Button(action: onOpenPRTab) { PRBadge(pr: pr) }
+                                .buttonStyle(.plain)
+                                .help("컨텍스트 탭에서 PR 상세 보기")
+                        }
+                        if !allFiles.isEmpty {
+                            Text("파일 \(allFiles.count)개").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if !shownFiles.isEmpty {
+                            let allOpen = shownFiles.allSatisfy { expandedFiles.contains($0.path) }
+                            Button(allOpen ? "모두 접기" : "모두 펼치기") {
+                                withAnimation(.snappy) {
+                                    if allOpen { expandedFiles.removeAll() }
+                                    else { expandedFiles = Set(shownFiles.map(\.path)) }
+                                }
+                            }
+                            .font(.caption2.weight(.semibold)).buttonStyle(.glass).controlSize(.mini)
+                        }
+                        Button {
+                            Task { await manualRefresh() }
+                        } label: {
+                            if refreshing { ProgressView().controlSize(.mini).frame(width: 14, height: 14) }
+                            else { Image(systemName: "arrow.clockwise") }
+                        }
+                        .buttonStyle(.glass).controlSize(.mini)
+                        .disabled(refreshing)
+                        .accessibilityLabel("변경 내역 새로고침")
+                        .help("변경 내역 새로고침")
+                    }
+
+                    GitLoopBar(sessionId: sessionId, git: diff?.git, files: allFiles, onOpenPRTab: onOpenPRTab)
                         .id(sessionId)
 
                     if let s = dev.session(sessionId)?.gitStatus, !s.isEmpty, diff == nil {
                         CodeBlock(language: "git status", code: s)
                     }
-                    if let files = diff?.files, !files.isEmpty {
-                        Text("줄 번호를 눌러 인라인 코멘트를 달고 한 번에 에이전트에게 보낼 수 있어요.")
-                            .font(.caption2).foregroundStyle(.secondary)
-                        ForEach(files) { f in
-                            let noteCount = dev.annotations(for: sessionId).filter { $0.filePath == f.path && !$0.resolved }.count
-                            Button { withAnimation { file = file == f.path ? nil : f.path } } label: {
-                                HStack(spacing: 8) {
-                                    Text(f.status ?? "M").font(.caption.monospaced().bold()).foregroundStyle(color(f.status)).frame(width: 16)
-                                    Text(f.path).font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
-                                    Spacer()
-                                    if noteCount > 0 { Pill(text: "메모 \(noteCount)", tint: .indigo) }
-                                    if let a = f.additions { Text("+\(a)").font(.caption2.monospaced()).foregroundStyle(.green) }
-                                    if let d = f.deletions { Text("-\(d)").font(.caption2.monospaced()).foregroundStyle(.red) }
+                    if !allFiles.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(.secondary)
+                            TextField("파일 경로 필터…", text: $fileFilter)
+                                .textFieldStyle(.plain).font(.caption)
+                            if !fileFilter.isEmpty {
+                                Button { fileFilter = "" } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(.secondary)
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("파일 필터 지우기")
+                                .help("파일 필터 지우기")
                             }
-                            .buttonStyle(.plain)
-                            if file == f.path {
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        if shownFiles.isEmpty {
+                            Text("‘\(trimmedFilter)’와 일치하는 변경 파일이 없어요.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        ForEach(shownFiles) { f in
+                            let isExpanded = expandedFiles.contains(f.path)
+                            let noteCount = dev.annotations(for: sessionId).filter { $0.filePath == f.path && !$0.resolved }.count
+                            HStack(spacing: 6) {
+                                Button {
+                                    withAnimation(.snappy) {
+                                        if isExpanded { expandedFiles.remove(f.path) } else { expandedFiles.insert(f.path) }
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                                        Text(f.status ?? "M").font(.caption.monospaced().bold()).foregroundStyle(color(f.status)).frame(width: 14)
+                                        Text(f.path).font(.caption.monospaced()).lineLimit(1).truncationMode(.head)
+                                        Spacer(minLength: 4)
+                                        if noteCount > 0 { Pill(text: "메모 \(noteCount)", tint: .indigo) }
+                                        if let a = f.additions { Text("+\(a)").font(.caption2.monospaced()).foregroundStyle(.green) }
+                                        if let d = f.deletions { Text("-\(d)").font(.caption2.monospaced()).foregroundStyle(.red) }
+                                    }
+                                    .contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button { openFullFile(f.path) } label: {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                        .frame(width: 22, height: 22).contentShape(.rect)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(f.path) 전체 파일 보기")
+                                .help("전체 파일 보기")
+                            }
+                            .padding(.vertical, 2)
+
+                            if isExpanded {
                                 if let matched = parsedFile(for: f.path) {
                                     AnnotatablePatchView(sessionId: sessionId, parsedFile: matched)
                                 } else {
@@ -174,15 +393,7 @@ struct ChangesPanel: View {
                     } else if loaded {
                         VStack(spacing: 10) {
                             EmptyState(title: "변경 내역을 불러오지 못했어요", symbol: "exclamationmark.triangle")
-                            Button("다시 시도") {
-                                Task {
-                                    loaded = false
-                                    await dev.loadDiff(sessionId)
-                                    reparseIfNeeded(dev.diffs[sessionId]?.patch)
-                                    if !Task.isCancelled { loaded = true }
-                                }
-                            }
-                            .buttonStyle(.glass)
+                            Button("다시 시도") { Task { await manualRefresh() } }.buttonStyle(.glass)
                         }
                     } else {
                         ProgressView().frame(maxWidth: .infinity)
@@ -198,19 +409,39 @@ struct ChangesPanel: View {
         .task(id: sessionId) {
             loaded = dev.diffs[sessionId] != nil
             reparseIfNeeded(dev.diffs[sessionId]?.patch)
-            if file == nil, let first = dev.diffs[sessionId]?.files?.first?.path { file = first }
+            if expandedFiles.isEmpty, let first = dev.diffs[sessionId]?.files?.first?.path { expandedFiles.insert(first) }
             await dev.loadDiff(sessionId)
             reparseIfNeeded(dev.diffs[sessionId]?.patch)
-            if file == nil, let first = dev.diffs[sessionId]?.files?.first?.path { file = first }
+            if expandedFiles.isEmpty, let first = dev.diffs[sessionId]?.files?.first?.path { expandedFiles.insert(first) }
             if !Task.isCancelled { loaded = true }
         }
-        .onChange(of: dev.diffs[sessionId]?.patch) { _, newPatch in
-            reparseIfNeeded(newPatch)
+        .onChange(of: dev.diffs[sessionId]?.patch) { _, newPatch in reparseIfNeeded(newPatch) }
+        .refreshable { await manualRefresh() }
+    }
+
+    private func manualRefresh() async {
+        refreshing = true
+        defer { refreshing = false }
+        await dev.loadDiff(sessionId)
+        reparseIfNeeded(dev.diffs[sessionId]?.patch)
+        loaded = true
+    }
+
+    private func openFullFile(_ path: String) {
+        guard let resolved = MarkdownView.resolveWorkspacePath(path, baseDirectory: sessionRepoPath) else {
+            store.toast = "파일 경로를 열 수 없어요."
+            return
         }
-        .refreshable {
-            await dev.loadDiff(sessionId)
-            reparseIfNeeded(dev.diffs[sessionId]?.patch)
-            loaded = true
+        #if os(macOS)
+        if FileManager.default.fileExists(atPath: resolved) {
+            openFile(.single(.localFile(url: URL(fileURLWithPath: resolved).standardizedFileURL)))
+            return
+        }
+        #endif
+        if store.client != nil, let remote = MarkdownView.remoteReadDescriptor(forPath: resolved) {
+            openFile(.single(remote))
+        } else {
+            store.toast = "전체 파일을 불러올 수 없어요."
         }
     }
 
@@ -228,9 +459,7 @@ struct ChangesPanel: View {
         for f in files {
             for h in f.hunks {
                 for l in h.lines {
-                    if let n = l.displayLineNumber {
-                        anchors.insert("\(f.displayPath)|\(l.side.rawValue)|\(n)")
-                    }
+                    if let n = l.displayLineNumber { anchors.insert("\(f.displayPath)|\(l.side.rawValue)|\(n)") }
                 }
             }
         }
@@ -258,7 +487,7 @@ struct PatchView: View {
             .padding(8)
             .textSelection(.enabled)
         }
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
     }
 }
 
@@ -267,6 +496,7 @@ struct PRPanel: View {
     @Environment(\.openURL) private var openURL
     var sessionId: String
     @State private var loaded = false
+    @State private var refreshing = false
     @State private var latteQuestion: LatteQuestion?
     var onOpenChangesTab: () -> Void = {}
 
@@ -274,22 +504,19 @@ struct PRPanel: View {
         let prs = dev.prs[sessionId] ?? []
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if !prs.isEmpty {
-                    prSummaryHeader(prs)
-                }
+                prSummaryHeader(prs)
                 if dev.prs[sessionId] == nil && !loaded {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 24)
                 } else if dev.prs[sessionId] == nil && loaded {
                     VStack(spacing: 10) {
                         EmptyState(title: "PR을 불러오지 못했어요", symbol: "exclamationmark.triangle")
-                        Button("다시 시도") { Task { loaded = false; await dev.loadPRs(session: sessionId); loaded = true } }.buttonStyle(.glass)
+                        Button("다시 시도") { Task { await manualRefresh() } }.buttonStyle(.glass)
                     }
                 } else if prs.isEmpty {
                     VStack(spacing: 10) {
                         EmptyState(title: "열린 PR이 없어요", symbol: "arrow.triangle.pull", detail: "이 세션 브랜치를 커밋·푸시한 뒤 여기서 바로 PR과 CI 상태를 확인할 수 있어요.")
-                        Button("변경 탭에서 커밋 · PR 만들기", systemImage: "plusminus") { onOpenChangesTab() }
-                            .buttonStyle(.glass)
-                            .controlSize(.small)
+                        Button("변경 · Git 탭에서 커밋 · PR 만들기", systemImage: "plusminus") { onOpenChangesTab() }
+                            .buttonStyle(.glass).controlSize(.small)
                     }
                 }
                 ForEach(prs) { pr in
@@ -306,26 +533,40 @@ struct PRPanel: View {
                 try? await Task.sleep(for: .seconds(60))
             }
         }
-        .refreshable { await dev.loadPRs(session: sessionId); loaded = true }
+        .refreshable { await manualRefresh() }
         .latteAsk($latteQuestion)
+    }
+
+    private func manualRefresh() async {
+        refreshing = true
+        defer { refreshing = false }
+        await dev.loadPRs(session: sessionId)
+        loaded = true
     }
 
     private func prSummaryHeader(_ prs: [DevPR]) -> some View {
         let open = prs.filter { $0.state == "OPEN" }
         let failing = open.filter { $0.checks?.state == "failure" }.count
         return HStack(spacing: 6) {
-            Pill(text: "열림 \(open.count)", symbol: "arrow.triangle.pull", tint: .green)
-            if failing > 0 { Pill(text: "CI 실패 \(failing)", symbol: "xmark.circle.fill", tint: .red) }
-            Spacer(minLength: 4)
-            Button {
-                Haptics.tap()
-                ask(about: nil, all: prs)
-            } label: {
-                Label("라떼에게 묻기", systemImage: "sparkles").font(.caption.weight(.semibold))
+            if !prs.isEmpty {
+                Pill(text: "열림 \(open.count)", symbol: "arrow.triangle.pull", tint: .green)
+                if failing > 0 { Pill(text: "CI 실패 \(failing)", symbol: "xmark.circle.fill", tint: .red) }
             }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .help("열린 PR과 체크 현황을 라떼에게 물어봐요")
+            Spacer(minLength: 4)
+            if !prs.isEmpty {
+                Button { Haptics.tap(); ask(about: nil, all: prs) } label: {
+                    Label("라떼에게 묻기", systemImage: "sparkles").font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.glass).controlSize(.small)
+                .help("열린 PR과 체크 현황을 라떼에게 물어봐요")
+            }
+            Button { Task { await manualRefresh() } } label: {
+                if refreshing { ProgressView().controlSize(.mini).frame(width: 14, height: 14) }
+                else { Image(systemName: "arrow.clockwise") }
+            }
+            .buttonStyle(.glass).controlSize(.mini).disabled(refreshing)
+            .accessibilityLabel("PR 목록 새로고침")
+            .help("PR 목록 새로고침")
         }
     }
 
@@ -339,7 +580,6 @@ struct PRPanel: View {
         )
     }
 
-    /// Open PRs, their check statuses and the selected PR, as background for 라떼.
     static func latteContext(session: DevSession?, prs: [DevPR], selected: DevPR?) -> String {
         var lines = ["화면: 개발 세션 PR 패널"]
         if let s = session {
@@ -349,9 +589,7 @@ struct PRPanel: View {
         func describe(_ pr: DevPR) -> String {
             var parts = ["#\(pr.number) \(pr.title)", "상태 \(pr.state)"]
             if let h = pr.headRefName { parts.append("\(h) → \(pr.baseRefName ?? "?")") }
-            if let c = pr.checks {
-                parts.append("체크 \(c.state) (통과 \(c.passed ?? 0) · 실패 \(c.failed ?? 0) · 진행 \(c.pending ?? 0))")
-            }
+            if let c = pr.checks { parts.append("체크 \(c.state) (통과 \(c.passed ?? 0) · 실패 \(c.failed ?? 0) · 진행 \(c.pending ?? 0))") }
             if let r = pr.reviewDecision, !r.isEmpty { parts.append("리뷰 \(r)") }
             if pr.mergeable == "CONFLICTING" { parts.append("충돌 있음") }
             if pr.isDraft == true { parts.append("초안") }
@@ -373,7 +611,6 @@ struct PRCard: View {
     @Environment(\.openURL) private var openURL
     var pr: DevPR
     var sessionId: String? = nil
-    /// Asks 라떼 about this PR (shown in the PR panel only).
     var onAskLatte: ((DevPR) -> Void)? = nil
     @State private var fixingChecks = false
     @State private var fixSent = false
@@ -398,7 +635,6 @@ struct PRCard: View {
             TodoFlow(spacing: 6, lineSpacing: 4) {
                 if pr.state == "MERGED" { Pill(text: "머지됨", symbol: "arrow.triangle.merge", tint: .purple) }
                 else if pr.state == "CLOSED" { Pill(text: "닫힘", symbol: "xmark.circle", tint: .secondary) }
-                // no CI at all is not "waiting": gray, not the orange clock pending checks get
                 if let c = pr.checks, ["success", "failure", "pending"].contains(c.state) || pr.state == "OPEN" {
                     Pill(text: checkLabel(c), symbol: c.state == "success" ? "checkmark.circle.fill" : c.state == "failure" ? "xmark.circle.fill" : c.state == "pending" ? "clock.fill" : "minus.circle",
                          tint: c.state == "success" ? .green : c.state == "failure" ? .red : c.state == "pending" ? .orange : .secondary)
@@ -409,10 +645,7 @@ struct PRCard: View {
                 }
                 if pr.mergeable == "CONFLICTING" { Pill(text: "충돌", symbol: "exclamationmark.triangle.fill", tint: .red) }
                 if let a = pr.additions, let d = pr.deletions {
-                    Text("+\(a) −\(d)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+                    Text("+\(a) −\(d)").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize()
                 }
             }
             if let items = pr.checks?.items, !items.isEmpty {
@@ -421,10 +654,8 @@ struct PRCard: View {
                         HStack(spacing: 6) {
                             Circle().fill(i.state == "success" ? Color.green : i.state == "failure" ? .red : .orange).frame(width: 6, height: 6)
                             if let u = DiffURLSafety.safeWebURL(i.url) {
-                                Button { openURL(u) } label: {
-                                    Text(i.name).font(.caption).lineLimit(1).underline(i.state == "failure")
-                                }
-                                .buttonStyle(.plain)
+                                Button { openURL(u) } label: { Text(i.name).font(.caption).lineLimit(1).underline(i.state == "failure") }
+                                    .buttonStyle(.plain)
                             } else {
                                 Text(i.name).font(.caption).lineLimit(1)
                             }
@@ -433,44 +664,31 @@ struct PRCard: View {
                 }
             }
             if let fixError {
-                Label(fixError, systemImage: "exclamationmark.triangle")
-                    .font(.caption2).foregroundStyle(.orange)
+                Label(fixError, systemImage: "exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
             }
             TodoFlow(spacing: 6, lineSpacing: 6) {
                 if let u = DiffURLSafety.safeWebURL(pr.url) {
                     Button("GitHub에서 열기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small).fixedSize()
                 }
                 if let onAskLatte {
-                    Button("라떼에게 묻기", systemImage: "sparkles") { onAskLatte(pr) }
-                        .buttonStyle(.glass).controlSize(.small).fixedSize()
+                    Button("라떼에게 묻기", systemImage: "sparkles") { onAskLatte(pr) }.buttonStyle(.glass).controlSize(.small).fixedSize()
                 }
                 if let sid = sessionId, pr.state == "OPEN", pr.checks?.state == "failure" {
                     Button(fixSent ? "수정 요청 보냄" : (fixingChecks ? "전송 중…" : "AI로 CI 고치기"), systemImage: "wand.and.stars") {
                         Task {
-                            fixingChecks = true
-                            fixError = nil
-                            if await dev.gitFixChecks(sid, prNumber: pr.number) {
-                                Haptics.success()
-                                fixSent = true
-                            } else {
-                                fixError = dev.error ?? "CI 수정 요청을 보내지 못했어요."
-                            }
+                            fixingChecks = true; fixError = nil
+                            if await dev.gitFixChecks(sid, prNumber: pr.number) { Haptics.success(); fixSent = true }
+                            else { fixError = dev.error ?? "CI 수정 요청을 보내지 못했어요." }
                             fixingChecks = false
                         }
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .disabled(fixingChecks || fixSent)
+                    .buttonStyle(.glassProminent).tint(.orange).controlSize(.small).fixedSize().disabled(fixingChecks || fixSent)
                 }
             }
         }
         .padding(12)
         .card(cornerRadius: 16)
-        .onChange(of: checksSignature) { _, _ in
-            fixSent = false
-        }
+        .onChange(of: checksSignature) { _, _ in fixSent = false }
     }
     func checkLabel(_ c: DevPR.Checks) -> String {
         switch c.state {
@@ -478,45 +696,6 @@ struct PRCard: View {
         case "failure": "실패 \(c.failed ?? 0)"
         case "pending": "진행 중 \(c.pending ?? 0)"
         default: "체크 없음"
-        }
-    }
-}
-
-struct SimulatorView: View {
-    @Environment(DevStore.self) private var dev
-    @Environment(AppStore.self) private var store
-    var sim: DevPreview.Simulator
-    @State private var frame: PlatformImage?
-    @State private var paused = false
-    @State private var deepLink = ""
-
-    var body: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                if let frame {
-                    Image(platformImage: frame).resizable().aspectRatio(contentMode: .fit)
-                        .clipShape(.rect(cornerRadius: 28, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(.black.opacity(0.6), lineWidth: 5))
-                } else {
-                    ProgressView()
-                }
-            }
-            .frame(maxHeight: 640)
-            .padding(.horizontal, 16)
-            HStack {
-                Button { paused.toggle() } label: { Image(systemName: paused ? "play.fill" : "pause.fill") }.buttonStyle(.glass)
-                TextField("딥 링크 열기 (예: myapp://home)", text: $deepLink).textFieldStyle(.roundedBorder).font(.caption)
-                Button("열기") { Task { await dev.openOnSimulator(sim, url: deepLink) } }.buttonStyle(.glass).disabled(deepLink.isEmpty)
-            }
-            .padding(.horizontal, 12)
-        }
-        .task(id: sim.id) {
-            while !Task.isCancelled {
-                if !paused, let u = dev.simulatorURL(sim), let client = store.client, let data = try? await client.data(u.absoluteString), let img = PlatformImage(data: data) {
-                    frame = img
-                }
-                try? await Task.sleep(for: .milliseconds(500))
-            }
         }
     }
 }

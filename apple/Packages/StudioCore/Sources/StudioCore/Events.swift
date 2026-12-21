@@ -38,12 +38,9 @@ public struct Attachment: Codable, Hashable, Sendable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = (try? c.decode(String.self, forKey: .id)) ?? UUID().uuidString
-        name = (try? c.decode(String.self, forKey: .name)) ?? "file"
-        contentType = (try? c.decodeIfPresent(String.self, forKey: .contentType)) ?? "application/octet-stream"
-        size = try? c.decodeIfPresent(Int.self, forKey: .size)
-        url = (try? c.decode(String.self, forKey: .url)) ?? ""
-        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        id = c.decodeString(.id, default: UUID().uuidString); name = c.decodeString(.name, default: "file")
+        contentType = c.decodeString(.contentType, default: "application/octet-stream")
+        size = c.decodeLossy(.size); url = c.decodeString(.url); kind = c.decodeLossy(.kind)
     }
 }
 

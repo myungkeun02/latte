@@ -111,6 +111,7 @@ struct IssuesPanel: View {
 }
 
 struct IssuesBrowserContent: View {
+    @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(\.openURL) private var openURL
     var host: String
@@ -173,7 +174,7 @@ struct IssuesBrowserContent: View {
                             Button("닫기") { self.actionError = nil }.buttonStyle(.glass).controlSize(.mini)
                         }
                         .padding(8)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     if let err = loadError, list != nil {
                         HStack(spacing: 6) {
@@ -183,7 +184,7 @@ struct IssuesBrowserContent: View {
                             Button("다시 시도") { Task { await reload() } }.buttonStyle(.glass).controlSize(.mini)
                         }
                         .padding(8)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     if let err = list?.githubError, !err.isEmpty {
                         Label(err, systemImage: "exclamationmark.triangle")
@@ -254,9 +255,24 @@ struct IssuesBrowserContent: View {
     private var controlsBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                TextField("이슈 번호, 제목, 라벨 검색", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(.secondary)
+                    TextField("이슈 번호, 제목, 라벨 검색", text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.caption)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("검색어 지우기")
+                        .help("검색어 지우기")
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Button {
                     Task { await reload() }
                 } label: {
@@ -265,6 +281,8 @@ struct IssuesBrowserContent: View {
                 .buttonStyle(.glass)
                 .controlSize(.small)
                 .disabled(loading)
+                .accessibilityLabel("이슈 새로고침")
+                .help("이슈 목록 새로고침")
             }
             // Only show Linear filter when a Linear token exists in the secret store.
             if list?.linearEnabled == true {
@@ -346,23 +364,31 @@ struct IssuesBrowserContent: View {
             }
 
             if expanded, let body = issue.body, !body.isEmpty {
-                Text(body)
+                MarkdownView(text: body, compact: true, baseDirectory: repoPath.isEmpty ? nil : repoPath)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(10)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+                TodoFlow(spacing: 6, lineSpacing: 6) {
+                    if let sid = sessionId, !sid.isEmpty {
+                        Button("현재 채팅에 담기", systemImage: "text.insert") {
+                            injectIntoChat(issue, sessionId: sid)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("이슈 내용을 현재 채팅 입력창에 넣어요")
+                    }
                     if let linked = issue.linkedSessionId, !linked.isEmpty {
                         Button("연결된 세션 열기", systemImage: "arrow.right.circle.fill") {
                             onOpenSession(linked)
                         }
                         .buttonStyle(.glassProminent)
                         .controlSize(.small)
+                        .fixedSize()
                     } else {
                         Button {
                             Task { await startWorktree(for: issue) }
@@ -371,14 +397,15 @@ struct IssuesBrowserContent: View {
                         }
                         .buttonStyle(.glassProminent)
                         .controlSize(.small)
+                        .fixedSize()
                         .disabled(startingIssueId != nil || repoPath.isEmpty)
                     }
                     if let u = DiffURLSafety.safeWebURL(issue.url) {
                         Button("열기", systemImage: "safari") { openURL(u) }
                             .buttonStyle(.glass)
                             .controlSize(.small)
+                            .fixedSize()
                     }
-                    Spacer(minLength: 0)
                 }
                 if let branch = issue.suggestedBranch, !branch.isEmpty {
                     Text(branch).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
@@ -387,6 +414,17 @@ struct IssuesBrowserContent: View {
         }
         .padding(12)
         .card(cornerRadius: 16, tint: hasLinked ? .purple : nil)
+    }
+
+    private func injectIntoChat(_ issue: DevIssue, sessionId sid: String) {
+        var parts = ["[\(issue.identifier)] \(issue.title)"]
+        if !issue.url.isEmpty { parts.append(issue.url) }
+        if let body = issue.body?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
+            parts.append(String(body.prefix(1500)))
+        }
+        dev.injectIntoComposer(sid, text: parts.joined(separator: "\n"))
+        Haptics.tap()
+        store.toast = "이슈 \(issue.identifier)를 채팅 입력창에 넣었어요."
     }
 
     private func localizedState(_ raw: String) -> String {

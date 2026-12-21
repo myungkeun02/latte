@@ -36,15 +36,16 @@ private struct CliUpdatePayload: Decodable, Sendable {
 
 // MARK: - UI Section
 
-/// One-click AI coding CLI version monitor and safe auto-updater (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity).
+/// One-click AI coding CLI version monitor and safe auto-updater.
 struct CliUpdatesSection: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
 
     @State private var tools: [CliToolStatusItem] = []
-    @State private var checkedAt: String?
+    @State private var checkedAt: Date?
     @State private var loading = false
     @State private var updatingId: String?
+    @State private var copiedId: String?
     @State private var statusBanner: (ok: Bool, text: String)?
     @State private var error: String?
 
@@ -53,7 +54,7 @@ struct CliUpdatesSection: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     headerTitleGroup
@@ -67,105 +68,62 @@ struct CliUpdatesSection: View {
             }
 
             if let banner = statusBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: banner.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(banner.ok ? .green : .orange)
-                    Text(banner.text)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button { statusBanner = nil } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                            .frame(width: 20, height: 20)
-                            .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("알림 닫기")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill((banner.ok ? Color.green : Color.orange).opacity(0.1))
-                )
+                StudioBanner(
+                    message: banner.text,
+                    symbol: banner.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                    tint: banner.ok ? .green : .orange
+                ) { statusBanner = nil }
             }
 
             if let error {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(error)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button { self.error = nil } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                            .frame(width: 20, height: 20)
-                            .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("오류 닫기")
+                StudioBanner(message: error, symbol: "exclamationmark.triangle.fill", tint: .orange) {
+                    self.error = nil
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.orange.opacity(0.1))
-                )
             }
 
             VStack(alignment: .leading, spacing: 0) {
                 if tools.isEmpty && loading {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
-                        Text("설치된 AI CLI 버전을 확인하고 있어요…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        Text("설치된 AI CLI 버전을 확인하고 있어요…").font(.callout).foregroundStyle(.secondary)
                     }
-                    .padding(18)
+                    .padding(16)
                 } else if tools.isEmpty {
                     HStack(spacing: 10) {
-                        Image(systemName: "terminal")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "terminal").font(.title3).foregroundStyle(.secondary)
                         Text("데몬에 연결되면 설치된 AI CLI 버전을 자동으로 확인해요.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         if store.client != nil {
                             Button("다시 확인") { Task { await load(fresh: true) } }
-                                .buttonStyle(.glass)
-                                .controlSize(.small)
+                                .buttonStyle(.glass).controlSize(.small)
                         }
                     }
-                    .padding(16)
+                    .padding(14)
                 } else {
                     ForEach(Array(tools.enumerated()), id: \.element.id) { idx, item in
-                        if idx > 0 { Divider().opacity(0.5).padding(.leading, 50) }
+                        if idx > 0 { Divider().opacity(0.5).padding(.leading, 48) }
                         toolRow(item)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular, in: .rect(cornerRadius: 20))
+            .studioElevated(cornerRadius: StudioRadius.card)
         }
         .task { await load(fresh: false) }
     }
 
     private var headerTitleGroup: some View {
         HStack(spacing: 8) {
-            Text("AI CLI 버전 · 업데이트")
-                .font(.headline)
-                .lineLimit(1)
+            Text("AI CLI 버전 · 업데이트").font(.headline).lineLimit(1)
             if outdatedCount > 0 {
-                Pill(text: "\(outdatedCount)개 업데이트 가능", tint: .blue)
+                StudioBadge(text: "\(outdatedCount)개 업데이트 가능", tint: .blue)
             } else if !tools.isEmpty {
-                Pill(text: "모두 최신", symbol: "checkmark", tint: .green)
+                StudioBadge(text: "모두 최신", symbol: "checkmark", tint: .green)
+            }
+            if let checkedAt {
+                Text("확인 \(checkedAt.shortLabel)")
+                    .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -174,31 +132,18 @@ struct CliUpdatesSection: View {
     private var headerActions: some View {
         HStack(spacing: 8) {
             if outdatedCount > 0 {
-                Button {
-                    Task { await runUpdate(tool: "all") }
-                } label: {
-                    if updatingId == "all" {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("모두 업데이트", systemImage: "arrow.down.circle.fill")
-                    }
+                Button { Task { await runUpdate(tool: "all") } } label: {
+                    if updatingId == "all" { ProgressView().controlSize(.small) }
+                    else { Label("모두 업데이트", systemImage: "arrow.down.circle.fill") }
                 }
-                .buttonStyle(.glassProminent)
-                .controlSize(.small)
+                .buttonStyle(.glassProminent).controlSize(.small)
                 .disabled(updatingId != nil || loading)
             }
-
-            Button {
-                Task { await load(fresh: true) }
-            } label: {
-                if loading {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Label("버전 확인", systemImage: "arrow.clockwise")
-                }
+            Button { Task { await load(fresh: true) } } label: {
+                if loading { ProgressView().controlSize(.small) }
+                else { Label("버전 확인", systemImage: "arrow.clockwise") }
             }
-            .buttonStyle(.glass)
-            .controlSize(.small)
+            .buttonStyle(.glass).controlSize(.small)
             .disabled(loading || updatingId != nil)
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -209,17 +154,28 @@ struct CliUpdatesSection: View {
         return trimmed.lowercased().hasPrefix("v") ? trimmed : "v\(trimmed)"
     }
 
+    private func installOrUpdateCommand(for item: CliToolStatusItem) -> String? {
+        if let cmd = item.updateCommandPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty {
+            return cmd
+        }
+        guard !item.installed else { return nil }
+        switch item.id.lowercased() {
+        case "claude": return "npm i -g @anthropic-ai/claude-code"
+        case "codex": return "npm i -g @openai/codex"
+        case "gemini": return "npm i -g @google/gemini-cli"
+        case "opencode": return "npm i -g opencode-ai"
+        default: return nil
+        }
+    }
+
     private func toolRow(_ item: CliToolStatusItem) -> some View {
-        HStack(spacing: 12) {
+        let cmd = installOrUpdateCommand(for: item)
+        return HStack(spacing: 12) {
             if let v = Vendor.from(providerId: item.id) {
-                AgentLogo(vendor: v, size: 22)
-                    .opacity(item.installed ? 1 : 0.45)
+                AgentLogo(vendor: v, size: 22).opacity(item.installed ? 1 : 0.45)
             } else {
-                Image(systemName: "terminal")
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 22, height: 22)
-                    .foregroundStyle(.secondary)
-                    .opacity(item.installed ? 1 : 0.45)
+                Image(systemName: "terminal").font(.system(size: 16, weight: .medium))
+                    .frame(width: 22, height: 22).foregroundStyle(.secondary).opacity(item.installed ? 1 : 0.45)
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -232,48 +188,52 @@ struct CliUpdatesSection: View {
                     if item.installed, let cur = item.currentVersion {
                         if item.updateAvailable, let latest = item.latestVersion {
                             HStack(spacing: 4) {
-                                Text(formatVersion(cur))
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.blue.opacity(0.8))
-                                Text(formatVersion(latest))
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(.blue)
+                                Text(formatVersion(cur)).foregroundStyle(.secondary)
+                                Image(systemName: "arrow.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.blue.opacity(0.8))
+                                Text(formatVersion(latest)).fontWeight(.semibold).foregroundStyle(.blue)
                             }
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
+                            .font(.caption.monospaced()).lineLimit(1)
+                            .padding(.horizontal, 7).padding(.vertical, 2)
                             .background(Capsule().fill(Color.blue.opacity(0.11)))
                         } else {
-                            Text(formatVersion(cur))
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            Text(formatVersion(cur)).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                         }
                     } else if !item.installed {
-                        Text("미설치")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                        Text("미설치").font(.caption).foregroundStyle(.tertiary)
                     }
                 }
 
                 if let note = item.note, !note.isEmpty {
-                    Text(note)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                } else if let cmd = item.updateCommandPreview, item.installed {
-                    Text(cmd)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    Text(note).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                } else if let cmd {
+                    Text(cmd).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                 }
             }
 
             Spacer(minLength: 8)
+
+            if let cmd {
+                Button {
+                    Clipboard.copy(cmd)
+                    Haptics.success()
+                    copiedId = item.id
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if copiedId == item.id { copiedId = nil }
+                    }
+                } label: {
+                    Image(systemName: copiedId == item.id ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copiedId == item.id ? .green : .secondary)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 24, height: 24)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .desktopHoverHighlight(cornerRadius: 6)
+                .help(item.installed ? "업데이트 명령 복사: \(cmd)" : "설치 명령 복사: \(cmd)")
+                .accessibilityLabel("명령 복사")
+            }
 
             if item.installed && item.canAutoUpdate {
                 if updatingId == item.id {
@@ -282,31 +242,23 @@ struct CliUpdatesSection: View {
                         Text("업데이트 중…").font(.caption).foregroundStyle(.secondary)
                     }
                 } else if item.updateAvailable {
-                    Button("업데이트") {
-                        Task { await runUpdate(tool: item.id) }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .disabled(updatingId != nil)
+                    Button("업데이트") { Task { await runUpdate(tool: item.id) } }
+                        .buttonStyle(.glassProminent).controlSize(.small)
+                        .disabled(updatingId != nil)
                 } else if item.latestVersion != nil {
-                    Pill(text: "최신", symbol: "checkmark", tint: .green)
+                    StudioBadge(text: "최신", symbol: "checkmark", tint: .green)
                 } else {
-                    Button {
-                        Task { await runUpdate(tool: item.id) }
-                    } label: {
-                        Text("확인").font(.caption)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .disabled(updatingId != nil)
-                    .help("이 CLI 최신 버전 확인 및 업데이트")
+                    Button("확인") { Task { await load(fresh: true) } }
+                        .font(.caption)
+                        .buttonStyle(.glass).controlSize(.small)
+                        .disabled(loading || updatingId != nil)
+                        .help("최신 버전 다시 확인")
                 }
             } else if item.installed {
-                Pill(text: item.method == "app-managed" ? "앱 관리" : "설치됨", tint: .secondary)
+                StudioBadge(text: item.method == "app-managed" ? "앱 관리" : "설치됨", tint: .secondary)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
     private func load(fresh: Bool) async {
@@ -315,15 +267,10 @@ struct CliUpdatesSection: View {
         error = nil
         defer { loading = false }
         do {
-            let env = try await client.get(
-                "cli-tools",
-                query: fresh ? ["fresh": "1"] : [:],
-                as: ViewEnvelope<CliToolsPayload>.self
-            )
+            let env = try await client.get("cli-tools", query: fresh ? ["fresh": "1"] : [:], as: ViewEnvelope<CliToolsPayload>.self)
             tools = env.data.tools
-            checkedAt = env.data.checkedAt
+            checkedAt = AXJSON.parseDate(env.data.checkedAt) ?? .now
             if fresh {
-                // Also refresh dynamic model catalog when user manually checks CLI versions
                 _ = try? await client.action("devstudio", "refreshModels", [:], as: JSONValue.self)
                 await dev.reload()
             }

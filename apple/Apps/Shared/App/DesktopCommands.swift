@@ -3,8 +3,6 @@ import StudioCore
 
 /// Per-window desktop command handlers routed via `@FocusedValue` so Stage Manager / multi-window
 /// shortcuts (⌘1…4, ⌘K, ⌘N, ⇧⌘N, ⌥⌘N, ⌥⌘I, ⌃⌘1…3, ⌘F, ⌘R) always act on the focused window.
-/// Reference-equated + `@Observable` so SwiftUI never churns `@FocusedValue` on view body re-evaluation
-/// while menu commands still observe availability changes cleanly.
 @MainActor @Observable
 final class AXWindowActions: Equatable {
     var openQuickOpen: () -> Void = {}
@@ -28,7 +26,6 @@ final class AXWindowActions: Equatable {
     var canToggleInspector: Bool = true
     var canApplyDevLayout: Bool = false
 
-    /// Used by auxiliary scenes (e.g. macOS Settings) so shortcuts pressed there never leak into a background main window.
     static let disabled: AXWindowActions = {
         let a = AXWindowActions()
         a.isEnabled = false
@@ -38,14 +35,11 @@ final class AXWindowActions: Equatable {
         a.canToggleSidebar = false
         a.canToggleInspector = false
         a.canApplyDevLayout = false
-        a.newWindow = nil
-        a.openInNewWindow = nil
         return a
     }()
 
     nonisolated static func == (lhs: AXWindowActions, rhs: AXWindowActions) -> Bool { lhs === rhs }
 
-    /// Updates menu enablement flags for the currently visible screen so unavailable shortcuts stay greyed out.
     func updateCapabilities(
         section: AppSection,
         isCompact: Bool,
@@ -64,9 +58,8 @@ final class AXWindowActions: Equatable {
             canToggleSidebar: canToggleSidebar,
             isCalendarWide: false
         )
-        // ⌘N always starts a Dev session (the 라떼 section focuses its composer instead), so it stays enabled
-        // everywhere except single-session detached windows, which have no list to add to.
-        self.canNewItem = !isSingleDevSession
+        // Unified across main & detached windows: starting a new Dev session is always available when the window is enabled.
+        self.canNewItem = isEnabled
         self.canSearch = caps.canSearch
         self.canRefresh = caps.canRefresh
         self.canToggleSidebar = caps.canToggleSidebar
@@ -86,27 +79,25 @@ extension FocusedValues {
     }
 }
 
-/// Shared menu bar & hardware keyboard shortcuts for Mac and iPad (iPadOS 26 menu bar + Hold-⌘ HUD).
+/// Shared menu bar & hardware keyboard shortcuts for Mac and iPad.
 struct AXDesktopCommands: Commands {
     var store: AppStore
     var dev: DevStore
-    /// Dynamically fetches the currently active window's Router when `@FocusedValue` is temporarily nil
-    /// (e.g., right after dismissing a sheet or on cold launch).
     var fallbackRouter: @MainActor () -> Router?
     @FocusedValue(\.axWindowActions) private var actions
     @Environment(\.openWindow) private var openWindow
 
     private var assistantName: String { store.status?.assistant?.name ?? "라떼" }
+    private var newSessionDisabled: Bool { actions?.isEnabled == false || actions?.canNewItem == false }
 
     var body: some Commands {
-        // Replace `.newItem` so ⌘N starts a Dev session and ⇧⌘N opens a fresh window.
         CommandGroup(replacing: .newItem) {
             Button("새 개발 세션") {
                 if let actions { actions.newDevSession() }
                 else { fallbackRouter()?.openNewDevSession() }
             }
             .keyboardShortcut("n", modifiers: .command)
-            .disabled(actions?.canNewItem == false)
+            .disabled(newSessionDisabled)
 
             if DeviceIdiom.supportsMultiWindow {
                 Button("새 창") {
@@ -184,7 +175,7 @@ struct AXDesktopCommands: Commands {
                 if let actions { actions.newDevSession() }
                 else { fallbackRouter()?.openNewDevSession() }
             }
-            .disabled(actions?.isEnabled == false)
+            .disabled(newSessionDisabled)
 
             Divider()
 
@@ -203,7 +194,6 @@ struct AXDesktopCommands: Commands {
         }
 
         #if os(macOS)
-        // Insert after `.sidebar` on macOS so native "Hide Sidebar" (⌃⌘S) and "Enter Full Screen" (⌃⌘F) stay intact.
         CommandGroup(after: .sidebar) {
             Button("정보 패널 보기/숨기기") {
                 if let actions { actions.toggleInspector() }
@@ -213,7 +203,6 @@ struct AXDesktopCommands: Commands {
             .disabled(actions?.canToggleInspector == false)
         }
         #else
-        // Replace `.sidebar` on iPadOS to provide ⌥⌘S alongside ⌥⌘I without duplicating the system entry.
         CommandGroup(replacing: .sidebar) {
             Button("사이드바 보기/숨기기") {
                 if let actions { actions.toggleSidebar() }

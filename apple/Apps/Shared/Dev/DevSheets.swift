@@ -17,8 +17,10 @@ struct NewSessionSheet: View {
     @State private var baseRef = ""
     @State private var branchPrefix = ""
     @State private var files: [OutgoingFile] = []
+    @State private var dropNote: String?
     @State private var busy = false
     @State private var submitError: String?
+    @FocusState private var promptFocused: Bool
     /// The 개발 탭 project this session belongs to (nil = a plain repo session).
     @State private var projectId: String?
     @State private var editingProject: DevProject?
@@ -113,11 +115,20 @@ struct NewSessionSheet: View {
                 }
                 Section("첫 지시") {
                     TextField("무엇을 할까요?", text: $prompt, axis: .vertical).lineLimit(3...10)
-                        .composerClipboardPaste(isFocused: { true }) { pasted, _ in
+                        .focused($promptFocused)
+                        .composerClipboardPaste(isFocused: { promptFocused }) { pasted, skipped in
                             if !pasted.isEmpty { files.append(contentsOf: pasted) }
+                            if skipped > 0 { dropNote = OutgoingFile.skippedMessage(count: skipped) }
                         }
+                    if let dropNote {
+                        Label(dropNote, systemImage: "exclamationmark.circle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     AttachmentTray(files: $files)
-                    AttachMenu(files: $files)
+                    AttachMenu(files: $files) { skipped in
+                        dropNote = OutgoingFile.skippedMessage(count: skipped)
+                    }
                     if !(fanoutMode && models.count > 1) {
                         Toggle("새 작업 트리에서 작업 (main은 그대로)", isOn: $worktree)
                     }
@@ -167,6 +178,15 @@ struct NewSessionSheet: View {
             }
         }
         .fileViewerPresenter()
+        .dropAttachments(enabled: true, showOverlay: true) { added, skipped in
+            if !added.isEmpty { files.append(contentsOf: added) }
+            if skipped > 0 { dropNote = OutgoingFile.skippedMessage(count: skipped) }
+        }
+        .task(id: dropNote) {
+            guard dropNote != nil else { return }
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { dropNote = nil }
+        }
         #if os(macOS)
         .frame(minWidth: 540, idealWidth: 580, minHeight: 640, idealHeight: 720)
         #endif
@@ -583,7 +603,7 @@ struct InstructionFileRow: View {
                         .padding(10)
                 }
                 .frame(maxHeight: 360)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
                 if file.truncated == true {
                     Label("길어서 앞부분만 보여요", systemImage: "scissors").font(.caption2).foregroundStyle(.secondary)
                 }

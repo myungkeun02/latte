@@ -77,8 +77,10 @@ private struct SimulatorDevicesEnvelope: Decodable, Sendable {
 /// Talks to daemon endpoints `/m/v1/app/simulator/{devices,boot,screenshot,open-url}`.
 struct DevSimulatorPaneView: View {
     @Environment(AppStore.self) private var store
+    @Environment(DevStore.self) private var dev
     @Environment(\.openFile) private var openFile
     var sessionId: String
+    var onAttachToChat: (() -> Void)? = nil
 
     @State private var available = true
     @State private var devices: [SimulatorDevice] = []
@@ -95,6 +97,7 @@ struct DevSimulatorPaneView: View {
     @State private var urlInput = ""
     @State private var statusMessage: String?
     @State private var errorMessage: String?
+    @State private var consecutiveFailures = 0
     @State private var paneWidth: CGFloat = 420
 
     private var isNarrow: Bool { paneWidth < 390 }
@@ -181,7 +184,7 @@ struct DevSimulatorPaneView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
@@ -456,6 +459,29 @@ struct DevSimulatorPaneView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
+
+                HStack(spacing: 8) {
+                    Button {
+                        attachScreenshotToChat()
+                    } label: {
+                        Label("채팅에 첨부", systemImage: "text.insert")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                    .disabled(screenshotPNG == nil)
+                    .help("현재 시뮬레이터 화면을 채팅 입력창에 첨부해요")
+
+                    Button {
+                        copyScreenshotToClipboard(image)
+                    } label: {
+                        Label("복사", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("현재 시뮬레이터 스크린샷을 클립보드에 복사해요")
+                }
                 Spacer(minLength: 4)
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -540,19 +566,64 @@ struct DevSimulatorPaneView: View {
             let req = client.request(client.url("simulator/screenshot", query: query))
             let (data, response) = try await client.urlSession.data(for: req)
             try client.validateResponse(response, data: data)
-            if let img = PlatformImage(data: data) {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                PlatformImage(data: data)
+            }.value
+            if let img = decoded {
                 screenshotImage = img
                 screenshotPNG = data
                 lastCapturedAt = .now
+                consecutiveFailures = 0
                 errorMessage = nil
             } else if !silent {
                 errorMessage = "캡처 이미지를 읽지 못했어요."
             }
         } catch {
+            consecutiveFailures += 1
+            if consecutiveFailures >= 3 {
+                consecutiveFailures = 0
+                await loadDevices(captureIfBooted: false)
+                if !isActiveBooted {
+                    screenshotImage = nil
+                    screenshotPNG = nil
+                    flashStatus("시뮬레이터가 종료됐어요.")
+                    return
+                }
+            }
             if !silent {
                 errorMessage = "화면을 캡처하지 못했어요."
             }
         }
+    }
+
+    private func attachScreenshotToChat() {
+        guard let png = screenshotPNG else { return }
+        let name = (activeDevice?.name ?? "simulator")
+            .replacingOccurrences(of: " ", with: "-")
+            .lowercased()
+        let caption = "[iOS 시뮬레이터 캡처 · \(activeDevice?.name ?? "Simulator")]"
+        dev.injectIntoComposer(
+            sessionId,
+            text: caption,
+            attachmentData: png,
+            attachmentName: "\(name).png",
+            attachmentContentType: "image/png"
+        )
+        Haptics.tap()
+        onAttachToChat?()
+        store.toast = "시뮬레이터 화면을 채팅 입력창에 첨부했어요."
+    }
+
+    private func copyScreenshotToClipboard(_ image: PlatformImage) {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([image])
+        #else
+        UIPasteboard.general.image = image
+        #endif
+        Haptics.tap()
+        flashStatus("스크린샷을 복사했어요.")
     }
 
     @MainActor

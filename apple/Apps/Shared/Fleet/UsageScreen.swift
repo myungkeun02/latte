@@ -35,7 +35,15 @@ struct UsageScreen: View {
     @State private var error: String?
     @State private var wide = false
     @State private var purposeLabels: [String: String] = [:]
+    @State private var chartMetric: ChartMetric = .calls
+    @State private var selectedChartLabel: String?
     @ScaledMetric(relativeTo: .caption) private var scaledBarLabelWidth: CGFloat = 112
+
+    private enum ChartMetric: String, CaseIterable, Identifiable {
+        case calls, cost
+        var id: String { rawValue }
+        var label: String { self == .calls ? "호출" : "환산 비용" }
+    }
     @ScaledMetric(relativeTo: .caption) private var quotaLabelWidth: CGFloat = 40
     @ScaledMetric(relativeTo: .caption2) private var resetColumnWidth: CGFloat = 112
     private var barLabelWidth: CGFloat { min(168, max(100, scaledBarLabelWidth)) }
@@ -883,27 +891,69 @@ struct UsageScreen: View {
     // MARK: - Swift Charts: Time Series + Provider Breakdown
 
     private func callsChart(_ d: UsageReport) -> some View {
-        AICard(title: d.hourly ? "시간별 호출" : "날짜별 호출", symbol: "chart.bar.fill", tint: .blue) {
-            if d.daily.allSatisfy({ $0.calls == 0 && $0.failures == 0 }) {
+        let selectedPoint = selectedChartLabel.flatMap { lbl in d.daily.first { $0.label == lbl } }
+        return AICard(title: d.hourly ? "시간별 추이" : "날짜별 추이", symbol: "chart.bar.fill", tint: .blue) {
+            if d.daily.allSatisfy({ $0.calls == 0 && $0.failures == 0 && $0.estKrw == 0 }) {
                 Text("이 기간에는 호출이 없었어요.").font(.subheadline).foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                Chart {
-                    ForEach(d.daily) { p in
-                        BarMark(x: .value("때", p.label), y: .value("호출", max(0, p.calls - p.failures)))
-                            .foregroundStyle(by: .value("결과", "성공"))
-                            .cornerRadius(3)
-                        if p.failures > 0 {
-                            BarMark(x: .value("때", p.label), y: .value("호출", p.failures))
-                                .foregroundStyle(by: .value("결과", "실패"))
-                                .cornerRadius(3)
+                VStack(alignment: .leading, spacing: 8) {
+                    if let p = selectedPoint {
+                        HStack(spacing: 8) {
+                            Text(p.label).font(.caption.weight(.semibold))
+                            Text("호출 \(Int(p.calls).formatted())회").font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            if p.failures > 0 {
+                                Text("실패 \(Int(p.failures).formatted())회").font(.caption).monospacedDigit().foregroundStyle(.orange)
+                            }
+                            if p.estKrw > 0 {
+                                Text("환산 \(ExtraFormat.krw(p.estKrw))").font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.indigo)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous))
+                    }
+
+                    Chart {
+                        ForEach(d.daily) { p in
+                            if chartMetric == .calls {
+                                BarMark(x: .value("때", p.label), y: .value("호출", max(0, p.calls - p.failures)))
+                                    .foregroundStyle(by: .value("결과", "성공"))
+                                    .opacity(selectedChartLabel == nil || selectedChartLabel == p.label ? 1 : 0.45)
+                                    .cornerRadius(3)
+                                if p.failures > 0 {
+                                    BarMark(x: .value("때", p.label), y: .value("호출", p.failures))
+                                        .foregroundStyle(by: .value("결과", "실패"))
+                                        .opacity(selectedChartLabel == nil || selectedChartLabel == p.label ? 1 : 0.45)
+                                        .cornerRadius(3)
+                                }
+                            } else {
+                                BarMark(x: .value("때", p.label), y: .value("환산 비용", max(0, p.estKrw)))
+                                    .foregroundStyle(Color.indigo.gradient)
+                                    .opacity(selectedChartLabel == nil || selectedChartLabel == p.label ? 1 : 0.45)
+                                    .cornerRadius(3)
+                            }
+                        }
+                        if let lbl = selectedChartLabel {
+                            RuleMark(x: .value("선택", lbl))
+                                .foregroundStyle(Color.secondary.opacity(0.3))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                         }
                     }
+                    .chartForegroundStyleScale(["성공": Color.accentColor, "실패": Color.orange])
+                    .chartXAxis { AxisMarks(values: .automatic(desiredCount: wide ? 8 : 5)) }
+                    .chartXSelection(value: $selectedChartLabel)
+                    .chartLegend(chartMetric == .calls && d.daily.contains { $0.failures > 0 } ? .visible : .hidden)
+                    .frame(height: wide ? 220 : 180)
                 }
-                .chartForegroundStyleScale(["성공": Color.accentColor, "실패": Color.orange])
-                .chartXAxis { AxisMarks(values: .automatic(desiredCount: wide ? 8 : 5)) }
-                .chartLegend(d.daily.contains { $0.failures > 0 } ? .visible : .hidden)
-                .frame(height: wide ? 220 : 180)
             }
+        } trailing: {
+            Picker("지표", selection: $chartMetric) {
+                ForEach(ChartMetric.allCases) { Text($0.label).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(maxWidth: 148)
         }
     }
 

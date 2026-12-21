@@ -1,24 +1,28 @@
 import SwiftUI
 import StudioCore
 
-/// Unified session-first developer sidebar (Claude Desktop / Cursor / Codex layout) for Mac & iPad SplitRoot:
-/// - Top: prominent `+ 새 세션` CTA, compact 라떼 assistant shortcut, and conditional `확인 필요` row
-/// - Middle: searchable full Dev Session Tree (`작업 중` + `세션`, default-collapsed with `>` chevrons & subtle selection highlight)
-/// - Bottom: mini usage meter + connection dot + `설정 · CLI` + iPhone QR + `⌘K` Quick Open
+/// Linear-style session-first developer sidebar for Mac & iPad SplitRoot:
+/// - Top: prominent `+ 새 세션` CTA, compact 라떼 & always-visible `확인 필요` rows, collapsible search (`⌘F`)
+/// - Middle: full Dev Session Tree (`작업 중` + `세션`, default-collapsed with `>` chevrons)
+/// - Bottom: ultra-clean single-row footer (connection dot + Settings + QR + `⌘K`, zero duplicate usage bar)
 struct AppSidebar: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
     @Environment(\.openWindow) private var openWindow
     @Environment(\.supportsMultiWindow) private var supportsMultiWindow
-    @Environment(\.usageSceneId) private var usageSceneId
     @Environment(\.openMacPairingSheet) private var openMacPairingSheet
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
 
-    /// Root sessions whose subsessions are expanded in `작업 중` and `세션` (all start collapsed).
     @State private var expandedWorking: Set<String> = []
     @State private var expandedSessions: Set<String> = []
+    @State private var showSearch = false
     @State private var search = ""
     @State private var pendingDeleteSession: DevSession?
+    @State private var archivedUndo: (id: String, title: String)?
+    @State private var undoTask: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -26,11 +30,20 @@ struct AppSidebar: View {
             topControls
             Divider().opacity(0.6)
             sessionTreeList
+            if let undo = archivedUndo {
+                undoArchiveBar(undo)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             footer
         }
         .navigationTitle("Latte")
+        .animation(.snappy(duration: 0.18), value: showSearch)
+        .animation(.snappy(duration: 0.18), value: archivedUndo?.id)
         .onChange(of: router.searchTrigger) { _, _ in
-            if router.section == .dev { searchFocused = true }
+            if router.section == .dev {
+                withAnimation(.snappy(duration: 0.18)) { showSearch = true }
+                searchFocused = true
+            }
         }
         .onChange(of: search) { _, next in
             if next.isEmpty && !dev.query.isEmpty {
@@ -61,63 +74,46 @@ struct AppSidebar: View {
     // MARK: Top Controls
 
     private var topControls: some View {
-        VStack(spacing: 8) {
-            // Prominent primary CTA: + 새 세션
+        VStack(spacing: 6) {
             Button {
                 Haptics.tap()
                 router.openNewDevSession()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                        .font(.subheadline.weight(.bold))
-                    Text("새 세션")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                    Image(systemName: "plus").font(.subheadline.weight(.bold))
+                    Text("새 세션").font(.subheadline.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text("⌘N")
-                        .font(.caption2.monospaced())
-                        .opacity(0.75)
-                        .fixedSize()
+                    Text("⌘N").font(.caption2.monospaced()).opacity(0.75).fixedSize()
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 8).padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
                 .contentShape(.rect)
             }
             .buttonStyle(.glassProminent)
             .help("새 개발 세션 시작 (⌘N)")
 
-            // Compact 라떼 assistant shortcut row
             latteShortcutRow
+            inboxShortcutRow
 
-            // Compact 확인 필요 row ONLY when something needs the owner
-            if inboxCount > 0 {
-                inboxShortcutRow
-            }
-
-            // Lightweight session search field
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(searchFocused ? Color.accentColor : .secondary)
-                TextField("세션, 레포 찾기", text: $search)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .focused($searchFocused)
-                    .onSubmit {
-                        dev.query = search
-                        Task { await dev.reload() }
-                    }
-                    .onKeyPress(.escape) {
-                        if !search.isEmpty {
-                            search = ""
+            if showSearch {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(searchFocused ? Color.accentColor : .secondary)
+                    TextField("세션, 레포 찾기", text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .focused($searchFocused)
+                        .onSubmit {
+                            dev.query = search
+                            Task { await dev.reload() }
                         }
-                        searchFocused = false
-                        return .handled
-                    }
-                if !search.isEmpty {
+                        .onKeyPress(.escape) {
+                            collapseSearch()
+                            return .handled
+                        }
                     Button {
-                        search = ""
+                        if !search.isEmpty { search = "" } else { collapseSearch() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
@@ -126,22 +122,27 @@ struct AppSidebar: View {
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .help("검색어 지우기")
-                    .accessibilityLabel("검색 지우기")
+                    .help(search.isEmpty ? "검색 닫기" : "검색어 지우기")
+                    .accessibilityLabel(search.isEmpty ? "검색 닫기" : "검색 지우기")
                 }
+                .padding(.leading, 9).padding(.trailing, 4).padding(.vertical, 5)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+                        .strokeBorder(searchFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: searchFocused ? 1 : 0.5)
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .padding(.leading, 9)
-            .padding(.trailing, search.isEmpty ? 9 : 4)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(searchFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.07), lineWidth: searchFocused ? 1 : 0.5)
-            )
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
+    }
+
+    private func collapseSearch() {
+        search = ""
+        searchFocused = false
+        withAnimation(.snappy(duration: 0.18)) { showSearch = false }
     }
 
     private var latteShortcutRow: some View {
@@ -153,61 +154,57 @@ struct AppSidebar: View {
             router.open(room: "")
         } label: {
             HStack(spacing: 8) {
-                LatteAvatar(size: 22, thinking: store.latteTyping)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(assistantName)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(store.latteTyping ? "생각하는 중…" : "AI 어시스턴트")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                LatteAvatar(size: 20, thinking: store.latteTyping)
+                Text(assistantName)
+                    .font(.callout.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if store.latteTyping {
+                    Text("생각 중…").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if unread > 0 {
-                    countBadge(unread, tint: .accentColor)
-                }
+                if unread > 0 { StudioBadge(text: unread > 99 ? "99+" : "\(unread)", tint: .accentColor, filled: true) }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 8).padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(sidebarSelectionBackground(selected: selected))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .desktopHoverHighlight(cornerRadius: 10)
+        .desktopHoverHighlight(cornerRadius: StudioRadius.control)
         .help("\(assistantName) 컨트롤 타워 (⌘1)")
         .contextMenu { sectionMenu(.latte) }
     }
 
     private var inboxShortcutRow: some View {
         let selected = router.section == .inbox
+        let hasItems = inboxCount > 0
         return Button {
             Haptics.tap()
             router.openInbox()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .frame(width: 22)
+                Image(systemName: hasItems ? "hand.raised.fill" : "tray")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hasItems ? .orange : (selected ? Color.accentColor : .secondary))
+                    .frame(width: 20)
                 Text("확인 필요")
-                    .font(.callout.weight(.semibold))
+                    .font(.callout.weight(selected ? .semibold : .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                countBadge(inboxCount, tint: .orange)
+                if hasItems {
+                    StudioBadge(text: inboxCount > 99 ? "99+" : "\(inboxCount)", tint: .orange, filled: true)
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 8).padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(sidebarSelectionBackground(selected: selected, tint: .orange))
+            .background(sidebarSelectionBackground(selected: selected, tint: hasItems ? .orange : .accentColor))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .desktopHoverHighlight(cornerRadius: 10)
-        .help("확인 필요 \(inboxCount)건 (⌘3)")
+        .desktopHoverHighlight(cornerRadius: StudioRadius.control)
+        .help(hasItems ? "확인 필요 \(inboxCount)건 (⌘3)" : "확인 필요 (⌘3)")
         .contextMenu { sectionMenu(.inbox) }
     }
 
@@ -240,8 +237,7 @@ struct AppSidebar: View {
                         .listRowBackground(Color.clear)
                     } else {
                         Text(search.isEmpty ? "열린 세션이 없어요" : "찾는 세션이 없어요")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary)
                             .listRowBackground(Color.clear)
                     }
                 } else {
@@ -250,27 +246,37 @@ struct AppSidebar: View {
                     }
                 }
                 if dev.nextCursor != nil {
-                    HStack {
-                        Spacer()
-                        ProgressView().controlSize(.small)
-                        Spacer()
-                    }
-                    .listRowBackground(Color.clear)
-                    .onAppear { Task { await dev.loadMore() } }
+                    HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }
+                        .listRowBackground(Color.clear)
+                        .onAppear { Task { await dev.loadMore() } }
                 }
             } header: {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text(search.isEmpty ? "세션" : "검색 결과")
                     if !idle.roots.isEmpty {
                         Text("\(idle.roots.count)").monospacedDigit().foregroundStyle(.tertiary)
                     }
                     Spacer()
                     Button {
-                        router.openDevList()
+                        if showSearch {
+                            collapseSearch()
+                        } else {
+                            withAnimation(.snappy(duration: 0.18)) { showSearch = true }
+                            searchFocused = true
+                        }
                     } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(showSearch ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("세션 찾기 (⌘F)")
+                    .accessibilityLabel("세션 찾기")
+
+                    Button { router.openDevList() } label: {
                         Image(systemName: "house")
                             .font(.caption2)
-                            .foregroundStyle(router.section == .dev && router.devSession == nil ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(router.section == .dev && router.devSession == nil ? Color.accentColor : .secondary)
                     }
                     .buttonStyle(.plain)
                     .help("개발 홈 보기")
@@ -298,52 +304,32 @@ struct AppSidebar: View {
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(spacing: 4) {
                             if dev.org.isPinned(s.id) {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(.orange)
+                                Image(systemName: "pin.fill").font(.system(size: 8)).foregroundStyle(.orange)
                             }
                             Text(s.title)
                                 .font(row.isSubsession ? .caption : .callout.weight(selected ? .semibold : .regular))
                                 .foregroundStyle(row.isSubsession ? .secondary : .primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                                .lineLimit(1).truncationMode(.tail)
                         }
                         if !row.isSubsession {
                             let subtitle = sessionSubtitle(s)
                             if !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                             }
                         }
                     }
                     .layoutPriority(1)
                     Spacer(minLength: 4)
                     if askCount > 0 {
-                        Image(systemName: "questionmark.bubble.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.teal)
+                        Image(systemName: "questionmark.bubble.fill").font(.caption2).foregroundStyle(.teal)
                             .help("응답 대기 중인 질문 \(askCount)건")
                     }
-                    // Single crisp subsession rollup badge (never duplicated)
                     if row.collapsed {
                         if row.workingBelowCount > 0 {
-                            Text("+\(row.workingBelowCount)")
-                                .font(.caption2.weight(.semibold)).monospacedDigit()
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Capsule().fill(Color.green.opacity(0.14)))
-                                .fixedSize()
+                            StudioBadge(text: "+\(row.workingBelowCount)", tint: .green)
                                 .help("하위 세션 \(row.childCount)개 중 \(row.workingBelowCount)개 작업 중")
                         } else if row.childCount > 0 {
-                            Text("\(row.childCount)")
-                                .font(.caption2.weight(.medium)).monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Capsule().fill(Color.primary.opacity(0.06)))
-                                .fixedSize()
+                            StudioBadge(text: "\(row.childCount)", tint: .secondary)
                                 .help("하위 세션 \(row.childCount)개")
                         }
                     }
@@ -355,11 +341,8 @@ struct AppSidebar: View {
             .buttonStyle(.plain)
         }
         .padding(.leading, CGFloat(min(row.depth, 3)) * 12)
-        .desktopHoverHighlight(cornerRadius: 10)
-        .listRowBackground(
-            sidebarSelectionBackground(selected: selected)
-                .padding(.horizontal, 4)
-        )
+        .desktopHoverHighlight(cornerRadius: StudioRadius.control)
+        .listRowBackground(sidebarSelectionBackground(selected: selected).padding(.horizontal, 4))
         .contextMenu { sessionMenu(s) }
     }
 
@@ -370,45 +353,34 @@ struct AppSidebar: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Subtle custom selection highlight that keeps colored badges and status text 100% legible in Light & Dark mode.
     private func sidebarSelectionBackground(selected: Bool, tint: Color = .accentColor) -> some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(selected ? tint.opacity(0.15) : .clear)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(selected ? tint.opacity(0.24) : .clear, lineWidth: 0.75)
-            )
+        let shape = RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
+        return shape
+            .fill(selected ? tint.opacity(0.14) : .clear)
+            .overlay(shape.strokeBorder(selected ? tint.opacity(0.24) : .clear, lineWidth: 0.75))
             .overlay(alignment: .leading) {
                 if selected {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(tint)
-                        .frame(width: 3)
-                        .padding(.vertical, 6)
+                    RoundedRectangle(cornerRadius: 2).fill(tint).frame(width: 3).padding(.vertical, 5)
                 }
             }
     }
 
-    /// Chevron on a main session with subsessions; a matching spacer keeps titles aligned elsewhere.
     @ViewBuilder
     private func disclosure(_ row: DevTree.Row, isWorkingSection: Bool) -> some View {
         if row.childCount > 0 {
             Button {
                 withAnimation(.snappy) {
                     if isWorkingSection {
-                        if expandedWorking.contains(row.id) { expandedWorking.remove(row.id) }
-                        else { expandedWorking.insert(row.id) }
+                        if expandedWorking.contains(row.id) { expandedWorking.remove(row.id) } else { expandedWorking.insert(row.id) }
                     } else {
-                        if expandedSessions.contains(row.id) { expandedSessions.remove(row.id) }
-                        else { expandedSessions.insert(row.id) }
+                        if expandedSessions.contains(row.id) { expandedSessions.remove(row.id) } else { expandedSessions.insert(row.id) }
                     }
                 }
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                     .rotationEffect(.degrees(row.collapsed ? 0 : 90))
-                    .frame(width: 12, height: 18)
-                    .contentShape(.rect)
+                    .frame(width: 12, height: 18).contentShape(.rect)
             }
             .buttonStyle(.plain)
             .help(row.collapsed ? "하위 세션 \(row.childCount)개 펼치기" : "하위 세션 접기")
@@ -418,35 +390,22 @@ struct AppSidebar: View {
         }
     }
 
-    /// Live state at a glance: pulsing green dot while working, orange hand when waiting, nothing when idle (saves width).
     @ViewBuilder
     private func statusIndicator(_ s: DevSession, rolledUpWorking: Bool) -> some View {
         let phase = s.phase()
         let effectiveWorking = rolledUpWorking && phase == .idle
         if effectiveWorking || phase != .idle {
             Group {
-                if effectiveWorking {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: 6))
-                        .foregroundStyle(.green)
+                if effectiveWorking || phase == .working {
+                    Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.green)
                         .symbolEffect(.pulse, options: .repeating)
                 } else {
                     switch phase {
-                    case .needsYou:
-                        Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
-                    case .working:
-                        Image(systemName: "circle.fill")
-                            .font(.system(size: 6))
-                            .foregroundStyle(.green)
-                            .symbolEffect(.pulse, options: .repeating)
-                    case .waitingOnWork:
-                        ProgressView().controlSize(.mini)
-                    case .rateLimited:
-                        Image(systemName: "hourglass").font(.caption2).foregroundStyle(.orange)
-                    case .failed:
-                        Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
-                    case .idle:
-                        EmptyView()
+                    case .needsYou: Image(systemName: "hand.raised.fill").font(.caption2).foregroundStyle(.orange)
+                    case .waitingOnWork: ProgressView().controlSize(.mini)
+                    case .rateLimited: Image(systemName: "hourglass").font(.caption2).foregroundStyle(.orange)
+                    case .failed: Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
+                    case .working, .idle: EmptyView()
                     }
                 }
             }
@@ -456,7 +415,7 @@ struct AppSidebar: View {
         }
     }
 
-    // MARK: Context Menus
+    // MARK: Context Menus & Archive Undo
 
     @ViewBuilder
     private func sectionMenu(_ s: AppSection) -> some View {
@@ -465,9 +424,7 @@ struct AppSidebar: View {
                 openWindow(id: "detached", value: s == .latte ? DetachedWindowTarget.room("") : .section(s.rawValue))
             }
         }
-        Button("링크 복사", systemImage: "link") {
-            Clipboard.copy("axstudio://\(s.rawValue)")
-        }
+        Button("링크 복사", systemImage: "link") { Clipboard.copy("axstudio://\(s.rawValue)") }
     }
 
     @ViewBuilder
@@ -480,69 +437,98 @@ struct AppSidebar: View {
         Button(dev.org.isPinned(s.id) ? "고정 해제" : "상단 고정", systemImage: dev.org.isPinned(s.id) ? "pin.slash" : "pin") {
             Task { await dev.pin(s.id, !dev.org.isPinned(s.id)) }
         }
-        Button("보관하기", systemImage: "archivebox") {
-            Task { await dev.archive([s.id], true) }
-        }
+        Button("보관하기", systemImage: "archivebox") { archiveSession(s) }
         Divider()
-        Button("링크 복사", systemImage: "link") {
-            Clipboard.copy(DetachedWindowTarget.devSession(s.id).deepLinkURL)
-        }
+        Button("링크 복사", systemImage: "link") { Clipboard.copy(DetachedWindowTarget.devSession(s.id).deepLinkURL) }
         if s.canStop {
             Button("멈추기", systemImage: "stop.fill") { Task { await dev.stop(s.id) } }
         }
         if s.deletable == true {
-            Button("지우기", systemImage: "trash", role: .destructive) {
-                pendingDeleteSession = s
-            }
+            Button("지우기", systemImage: "trash", role: .destructive) { pendingDeleteSession = s }
         }
     }
 
-    // MARK: Footer
+    private func archiveSession(_ s: DevSession) {
+        if router.devSession == s.id { router.devSession = nil }
+        let label = s.title.isEmpty ? "세션" : s.title
+        Task { await dev.archive([s.id], true) }
+        undoTask?.cancel()
+        archivedUndo = (s.id, label)
+        store.toast = "‘\(label)’ 보관됨"
+        undoTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            archivedUndo = nil
+        }
+    }
+
+    private func undoArchiveBar(_ undo: (id: String, title: String)) -> some View {
+        HStack(spacing: 6) {
+            Text("보관됨: \(undo.title)")
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button("되돌리기") {
+                undoTask?.cancel()
+                archivedUndo = nil
+                Task { await dev.archive([undo.id], false) }
+            }
+            .font(.caption2.weight(.semibold))
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.background.secondary)
+        .overlay(alignment: .top) { Divider().opacity(0.6) }
+    }
+
+    // MARK: Footer (Zero duplicate usage bar — single clean chrome row)
 
     private var footer: some View {
         let settingsSelected = router.section == .fleet
         return VStack(spacing: 0) {
-            Divider()
-            SidebarMiniUsageBar { router.openUsage(inScene: usageSceneId) }
-                .padding(.horizontal, 8).padding(.top, 5).padding(.bottom, 2)
+            Divider().opacity(0.6)
             HStack(spacing: 4) {
-                Button { router.openFleet(.connection) } label: {
+                Button {
+                    #if os(macOS)
+                    openSettings()
+                    #else
+                    router.openFleet(.connection)
+                    #endif
+                } label: {
                     HStack(spacing: 5) {
                         ConnectionBadge(size: 7)
                         Image(systemName: "gearshape")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(settingsSelected ? Color.accentColor : .secondary)
-                        Text("설정 · CLI")
+                        Text("설정")
                             .font(.caption.weight(settingsSelected ? .semibold : .medium))
                             .foregroundStyle(settingsSelected ? Color.accentColor : .secondary)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.9)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: StudioRadius.control, style: .continuous)
                             .fill(settingsSelected ? Color.accentColor.opacity(0.14) : Color.clear)
                     )
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .help("설정 열기 (⌘,) · \(store.connection.label)")
+                #else
                 .help("설정 · CLI · 연결 (\(AppSection.fleet.shortcutLabel)) · \(store.connection.label)")
-                .desktopHoverHighlight(cornerRadius: 7)
+                #endif
+                .desktopHoverHighlight(cornerRadius: StudioRadius.control)
 
                 Spacer(minLength: 4)
 
                 Button(action: openPairing) {
                     Image(systemName: "qrcode")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
-                        .contentShape(.rect)
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22).contentShape(.rect)
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help("iPhone 연결 (⇧⌘P)")
-                .accessibilityLabel("iPhone 연결")
+                .buttonStyle(.plain).fixedSize()
+                .help("iPhone 연결 (⇧⌘P)").accessibilityLabel("iPhone 연결")
                 .desktopHoverHighlight(cornerRadius: 6)
 
                 Button { router.showQuickOpen = true } label: {
@@ -554,28 +540,17 @@ struct AppSidebar: View {
                     .padding(.horizontal, 6).padding(.vertical, 3)
                     .background(Color.primary.opacity(0.07), in: .rect(cornerRadius: 6))
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .help("빠른 열기 (⌘K)")
-                .accessibilityLabel("빠른 열기")
+                .buttonStyle(.plain).fixedSize()
+                .help("빠른 열기 (⌘K)").accessibilityLabel("빠른 열기")
                 .desktopHoverHighlight(cornerRadius: 6)
             }
-            .padding(.horizontal, 10).padding(.top, 2).padding(.bottom, 8)
+            .padding(.horizontal, 10).padding(.vertical, 6)
         }
         .background(.bar)
     }
 
     private func openPairing() {
         if let open = openMacPairingSheet { open() } else { router.showPairing = true }
-    }
-
-    private func countBadge(_ n: Int, tint: Color) -> some View {
-        Text(n > 99 ? "99+" : "\(n)")
-            .font(.caption2.weight(.bold)).monospacedDigit()
-            .foregroundStyle(.white)
-            .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(Capsule().fill(tint))
-            .contentTransition(.numericText())
     }
 
     // MARK: Data
@@ -592,21 +567,14 @@ struct AppSidebar: View {
         }
     }
 
-    /// Root trees where the main session or any subsession is working, newest activity first.
-    private var workingTree: DevTree {
-        DevTree.workingTrees(in: visibleSessions)
-    }
+    private var workingTree: DevTree { DevTree.workingTrees(in: visibleSessions) }
 
-    /// All non-working root trees (pinned roots lifted to the top).
     private func nonWorkingTree(excluding workingIds: Set<String>) -> DevTree {
-        let remaining = visibleSessions.filter { !workingIds.contains($0.id) }
-        let tree = DevTree(remaining)
+        let tree = DevTree(visibleSessions.filter { !workingIds.contains($0.id) })
         let pinned = tree.roots.filter { dev.org.isPinned($0.id) }
         let rest = tree.roots.filter { !dev.org.isPinned($0.id) }
         return DevTree(roots: pinned + rest)
     }
 
-    private var inboxCount: Int {
-        dev.attentionCount + store.approvalCount
-    }
+    private var inboxCount: Int { dev.attentionCount + store.approvalCount }
 }

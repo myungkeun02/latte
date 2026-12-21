@@ -19,6 +19,8 @@ struct AnnotatablePatchView: View {
     @State private var editingAnnotationId: String?
     @State private var editDraft = ""
     @State private var latteQuestion: LatteQuestion?
+    @State private var softWrap = false
+    @State private var containerWidth: CGFloat = 0
 
     private var filePath: String { parsedFile.displayPath }
     private var fileAnnotations: [DiffAnnotation] {
@@ -36,6 +38,9 @@ struct AnnotatablePatchView: View {
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, w in
+            if w > 0, abs(w - containerWidth) > 1 { containerWidth = w }
+        }
         .latteAsk($latteQuestion)
     }
 
@@ -50,6 +55,17 @@ struct AnnotatablePatchView: View {
                 Pill(text: "코멘트 \(open.count)", symbol: "text.bubble", tint: .orange)
             }
             Spacer(minLength: 4)
+            Button {
+                withAnimation(.snappy) { softWrap.toggle() }
+            } label: {
+                Label("줄바꿈", systemImage: "text.word.spacing")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(softWrap ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+            }
+            .buttonStyle(.glass)
+            .controlSize(.mini)
+            .accessibilityLabel(softWrap ? "자동 줄바꿈 끄기" : "자동 줄바꿈 켜기")
+            .help("긴 코드 줄 자동 줄바꿈 토글")
             Button {
                 Haptics.tap()
                 latteQuestion = LatteQuestion(
@@ -119,31 +135,95 @@ struct AnnotatablePatchView: View {
             .padding(.vertical, 5)
             .background(Color.purple.opacity(0.08))
 
-            // Keep inline composer and comment cards pinned to the container width while only code text scrolls lazily.
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(hunk.lines) { line in
-                    let hasNote = line.displayLineNumber.map { n in
-                        line.side == .new ? notedNewLines.contains(n) : notedOldLines.contains(n)
-                    } ?? false
-                    diffLineRow(line, hunk: hunk, hasNote: hasNote)
-                    if let r = activeRange, anchorHunk == hunk.id, line.side == r.side, line.displayLineNumber == r.endLine {
-                        inlineComposer(range: r, hunk: hunk)
+            if softWrap {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(hunk.lines) { line in
+                        let hasNote = lineHasNote(line, notedNew: notedNewLines, notedOld: notedOldLines)
+                        diffLineRow(line, hunk: hunk, hasNote: hasNote, wrapped: true)
+                        inlineCards(after: line, hunk: hunk, notesByEnd: notesByEnd)
                     }
-                    if let n = line.displayLineNumber, let notes = notesByEnd["\(line.side.rawValue):\(n)"] {
-                        ForEach(notes) { note in
-                            inlineAnnotationCard(note)
+                }
+            } else {
+                // Hunk-level shared horizontal scroll: contiguous code lines scroll together with aligned line numbers,
+                // while inline composers and annotation cards stay pinned to the container width.
+                let segments = hunkSegments(hunk, notesByEnd: notesByEnd)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(segments) { seg in
+                        if !seg.lines.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(seg.lines) { line in
+                                        let hasNote = lineHasNote(line, notedNew: notedNewLines, notedOld: notedOldLines)
+                                        diffLineRow(line, hunk: hunk, hasNote: hasNote, wrapped: false)
+                                    }
+                                }
+                                .frame(minWidth: max(0, containerWidth), alignment: .leading)
+                            }
+                        }
+                        if let trailing = seg.trailingLine {
+                            inlineCards(after: trailing, hunk: hunk, notesByEnd: notesByEnd)
                         }
                     }
                 }
             }
         }
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private func diffLineRow(_ line: ParsedDiffLine, hunk: ParsedDiffHunk, hasNote: Bool) -> some View {
+    private struct HunkSegment: Identifiable {
+        var id: String
+        var lines: [ParsedDiffLine]
+        var trailingLine: ParsedDiffLine?
+    }
+
+    private func lineHasNote(_ line: ParsedDiffLine, notedNew: Set<Int>, notedOld: Set<Int>) -> Bool {
+        line.displayLineNumber.map { n in
+            line.side == .new ? notedNew.contains(n) : notedOld.contains(n)
+        } ?? false
+    }
+
+    private func hasTrailingInlineUI(after line: ParsedDiffLine, hunk: ParsedDiffHunk, notesByEnd: [String: [DiffAnnotation]]) -> Bool {
+        if let r = activeRange, anchorHunk == hunk.id, line.side == r.side, line.displayLineNumber == r.endLine {
+            return true
+        }
+        if let n = line.displayLineNumber, let notes = notesByEnd["\(line.side.rawValue):\(n)"], !notes.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private func hunkSegments(_ hunk: ParsedDiffHunk, notesByEnd: [String: [DiffAnnotation]]) -> [HunkSegment] {
+        var out: [HunkSegment] = []
+        var buf: [ParsedDiffLine] = []
+        for line in hunk.lines {
+            buf.append(line)
+            if hasTrailingInlineUI(after: line, hunk: hunk, notesByEnd: notesByEnd) {
+                out.append(HunkSegment(id: "s-\(line.id)", lines: buf, trailingLine: line))
+                buf = []
+            }
+        }
+        if !buf.isEmpty {
+            out.append(HunkSegment(id: "s-tail-\(buf[0].id)", lines: buf, trailingLine: nil))
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func inlineCards(after line: ParsedDiffLine, hunk: ParsedDiffHunk, notesByEnd: [String: [DiffAnnotation]]) -> some View {
+        if let r = activeRange, anchorHunk == hunk.id, line.side == r.side, line.displayLineNumber == r.endLine {
+            inlineComposer(range: r, hunk: hunk)
+        }
+        if let n = line.displayLineNumber, let notes = notesByEnd["\(line.side.rawValue):\(n)"] {
+            ForEach(notes) { note in
+                inlineAnnotationCard(note)
+            }
+        }
+    }
+
+    private func diffLineRow(_ line: ParsedDiffLine, hunk: ParsedDiffHunk, hasNote: Bool, wrapped: Bool) -> some View {
         let inRange = isLineSelected(line, hunkId: hunk.id)
-        return HStack(alignment: .center, spacing: 0) {
+        return HStack(alignment: wrapped ? .top : .center, spacing: 0) {
             if line.isCommentable, let num = line.displayLineNumber {
                 Button {
                     tapLine(num, side: line.side, hunk: hunk)
@@ -170,19 +250,31 @@ struct AnnotatablePatchView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("줄 \(num)에 인라인 코멘트 달기")
+                .help("클릭해 줄 \(num)에 인라인 코멘트 달기")
             } else {
                 Spacer().frame(width: 72)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            if wrapped {
                 Text(line.raw.isEmpty ? " " : line.raw)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(lineColor(line.kind))
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 3)
                     .padding(.trailing, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            } else {
+                Text(line.raw.isEmpty ? " " : line.raw)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(lineColor(line.kind))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.vertical, 3)
+                    .padding(.trailing, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(inRange ? Color.indigo.opacity(0.18) : lineBackground(line.kind))
     }
@@ -509,7 +601,7 @@ struct DiffAnnotationBatchBar: View {
                 }
             }
             .padding(10)
-            .card(cornerRadius: 14, tint: unsent.isEmpty ? .green : .indigo)
+            .card(cornerRadius: 12, tint: unsent.isEmpty ? .green : .indigo)
             .confirmationDialog("인라인 코멘트 모두 비우기", isPresented: $confirmClearAll, titleVisibility: .visible) {
                 Button("모두 삭제 (\(all.count)건)", role: .destructive) {
                     dev.clearAnnotations(for: sessionId)
@@ -625,7 +717,7 @@ struct GitLoopBar: View {
                     }
                 }
                 .padding(8)
-                .background((bannerError ? Color.orange : Color.green).opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                .background((bannerError ? Color.orange : Color.green).opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if let hf = hookFailure {
@@ -662,7 +754,7 @@ struct GitLoopBar: View {
                     }
                 }
                 .padding(8)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if expanded {
@@ -679,7 +771,7 @@ struct GitLoopBar: View {
             }
         }
         .padding(10)
-        .card(cornerRadius: 14)
+        .card(cornerRadius: 12)
         .confirmationDialog("안전 강제 푸시", isPresented: $confirmForcePush, titleVisibility: .visible) {
             Button("안전 강제 푸시 진행", role: .destructive) {
                 Task { await runPush(forceWithLease: true) }

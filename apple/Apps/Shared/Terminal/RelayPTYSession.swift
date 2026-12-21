@@ -19,7 +19,6 @@ enum RelayPTYState: Equatable, Sendable {
     case disconnected(String?)
     case exited(Int?)
 
-    /// True while the socket is opening or open (a fresh launch would replace a running shell).
     var isLive: Bool {
         switch self {
         case .connecting, .connected: true
@@ -58,11 +57,8 @@ enum RelayPTYState: Equatable, Sendable {
     }
 }
 
-/// What the daemon should open in the PTY.
 enum RelayPTYMode: String, CaseIterable, Identifiable, Sendable {
-    /// A login shell in the session's working folder.
     case shell
-    /// The same shell, then the session's CLI conversation resumed (`claude --resume …`, `codex resume …`).
     case resume
 
     var id: String { rawValue }
@@ -91,35 +87,33 @@ enum RelayPTYMode: String, CaseIterable, Identifiable, Sendable {
 
 // MARK: - Session
 
-/// One interactive terminal for a Dev session, streamed over a WebSocket from the local Mac daemon or the
-/// Cloud Relay. Raw PTY bytes in both directions; JSON text frames carry control messages
-/// (`{"type":"resize","cols":…,"rows":…}` out, `{"type":"exit","code":0}` / `{"type":"error","message":"…"}` in).
+/// Interactive PTY terminal streamed over WebSocket with 25s ping keepalive, send-error reconnect,
+/// and output/ready-gated resume command dispatch.
 @MainActor @Observable
 final class RelayPTYSession: Identifiable {
     let id = UUID()
     let sessionId: String
     private(set) var mode: RelayPTYMode
     private(set) var state: RelayPTYState = .idle
-    /// Window title set by the program running in the terminal (OSC 0/2).
     var title: String?
     private(set) var cols = 100
     private(set) var rows = 32
     private(set) var lastActivity = Date()
 
-    /// Scrollback replayed into a newly attached view (pane re-created, window moved) and bytes that arrived before any view.
     @ObservationIgnored private var history: [UInt8] = []
     private static let historyLimit = 384 * 1024
     @ObservationIgnored private weak var terminalView: SwiftTerm.TerminalView?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var urlSession: URLSession?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
+    @ObservationIgnored private var pingTask: Task<Void, Never>?
     @ObservationIgnored private var commandTask: Task<Void, Never>?
-    /// Bumped on every connect/disconnect so late callbacks from an old socket are ignored.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var client: APIClient?
     @ObservationIgnored private var cwd: String?
     @ObservationIgnored private var resumeCommand: String?
     @ObservationIgnored private var sentInitialCommand = false
+    @ObservationIgnored private var sawShellReadyOrOutput = false
 
     init(sessionId: String, mode: RelayPTYMode) {
         self.sessionId = sessionId
@@ -128,10 +122,6 @@ final class RelayPTYSession: Identifiable {
 
     // MARK: Connect
 
-    /// Opens `<ws|wss>://<base>/m/v1/app/dev/pty?session=…&mode=…&cols=…&rows=…` with the device token.
-    /// - Parameters:
-    ///   - cwd: the session's working folder (the daemon only accepts folders under the user's home or configured roots).
-    ///   - resumeCommand: typed into the shell once it is up when `mode == .resume`.
     func connect(client: APIClient, mode: RelayPTYMode? = nil, cwd: String? = nil, resumeCommand: String? = nil) {
         tearDownSocket()
         generation += 1
@@ -141,6 +131,7 @@ final class RelayPTYSession: Identifiable {
         if let cwd { self.cwd = cwd }
         if let resumeCommand { self.resumeCommand = resumeCommand }
         sentInitialCommand = false
+        sawShellReadyOrOutput = false
 
         guard let url = Self.socketURL(base: client.config.baseURL, sessionId: sessionId, mode: self.mode, cols: cols, rows: rows, cwd: self.cwd) else {
             state = .disconnected("주소를 만들지 못했어요")
@@ -154,15 +145,9 @@ final class RelayPTYSession: Identifiable {
         request.timeoutInterval = 20
 
         let delegate = RelayPTYSocketDelegate(
-            onOpen: { [weak self] in
-                Task { @MainActor in self?.didOpen(generation: gen) }
-            },
-            onClose: { [weak self] code, reason in
-                Task { @MainActor in self?.didClose(generation: gen, code: code, reason: reason) }
-            },
-            onFailure: { [weak self] status, message in
-                Task { @MainActor in self?.didFail(generation: gen, status: status, message: message) }
-            }
+            onOpen: { [weak self] in Task { @MainActor in self?.didOpen(generation: gen) } },
+            onClose: { [weak self] code, reason in Task { @MainActor in self?.didClose(generation: gen, code: code, reason: reason) } },
+            onFailure: { [weak self] status, message in Task { @MainActor in self?.didFail(generation: gen, status: status, message: message) } }
         )
         let configuration = URLSessionConfiguration.default
         configuration.waitsForConnectivity = false
@@ -177,7 +162,6 @@ final class RelayPTYSession: Identifiable {
         receiveLoop(task: task, generation: gen)
     }
 
-    /// Reconnects with the last client, folder and command (or another `mode`).
     func reconnect(client: APIClient? = nil, mode: RelayPTYMode? = nil) {
         guard let client = client ?? self.client else {
             state = .disconnected("서버에 연결되어 있지 않아요")
@@ -186,7 +170,6 @@ final class RelayPTYSession: Identifiable {
         connect(client: client, mode: mode)
     }
 
-    /// Closes the socket; the daemon ends the shell process.
     func disconnect() {
         let wasLive = state.isLive
         tearDownSocket()
@@ -196,6 +179,7 @@ final class RelayPTYSession: Identifiable {
 
     private func tearDownSocket() {
         receiveTask?.cancel(); receiveTask = nil
+        pingTask?.cancel(); pingTask = nil
         commandTask?.cancel(); commandTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
@@ -221,7 +205,25 @@ final class RelayPTYSession: Identifiable {
         return comps.url
     }
 
-    // MARK: Socket events
+    // MARK: Socket events & 25s ping keepalive
+
+    private func startPingLoop(task: URLSessionWebSocketTask, generation gen: Int) {
+        pingTask?.cancel()
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(25))
+                guard !Task.isCancelled, let self, self.generation == gen, self.state == .connected else { return }
+                let failed: Bool = await withCheckedContinuation { cont in
+                    task.sendPing { err in cont.resume(returning: err != nil) }
+                }
+                if failed {
+                    guard self.generation == gen else { return }
+                    self.didFail(generation: gen, status: nil, message: "응답 시간이 초과됐어요")
+                    return
+                }
+            }
+        }
+    }
 
     private func receiveLoop(task: URLSessionWebSocketTask, generation gen: Int) {
         receiveTask = Task { [weak self] in
@@ -235,7 +237,7 @@ final class RelayPTYSession: Identifiable {
                     return
                 }
                 guard let self, self.generation == gen else { return }
-                self.handle(message)
+                self.handle(message, generation: gen)
             }
         }
     }
@@ -245,14 +247,34 @@ final class RelayPTYSession: Identifiable {
         state = .connected
         lastActivity = .now
         sendResize()
-        guard mode == .resume, !sentInitialCommand, let command = resumeCommand, !command.isEmpty else { return }
-        sentInitialCommand = true
-        // Give the login shell a moment to print its prompt so the command lands on a clean line.
+        if let task = socket { startPingLoop(task: task, generation: gen) }
+        // Fallback timer: if a quiet login shell produces neither `ready` nor initial prompt within 1.8s, dispatch resumeCommand.
+        guard mode == .resume, !sentInitialCommand, let cmd = resumeCommand, !cmd.isEmpty else { return }
+        commandTask?.cancel()
         commandTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled, let self, self.generation == gen, self.state == .connected else { return }
-            self.sendInput(Data((command + "\r").utf8))
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled, let self, self.generation == gen else { return }
+            self.dispatchResumeCommandIfNeeded(generation: gen)
         }
+    }
+
+    private func notifyShellReadyOrOutput(generation gen: Int) {
+        guard !sawShellReadyOrOutput else { return }
+        sawShellReadyOrOutput = true
+        guard mode == .resume, !sentInitialCommand, let cmd = resumeCommand, !cmd.isEmpty else { return }
+        commandTask?.cancel()
+        commandTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self, self.generation == gen else { return }
+            self.dispatchResumeCommandIfNeeded(generation: gen)
+        }
+    }
+
+    private func dispatchResumeCommandIfNeeded(generation gen: Int) {
+        guard gen == generation, state == .connected, mode == .resume, !sentInitialCommand,
+              let command = resumeCommand, !command.isEmpty else { return }
+        sentInitialCommand = true
+        sendInput(Data((command + "\r").utf8))
     }
 
     private func didClose(generation gen: Int, code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
@@ -280,18 +302,11 @@ final class RelayPTYSession: Identifiable {
         tearDownSocket()
     }
 
-    /// Extracts an HTTP status code from a failed WebSocket upgrade handshake response or NSError metadata.
     nonisolated static func httpStatus(from task: URLSessionTask, error: Error?) -> Int? {
-        if let http = task.response as? HTTPURLResponse {
-            return http.statusCode
-        }
+        if let http = task.response as? HTTPURLResponse { return http.statusCode }
         if let nsError = error as NSError? {
-            if let resp = nsError.userInfo["NSHTTPURLResponse"] as? HTTPURLResponse {
-                return resp.statusCode
-            }
-            if let code = nsError.userInfo["HTTPStatusCode"] as? Int {
-                return code
-            }
+            if let resp = nsError.userInfo["NSHTTPURLResponse"] as? HTTPURLResponse { return resp.statusCode }
+            if let code = nsError.userInfo["HTTPStatusCode"] as? Int { return code }
         }
         return nil
     }
@@ -315,30 +330,31 @@ final class RelayPTYSession: Identifiable {
 
     static func failureMessage(status: Int?, message: String?) -> String {
         switch status {
-        case 401, 403: return "인증이 만료되었어요. 기기를 다시 페어링해 주세요."
-        case 404: return "이 서버는 터미널을 지원하지 않아요"
-        case 429: return "열린 터미널이 너무 많아요"
-        case 502, 503, 504: return "맥 데몬에 닿지 않아요."
-        default: return message?.isEmpty == false ? message! : "연결하지 못했어요"
+        case 401, 403: "인증이 만료되었어요. 기기를 다시 페어링해 주세요."
+        case 404: "이 서버는 터미널을 지원하지 않아요"
+        case 429: "열린 터미널이 너무 많아요"
+        case 502, 503, 504: "맥 데몬에 닿지 않아요."
+        default: message?.isEmpty == false ? message! : "연결하지 못했어요"
         }
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message) {
+    private func handle(_ message: URLSessionWebSocketTask.Message, generation gen: Int) {
         lastActivity = .now
         if state == .connecting { state = .connected }
         switch message {
         case .data(let data):
             append(Array(data))
+            if !data.isEmpty { notifyShellReadyOrOutput(generation: gen) }
         case .string(let text):
-            if text.hasPrefix("{"), text.utf8.count <= 4096, handleControl(text) { return }
+            if text.hasPrefix("{"), text.utf8.count <= 4096, handleControl(text, generation: gen) { return }
             append(Array(text.utf8))
+            if !text.isEmpty { notifyShellReadyOrOutput(generation: gen) }
         @unknown default:
             break
         }
     }
 
-    /// Returns true when `text` was a control message (and so must not be printed).
-    private func handleControl(_ text: String) -> Bool {
+    private func handleControl(_ text: String, generation gen: Int) -> Bool {
         guard let data = text.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = obj["type"] as? String else { return false }
@@ -355,7 +371,10 @@ final class RelayPTYSession: Identifiable {
             state = .disconnected(message)
             tearDownSocket()
             return true
-        case "pong", "ready", "hello":
+        case "ready":
+            notifyShellReadyOrOutput(generation: gen)
+            return true
+        case "pong", "hello":
             return true
         case "title":
             title = obj["title"] as? String
@@ -372,14 +391,12 @@ final class RelayPTYSession: Identifiable {
         history.append(contentsOf: bytes)
         if history.count > Self.historyLimit {
             var cut = history.count - Self.historyLimit
-            // Trim on a line boundary so a replay never starts mid escape sequence.
             if let nl = history[cut...].prefix(4096).firstIndex(of: 0x0A) { cut = nl + 1 }
             history.removeFirst(cut)
         }
         terminalView?.feed(byteArray: bytes[...])
     }
 
-    /// Binds a terminal view; a different view than before gets the scrollback replayed.
     func attach(_ view: SwiftTerm.TerminalView) {
         guard terminalView !== view else { return }
         terminalView = view
@@ -392,13 +409,19 @@ final class RelayPTYSession: Identifiable {
         if terminalView === view { terminalView = nil }
     }
 
-    // MARK: Input
+    // MARK: Input (with send-error auto-reconnect)
 
-    /// Keyboard, paste and control keys. Sent as binary frames so typed `{…}` text is never read as a control message.
     func sendInput(_ data: Data) {
         guard let socket, state.isLive, !data.isEmpty else { return }
+        let gen = generation
         lastActivity = .now
-        socket.send(.data(data)) { _ in }
+        socket.send(.data(data)) { [weak self] err in
+            guard err != nil else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.state.isLive else { return }
+                self.reconnect()
+            }
+        }
     }
 
     func sendText(_ text: String) { sendInput(Data(text.utf8)) }
@@ -413,17 +436,22 @@ final class RelayPTYSession: Identifiable {
 
     private func sendResize() {
         guard let socket, state == .connected else { return }
-        socket.send(.string(#"{"type":"resize","cols":\#(cols),"rows":\#(rows)}"#)) { _ in }
+        let gen = generation
+        socket.send(.string(#"{"type":"resize","cols":\#(cols),"rows":\#(rows)}"#)) { [weak self] err in
+            guard err != nil else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.state == .connected else { return }
+                self.reconnect()
+            }
+        }
     }
 
-    /// Clears the local scrollback (the remote shell is untouched).
     func clearScrollback() {
         history.removeAll()
         terminalView?.feed(text: "\u{1B}[2J\u{1B}[3J\u{1B}[H")
     }
 }
 
-/// Bridges `URLSessionWebSocketDelegate` callbacks (background queue) to the session.
 private final class RelayPTYSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     let onOpen: @Sendable () -> Void
     let onClose: @Sendable (URLSessionWebSocketTask.CloseCode, Data?) -> Void
@@ -434,19 +462,11 @@ private final class RelayPTYSocketDelegate: NSObject, URLSessionWebSocketDelegat
         onClose: @escaping @Sendable (URLSessionWebSocketTask.CloseCode, Data?) -> Void,
         onFailure: @escaping @Sendable (Int?, String?) -> Void
     ) {
-        self.onOpen = onOpen
-        self.onClose = onClose
-        self.onFailure = onFailure
+        self.onOpen = onOpen; self.onClose = onClose; self.onFailure = onFailure
     }
 
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        onOpen()
-    }
-
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        onClose(closeCode, reason)
-    }
-
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) { onOpen() }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) { onClose(closeCode, reason) }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
         if (error as? URLError)?.code == .cancelled { return }
@@ -460,19 +480,18 @@ private final class RelayPTYSocketDelegate: NSObject, URLSessionWebSocketDelegat
 
 // MARK: - Store
 
-/// Keeps up to six live terminals keyed by Dev session id, so switching panes or sessions never drops a shell.
 @MainActor @Observable
 final class RelayPTYStore {
     static let shared = RelayPTYStore()
     static let maxSessions = 6
 
     private(set) var sessions: [String: RelayPTYSession] = [:]
-    /// Least recently used first.
     @ObservationIgnored private var order: [String] = []
+
+    var liveCount: Int { sessions.values.filter { $0.state.isLive }.count }
 
     func session(for sessionId: String) -> RelayPTYSession? { sessions[sessionId] }
 
-    /// Returns the terminal for `sessionId`, connecting it if needed. `forceNew` closes a running shell and opens a fresh one.
     @discardableResult
     func connect(
         sessionId: String,
@@ -514,7 +533,6 @@ final class RelayPTYStore {
 
     private func evictIfNeeded(keeping keep: String) {
         while sessions.count > Self.maxSessions {
-            // Prefer dropping a terminal that is no longer live, then the least recently used.
             let candidates = order.filter { $0 != keep }
             guard let victim = candidates.first(where: { sessions[$0]?.state.isLive == false }) ?? candidates.first else { return }
             close(sessionId: victim)
@@ -522,18 +540,37 @@ final class RelayPTYStore {
     }
 }
 
-// MARK: - Terminal view
+// MARK: - Terminal theme & persistent font zoom (10...22pt)
 
 enum RelayTerminalTheme {
-    static let fontSize: CGFloat = 12.5
+    static let fontSizeKey = "ax.terminal.fontSize"
+    static let defaultFontSize: Double = 12.5
+    static let minFontSize: Double = 10
+    static let maxFontSize: Double = 22
+
+    static var fontSize: CGFloat { CGFloat(clampedFontSize(UserDefaults.standard.object(forKey: fontSizeKey) as? Double ?? defaultFontSize)) }
+
+    static func clampedFontSize(_ raw: Double) -> Double {
+        min(maxFontSize, max(minFontSize, raw))
+    }
+
+    static func setFontSize(_ raw: Double) {
+        UserDefaults.standard.set(clampedFontSize(raw), forKey: fontSizeKey)
+    }
+
+    static func zoomIn() { setFontSize(Double(fontSize) + 1.5) }
+    static func zoomOut() { setFontSize(Double(fontSize) - 1.5) }
+    static func resetZoom() { setFontSize(defaultFontSize) }
 
     #if os(macOS)
-    static var font: NSFont { NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) }
+    static func font(size: CGFloat = fontSize) -> NSFont { NSFont.monospacedSystemFont(ofSize: size, weight: .regular) }
+    static var font: NSFont { font(size: fontSize) }
     static let background = NSColor(srgbRed: 0.055, green: 0.066, blue: 0.086, alpha: 1)
     static let foreground = NSColor(srgbRed: 0.84, green: 0.87, blue: 0.92, alpha: 1)
     static let caret = NSColor(srgbRed: 0.42, green: 0.72, blue: 1.0, alpha: 1)
     #else
-    static var font: UIFont { UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) }
+    static func font(size: CGFloat = fontSize) -> UIFont { UIFont.monospacedSystemFont(ofSize: size, weight: .regular) }
+    static var font: UIFont { font(size: fontSize) }
     static let background = UIColor(red: 0.055, green: 0.066, blue: 0.086, alpha: 1)
     static let foreground = UIColor(red: 0.84, green: 0.87, blue: 0.92, alpha: 1)
     static let caret = UIColor(red: 0.42, green: 0.72, blue: 1.0, alpha: 1)
@@ -541,7 +578,6 @@ enum RelayTerminalTheme {
 
     static let swiftUIBackground = SwiftUI.Color(red: 0.055, green: 0.066, blue: 0.086)
 
-    /// 16 ANSI colors tuned for a dark background (normal, then bright).
     static let ansi: [SwiftTerm.Color] = {
         let hex: [UInt32] = [
             0x1C2128, 0xF07178, 0x8BD49C, 0xE6C384, 0x6CB6FF, 0xC69CF5, 0x5FD7D7, 0xC9D1D9,
@@ -562,11 +598,14 @@ enum RelayTerminalTheme {
     }
 }
 
-/// Delegate shared by the AppKit and UIKit representables: forwards keystrokes and size changes to the session.
 final class RelayTerminalCoordinator: NSObject, TerminalViewDelegate {
     var session: RelayPTYSession
+    var appliedFontSize: Double = RelayTerminalTheme.defaultFontSize
 
-    init(session: RelayPTYSession) { self.session = session }
+    init(session: RelayPTYSession, fontSize: Double) {
+        self.session = session
+        self.appliedFontSize = fontSize
+    }
 
     func send(source: SwiftTerm.TerminalView, data: ArraySlice<UInt8>) {
         let bytes = Data(data)
@@ -582,7 +621,6 @@ final class RelayTerminalCoordinator: NSObject, TerminalViewDelegate {
     }
 
     func hostCurrentDirectoryUpdate(source: SwiftTerm.TerminalView, directory: String?) {}
-
     func scrolled(source: SwiftTerm.TerminalView, position: Double) {}
 
     func requestOpenLink(source: SwiftTerm.TerminalView, link: String, params: [String: String]) {
@@ -597,6 +635,8 @@ final class RelayTerminalCoordinator: NSObject, TerminalViewDelegate {
     func bell(source: SwiftTerm.TerminalView) {
         #if os(macOS)
         NSSound.beep()
+        #else
+        MainActor.assumeIsolated { Haptics.tap() }
         #endif
     }
 
@@ -606,19 +646,21 @@ final class RelayTerminalCoordinator: NSObject, TerminalViewDelegate {
     }
 
     func iTermContent(source: SwiftTerm.TerminalView, content: ArraySlice<UInt8>) {}
-
     func rangeChanged(source: SwiftTerm.TerminalView, startY: Int, endY: Int) {}
 }
 
 #if os(macOS)
-/// SwiftTerm terminal bound to a `RelayPTYSession` (dark developer theme, monospaced system font).
 struct RelayTerminalView: NSViewRepresentable {
     let session: RelayPTYSession
+    @AppStorage(RelayTerminalTheme.fontSizeKey) private var storedFontSize = RelayTerminalTheme.defaultFontSize
 
-    func makeCoordinator() -> RelayTerminalCoordinator { RelayTerminalCoordinator(session: session) }
+    func makeCoordinator() -> RelayTerminalCoordinator {
+        RelayTerminalCoordinator(session: session, fontSize: RelayTerminalTheme.clampedFontSize(storedFontSize))
+    }
 
     func makeNSView(context: Context) -> SwiftTerm.TerminalView {
-        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), font: RelayTerminalTheme.font)
+        let size = RelayTerminalTheme.clampedFontSize(storedFontSize)
+        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 640, height: 400), font: RelayTerminalTheme.font(size: CGFloat(size)))
         RelayTerminalTheme.apply(to: view)
         view.terminalDelegate = context.coordinator
         session.attach(view)
@@ -627,9 +669,16 @@ struct RelayTerminalView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: SwiftTerm.TerminalView, context: Context) {
+        let size = RelayTerminalTheme.clampedFontSize(storedFontSize)
+        if abs(context.coordinator.appliedFontSize - size) > 0.01 {
+            context.coordinator.appliedFontSize = size
+            view.font = RelayTerminalTheme.font(size: CGFloat(size))
+        }
         guard context.coordinator.session !== session else { return }
         context.coordinator.session.detach(view)
         context.coordinator.session = session
+        // Clear previous session's terminal buffer before attaching & replaying the new session.
+        view.feed(text: "\u{1B}c\u{1B}[3J")
         session.attach(view)
     }
 
@@ -639,14 +688,17 @@ struct RelayTerminalView: NSViewRepresentable {
     }
 }
 #else
-/// SwiftTerm terminal bound to a `RelayPTYSession` (dark developer theme, monospaced system font, keyboard accessory bar).
 struct RelayTerminalView: UIViewRepresentable {
     let session: RelayPTYSession
+    @AppStorage(RelayTerminalTheme.fontSizeKey) private var storedFontSize = RelayTerminalTheme.defaultFontSize
 
-    func makeCoordinator() -> RelayTerminalCoordinator { RelayTerminalCoordinator(session: session) }
+    func makeCoordinator() -> RelayTerminalCoordinator {
+        RelayTerminalCoordinator(session: session, fontSize: RelayTerminalTheme.clampedFontSize(storedFontSize))
+    }
 
     func makeUIView(context: Context) -> SwiftTerm.TerminalView {
-        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 400), font: RelayTerminalTheme.font)
+        let size = RelayTerminalTheme.clampedFontSize(storedFontSize)
+        let view = SwiftTerm.TerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 400), font: RelayTerminalTheme.font(size: CGFloat(size)))
         RelayTerminalTheme.apply(to: view)
         view.terminalDelegate = context.coordinator
         session.attach(view)
@@ -654,9 +706,15 @@ struct RelayTerminalView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: SwiftTerm.TerminalView, context: Context) {
+        let size = RelayTerminalTheme.clampedFontSize(storedFontSize)
+        if abs(context.coordinator.appliedFontSize - size) > 0.01 {
+            context.coordinator.appliedFontSize = size
+            view.font = RelayTerminalTheme.font(size: CGFloat(size))
+        }
         guard context.coordinator.session !== session else { return }
         context.coordinator.session.detach(view)
         context.coordinator.session = session
+        view.feed(text: "\u{1B}c\u{1B}[3J")
         session.attach(view)
     }
 
@@ -669,7 +727,6 @@ struct RelayTerminalView: UIViewRepresentable {
 
 // MARK: - Status pill
 
-/// Compact Liquid Glass capsule showing the terminal's connection state.
 struct RelayPTYStatusPill: View {
     var state: RelayPTYState
     var mode: RelayPTYMode? = nil
@@ -677,23 +734,19 @@ struct RelayPTYStatusPill: View {
     var body: some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(state.tint)
-                .frame(width: 6, height: 6)
+                .fill(state.tint).frame(width: 6, height: 6)
                 .overlay {
                     if state == .connecting {
                         Circle().stroke(state.tint.opacity(0.5), lineWidth: 1.5).scaleEffect(1.9)
                     }
                 }
-            Text(state.label)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            Text(state.label).lineLimit(1).truncationMode(.tail)
             if let mode, state.isLive {
                 Text("· \(mode.title)").foregroundStyle(.secondary).lineLimit(1)
             }
         }
         .font(.caption2.weight(.semibold))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 8).padding(.vertical, 4)
         .glassEffect(.regular.tint(state.tint.opacity(0.12)), in: .capsule)
         .animation(.snappy, value: state)
         .accessibilityElement(children: .combine)

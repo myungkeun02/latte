@@ -141,7 +141,7 @@ struct DevFanoutCompareView: View {
                             .buttonStyle(.glass).controlSize(.mini).disabled(busy)
                     }
                     .padding(8)
-                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 if let feedback {
@@ -152,7 +152,7 @@ struct DevFanoutCompareView: View {
                         Spacer()
                     }
                     .padding(8)
-                    .background((feedbackError ? Color.orange : Color.green).opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                    .background((feedbackError ? Color.orange : Color.green).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -315,7 +315,7 @@ struct DevFanoutCompareView: View {
         }
         .padding(10)
         .frame(minWidth: 230, alignment: .leading)
-        .card(cornerRadius: 14, tint: isSelected ? .accentColor : nil)
+        .card(cornerRadius: 12, tint: isSelected ? .accentColor : nil)
         .onTapGesture {
             if !item.variant.sessionId.isEmpty && item.variant.status != "discarded" {
                 // Header card tap switches viewer focus without silently changing the adopt/apply target.
@@ -435,12 +435,12 @@ struct DevFanoutCompareView: View {
                 .textSelection(.enabled)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(picked ? Color.indigo : Color.clear, lineWidth: 1.5)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     @ViewBuilder
@@ -601,113 +601,45 @@ struct DevFanoutCompareView: View {
             HStack(spacing: 6) {
                 if hasValidWinner {
                     Text(pickedHunkKeys.isEmpty ? (isAlreadyAdopted ? "채택된 구현" : "채택할 구현") : "적용 대상")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1).fixedSize()
                     Picker("채택할 구현", selection: $winnerTarget) {
-                        ForEach(activeVariants) { v in
-                            Text(modelLabel(v.variant.model)).lineLimit(1).tag(v.variant.sessionId)
-                        }
+                        ForEach(activeVariants) { Text(modelLabel($0.variant.model)).lineLimit(1).tag($0.variant.sessionId) }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .labelsHidden().pickerStyle(.menu).controlSize(.small).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
                 Spacer(minLength: 4)
-                if othersCount > 0 {
-                    Toggle("나머지 삭제", isOn: $discardOthers)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
+                if othersCount > 0 { Toggle("나머지 삭제", isOn: $discardOthers).font(.caption).lineLimit(1).fixedSize() }
             }
             HStack(spacing: 8) {
-                if !pickedHunkKeys.isEmpty {
-                    Button("블록 적용 (\(pickedHunkKeys.count))", systemImage: "scissors") {
-                        if discardOthers && othersCount > 0 { confirmCherryPickWithDiscard = true }
-                        else { Task { await applyCherryPick(cmp) } }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .tint(.indigo)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(busy || !hasValidWinner)
-                }
-                Spacer(minLength: 4)
-                if isAlreadyAdopted {
-                    Button("기본 브랜치 병합", systemImage: "arrow.triangle.merge") {
-                        allowProtectedMerge = false
-                        confirmMerge = true
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(busy || !hasValidWinner)
-                } else if !pickedHunkKeys.isEmpty {
-                    Button(winnerName.isEmpty ? "이 구현 채택" : "\(winnerName) 채택", systemImage: "checkmark.seal.fill") {
-                        if discardOthers && othersCount > 0 { confirmPickWithDiscard = true }
-                        else { Task { await pickWinner(mode: "keep") } }
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .disabled(busy || !hasValidWinner)
-                } else {
-                    Button(winnerName.isEmpty ? "이 구현 채택" : "\(winnerName) 채택", systemImage: "checkmark.seal.fill") {
-                        if discardOthers && othersCount > 0 { confirmPickWithDiscard = true }
-                        else { Task { await pickWinner(mode: "keep") } }
-                    }
-                    .buttonStyle(.glassProminent)
-                    .controlSize(.small)
-                    .lineLimit(1)
-                    .disabled(busy || !hasValidWinner)
-                }
+                actionButtons(cmp, hasValidWinner: hasValidWinner, othersCount: othersCount, isAlreadyAdopted: isAlreadyAdopted, compact: true, winnerName: winnerName)
             }
         }
     }
 
     @ViewBuilder
-    private func actionButtons(_ cmp: DevFanoutCompare, hasValidWinner: Bool, othersCount: Int, isAlreadyAdopted: Bool) -> some View {
+    private func actionButtons(_ cmp: DevFanoutCompare, hasValidWinner: Bool, othersCount: Int, isAlreadyAdopted: Bool, compact: Bool = false, winnerName: String = "") -> some View {
         if !pickedHunkKeys.isEmpty {
-            Button("선택한 변경 블록 적용 (\(pickedHunkKeys.count))", systemImage: "scissors") {
+            Button(compact ? "블록 적용 (\(pickedHunkKeys.count))" : "선택한 변경 블록 적용 (\(pickedHunkKeys.count))", systemImage: "scissors") {
                 if discardOthers && othersCount > 0 { confirmCherryPickWithDiscard = true }
                 else { Task { await applyCherryPick(cmp) } }
             }
-            .buttonStyle(.glassProminent)
-            .tint(.indigo)
-            .controlSize(.small)
-            .lineLimit(1)
-            .fixedSize()
-            .disabled(busy || !hasValidWinner)
+            .buttonStyle(.glassProminent).tint(.indigo).controlSize(.small).lineLimit(1).fixedSize().disabled(busy || !hasValidWinner)
         }
+        if compact { Spacer(minLength: 4) }
         if isAlreadyAdopted {
-            Pill(text: "채택됨", symbol: "checkmark.seal.fill", tint: .green)
-                .fixedSize()
-
-            Button("기본 브랜치에 병합", systemImage: "arrow.triangle.merge") {
-                allowProtectedMerge = false
-                confirmMerge = true
+            if !compact { Pill(text: "채택됨", symbol: "checkmark.seal.fill", tint: .green).fixedSize() }
+            Button(compact ? "기본 브랜치 병합" : "기본 브랜치에 병합", systemImage: "arrow.triangle.merge") {
+                allowProtectedMerge = false; confirmMerge = true
             }
-            .buttonStyle(.glassProminent)
-            .controlSize(.small)
-            .lineLimit(1)
-            .fixedSize()
-            .disabled(busy || !hasValidWinner)
+            .buttonStyle(.glassProminent).controlSize(.small).lineLimit(1).fixedSize().disabled(busy || !hasValidWinner)
         } else {
-            Button("이 구현 채택", systemImage: "checkmark.seal.fill") {
+            let title = (compact && !winnerName.isEmpty) ? "\(winnerName) 채택" : "이 구현 채택"
+            let pickButton = Button(title, systemImage: "checkmark.seal.fill") {
                 if discardOthers && othersCount > 0 { confirmPickWithDiscard = true }
                 else { Task { await pickWinner(mode: "keep") } }
             }
-            .buttonStyle(.glassProminent)
-            .controlSize(.small)
-            .lineLimit(1)
-            .fixedSize()
-            .disabled(busy || !hasValidWinner)
+            .controlSize(.small).lineLimit(1).fixedSize(horizontal: !compact, vertical: false).disabled(busy || !hasValidWinner)
+            if compact && !pickedHunkKeys.isEmpty { pickButton.buttonStyle(.glass) } else { pickButton.buttonStyle(.glassProminent) }
         }
     }
 

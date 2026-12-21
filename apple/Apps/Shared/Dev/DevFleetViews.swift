@@ -183,6 +183,7 @@ struct DevAttentionRow: View {
                     }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                     .accessibilityLabel("미루기 또는 숨기기")
+                    .help("미루기 또는 숨기기")
                 }
             }
             .padding(.leading, 38)
@@ -191,133 +192,67 @@ struct DevAttentionRow: View {
         .padding(.vertical, 4)
     }
 
+    private func runBusyAction(haptic: Bool = true, reloadAttention: Bool = true, _ work: @escaping () async -> Void) {
+        if haptic { Haptics.tap() }
+        Task {
+            busy = true; defer { busy = false }
+            await work()
+            if reloadAttention { await dev.loadAttention(host: dev.hostFilter) }
+        }
+    }
+
     @ViewBuilder private func quickActions(session: DevSession?) -> some View {
         switch item.kind {
         case .permission:
             if let ref = item.refId {
-                Button("허용") {
-                    Haptics.tap()
-                    Task {
-                        busy = true
-                        await dev.answer(item.sessionId, permission: DevPermission(id: ref, tool: "tool", title: item.detail), decision: "allow")
-                        await dev.loadAttention(host: dev.hostFilter)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glassProminent).tint(.orange).controlSize(.small)
-                Button("세션 동안 허용") {
-                    Haptics.tap()
-                    Task {
-                        busy = true
-                        await dev.answer(item.sessionId, permission: DevPermission(id: ref, tool: "tool", title: item.detail), decision: "allow_session")
-                        await dev.loadAttention(host: dev.hostFilter)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glass).controlSize(.small)
-                .help("이 세션이 끝날 때까지 같은 도구를 다시 묻지 않아요")
-                Button("거절", role: .destructive) {
-                    Task {
-                        busy = true
-                        await dev.answer(item.sessionId, permission: DevPermission(id: ref, tool: "tool", title: item.detail), decision: "deny")
-                        await dev.loadAttention(host: dev.hostFilter)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glass).controlSize(.small)
+                let perm = DevPermission(id: ref, tool: "tool", title: item.detail)
+                Button("허용") { runBusyAction { await dev.answer(item.sessionId, permission: perm, decision: "allow") } }
+                    .buttonStyle(.glassProminent).tint(.orange).controlSize(.small)
+                Button("세션 동안 허용") { runBusyAction { await dev.answer(item.sessionId, permission: perm, decision: "allow_session") } }
+                    .buttonStyle(.glass).controlSize(.small).help("이 세션이 끝날 때까지 같은 도구를 다시 묻지 않아요")
+                Button("거절", role: .destructive) { runBusyAction(haptic: false) { await dev.answer(item.sessionId, permission: perm, decision: "deny") } }
+                    .buttonStyle(.glass).controlSize(.small)
             }
         case .proposal:
             if let ref = item.refId {
-                Button("만들기") {
-                    Haptics.tap()
-                    Task {
-                        busy = true
-                        await dev.answer(item.sessionId, proposalId: ref, create: true)
-                        await dev.loadAttention(host: dev.hostFilter)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glassProminent).controlSize(.small)
-                Button("만들지 않기") {
-                    Task {
-                        busy = true
-                        await dev.answer(item.sessionId, proposalId: ref, create: false)
-                        await dev.loadAttention(host: dev.hostFilter)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glass).controlSize(.small)
+                Button("만들기") { runBusyAction { await dev.answer(item.sessionId, proposalId: ref, create: true) } }
+                    .buttonStyle(.glassProminent).controlSize(.small)
+                Button("만들지 않기") { runBusyAction(haptic: false) { await dev.answer(item.sessionId, proposalId: ref, create: false) } }
+                    .buttonStyle(.glass).controlSize(.small)
             }
         case .interrupted:
-            Button("이어서 재개", systemImage: "play.fill") {
-                Haptics.tap()
-                Task {
-                    busy = true
-                    await dev.resume(item.sessionId)
-                    busy = false
-                }
-            }
-            .buttonStyle(.glassProminent).tint(.blue).controlSize(.small)
+            Button("이어서 재개", systemImage: "play.fill") { runBusyAction(reloadAttention: false) { await dev.resume(item.sessionId) } }
+                .buttonStyle(.glassProminent).tint(.blue).controlSize(.small)
         case .usageLimit:
             if let fallback = session?.usageLimit?.fallbackModel {
                 Button("대체 모델로 전환", systemImage: "arrow.triangle.swap") {
-                    Haptics.tap()
-                    Task {
-                        busy = true
-                        await dev.continueWithFallback(item.sessionId, model: fallback)
-                        router.openDev(item.sessionId)
-                        busy = false
-                    }
-                }
-                .buttonStyle(.glassProminent).tint(.indigo).controlSize(.small)
+                    runBusyAction(reloadAttention: false) { await dev.continueWithFallback(item.sessionId, model: fallback); router.openDev(item.sessionId) }
+                }.buttonStyle(.glassProminent).tint(.indigo).controlSize(.small)
             } else {
-                Button("열기") { router.openDev(item.sessionId) }
-                    .buttonStyle(.glass).controlSize(.small)
+                Button("열기") { router.openDev(item.sessionId) }.buttonStyle(.glass).controlSize(.small)
             }
         case .ownerAsk:
-            Button { router.openDev(item.sessionId) } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "text.bubble.fill")
-                    Text("답변하기")
-                }
-            }
-            .buttonStyle(.glassProminent).tint(.teal).controlSize(.small)
+            Button { router.openDev(item.sessionId) } label: { Label("답변하기", systemImage: "text.bubble.fill") }
+                .buttonStyle(.glassProminent).tint(.teal).controlSize(.small)
         case .botTrigger:
             if let ref = item.refId, store.capabilities.can("bots", "answerTrigger") {
                 Button("작업 시작 승인") {
-                    Haptics.tap()
-                    Task {
-                        busy = true
-                        defer { busy = false }
+                    runBusyAction(reloadAttention: false) {
                         let out = await answerTriggerProposal(id: ref, decision: "approve")
                         if out.ok, let sid = out.sessionId, !sid.isEmpty { router.openDev(sid) }
                     }
-                }
-                .buttonStyle(.glassProminent).tint(.indigo).controlSize(.small)
-                .disabled(busy)
+                }.buttonStyle(.glassProminent).tint(.indigo).controlSize(.small).disabled(busy)
                 Button("거절", role: .destructive) {
-                    Task {
-                        busy = true
-                        defer { busy = false }
-                        _ = await answerTriggerProposal(id: ref, decision: "deny")
-                    }
-                }
-                .buttonStyle(.glass).controlSize(.small)
-                .disabled(busy)
+                    runBusyAction(haptic: false, reloadAttention: false) { _ = await answerTriggerProposal(id: ref, decision: "deny") }
+                }.buttonStyle(.glass).controlSize(.small).disabled(busy)
             } else {
-                Label("승인 권한이 필요해요", systemImage: "lock.fill")
-                    .font(.caption2).foregroundStyle(.secondary)
+                Label("승인 권한이 필요해요", systemImage: "lock.fill").font(.caption2).foregroundStyle(.secondary)
             }
         case .mergeApproval, .botWork, .collabBlocked:
-            if let pr = item.prUrl, let u = URL(string: pr) {
-                Button("PR 보기", systemImage: "safari") { openURL(u) }
-                    .buttonStyle(.glass).controlSize(.small)
-            }
-            Button("세션 열기") { router.openDev(item.sessionId) }
-                .buttonStyle(.glassProminent).controlSize(.small)
+            if let pr = item.prUrl, let u = URL(string: pr) { Button("PR 보기", systemImage: "safari") { openURL(u) }.buttonStyle(.glass).controlSize(.small) }
+            Button("세션 열기") { router.openDev(item.sessionId) }.buttonStyle(.glassProminent).controlSize(.small)
         default:
-            Button("열기") { router.openDev(item.sessionId) }
-                .buttonStyle(.glass).controlSize(.small)
+            Button("열기") { router.openDev(item.sessionId) }.buttonStyle(.glass).controlSize(.small)
         }
     }
 
@@ -479,6 +414,8 @@ struct DevOrchestrationCard: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(expanded ? "작업 목록 접기" : "작업 목록 펼치기")
+                    .help(expanded ? "작업 목록 접기" : "작업 목록 펼치기")
                 }
             }
 
@@ -557,7 +494,7 @@ struct DevOrchestrationCard: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 Text(task.title.isEmpty ? (task.id.isEmpty ? "작업" : task.id) : task.title)
                     .font(.caption.weight(.semibold))
@@ -617,7 +554,7 @@ struct DevOrchestrationCard: View {
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contentShape(.rect)
 
         if let sid = workerSid {
@@ -651,7 +588,7 @@ struct DevOrchestrationCard: View {
                 }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -786,7 +723,7 @@ struct DevUsageLimitBanner: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .glassEffect(.regular.tint(.orange.opacity(0.16)), in: .rect(cornerRadius: 18))
+            .glassEffect(.regular.tint(.orange.opacity(0.16)), in: .rect(cornerRadius: 16))
         }
     }
 }
@@ -821,7 +758,7 @@ struct DevResumableBanner: View {
             .disabled(busy)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .glassEffect(.regular.tint(.blue.opacity(0.14)), in: .rect(cornerRadius: 18))
+        .glassEffect(.regular.tint(.blue.opacity(0.14)), in: .rect(cornerRadius: 16))
     }
 }
 
@@ -833,6 +770,7 @@ struct WorktreePruneSheet: View {
     @State private var host = "server"
     @State private var repoPath = ""
     @State private var force = false
+    @State private var confirmForcePrune = false
     @State private var running = false
     @State private var result: DevPruneWorktreesResult?
     @State private var error: String?
@@ -917,12 +855,24 @@ struct WorktreePruneSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
-                        Task { await runPrune() }
+                        if force {
+                            confirmForcePrune = true
+                        } else {
+                            Task { await runPrune() }
+                        }
                     } label: {
                         if running { ProgressView().controlSize(.small) } else { Text("정리 실행") }
                     }
                     .disabled(repoPath.isEmpty || running)
                 }
+            }
+            .confirmationDialog("강제 워크트리 정리", isPresented: $confirmForcePrune, titleVisibility: .visible) {
+                Button("강제 정리 실행", role: .destructive) {
+                    Task { await runPrune() }
+                }
+                Button("취소", role: .cancel) {}
+            } message: {
+                Text("커밋되지 않은 변경이나 푸시되지 않은 커밋이 남아 있는 고아 워크트리도 영구적으로 삭제해요. 되돌릴 수 없어요.")
             }
             .onAppear {
                 if let online = dev.hosts.first(where: \.online) { host = online.id }

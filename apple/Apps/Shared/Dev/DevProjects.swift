@@ -121,6 +121,11 @@ struct DevProjectEditorSheet: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if hostRepos.count > 12 {
+                        Label("외 \(hostRepos.count - 12)개 더 있어요 — 검색으로 찾기", systemImage: "magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if repos.count > 1 {
                         Picker("기본 레포", selection: $primaryRepo) {
                             ForEach(repos, id: \.self) { Text(($0 as NSString).lastPathComponent).tag($0) }
@@ -154,6 +159,13 @@ struct DevProjectEditorSheet: View {
                     TextField("테스트 명령 (선택, 예: pnpm test)", text: $testCommand).font(.callout.monospaced())
                     TextField("지휘 AI에게 줄 메모 (선택)", text: $notes, axis: .vertical).lineLimit(2...6)
                 }
+                if let reason = saveDisabledReason, !busy {
+                    Section {
+                        Label(reason, systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if let errorText {
                     Section { Label(errorText, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
                 }
@@ -171,7 +183,7 @@ struct DevProjectEditorSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("저장") { Task { await save() } }
-                        .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty || repos.isEmpty || ui.isEmpty || backend.isEmpty)
+                        .disabled(busy || saveDisabledReason != nil)
                 }
             }
             .confirmationDialog("‘\(existing?.name ?? "")’ 프로젝트를 삭제할까요?", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -229,18 +241,32 @@ struct DevProjectEditorSheet: View {
         }
     }
 
+    private var saveDisabledReason: String? {
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { return "프로젝트 이름을 입력해 주세요." }
+        if repos.isEmpty { return "레포를 1개 이상 선택해 주세요." }
+        if ui.isEmpty { return "화면 개발 AI를 1개 이상 선택해 주세요." }
+        if backend.isEmpty { return "백엔드 개발 AI를 1개 이상 선택해 주세요." }
+        return nil
+    }
+
     private func load() {
+        let ids = Set(dev.models.map(\.id))
+        let firstModel = dev.models.first?.id
+        let fallbackSecond = dev.models.dropFirst().first?.id ?? firstModel
         if let p = existing {
             name = p.name; host = p.host; repos = p.repos; primaryRepo = p.primaryRepo
             coordinator = p.roles.coordinator; ui = p.roles.ui; backend = p.roles.backend; review = p.roles.review
             orchestration = p.orchestration; worktree = p.worktree; testCommand = p.testCommand ?? ""; notes = p.notes ?? ""
+            if !ids.contains(coordinator), let c = dev.models.first(where: DevProjectRules.canCoordinate) { coordinator = c.id }
         } else {
             if let h = dev.hosts.first(where: { $0.id == "local" && $0.online }) ?? dev.hosts.first(where: \.online) { host = h.id }
-            let ids = Set(dev.models.map(\.id))
             func pick(_ wanted: [String]) -> [String] { wanted.filter(ids.contains) }
             ui = pick(["claude:opus"])
+            if ui.isEmpty, let m = firstModel { ui = [m] }
             backend = pick(["opencode:opencode-go/deepseek-v4.1-flash", "agy:gemini-4-neon-high"])
+            if backend.isEmpty, let m = fallbackSecond { backend = [m] }
             review = pick(["agy:gemini-4-neon-high", "opencode:opencode-go/deepseek-v4.1-flash", "claude:opus"])
+            if review.isEmpty, let m = dev.models.first(where: { !ui.contains($0.id) })?.id ?? firstModel { review = [m] }
             if !ids.contains(coordinator), let c = dev.models.first(where: DevProjectRules.canCoordinate) { coordinator = c.id }
         }
     }
