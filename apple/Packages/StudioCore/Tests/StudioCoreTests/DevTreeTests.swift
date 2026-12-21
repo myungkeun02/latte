@@ -189,10 +189,11 @@ final class DevProposalTests: XCTestCase {
         XCTAssertEqual(card.model, "codex:default")
         XCTAssertFalse(card.worktree)
         XCTAssertTrue(card.isPending)
-        // no server in the test: the call fails, the card shows as expired
+        // offline/network failure rolls back to pending (never falsely marks expired unless server returns 410/404)
         let child = await dev.answer(s.id, proposal: card, create: true, title: "다른 제목", model: "claude:sonnet")
         XCTAssertNil(child)
-        XCTAssertEqual(dev.details[s.id]?.turns?.first?.proposals?.first?.state, "expired")
+        XCTAssertEqual(dev.details[s.id]?.turns?.first?.proposals?.first?.state, "pending")
+        XCTAssertEqual(dev.details[s.id]?.waiting?.id, "sp-1")
         // the stream's word is final
         dev.apply(DevStreamEvent.parse(SSEMessage(event: "proposal", id: "4", data: #"{"sessionId":"studio:p","turnId":"a1","proposal":{"id":"sp-1","title":"다른 제목","brief":"b","model":"claude:sonnet","worktree":false,"state":"created","childId":"studio:kid"}}"#))!, to: s.id)
         XCTAssertEqual(dev.details[s.id]?.turns?.first?.proposals?.count, 1)

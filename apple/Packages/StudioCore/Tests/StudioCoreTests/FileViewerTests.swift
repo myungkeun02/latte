@@ -974,16 +974,7 @@ final class FileViewerTests: XCTestCase {
         XCTAssertTrue(FileThumbnailPolicy.shouldAutoPrefetch(kind: .pdf, size: 1_500_000, isExpensiveNetwork: false, isConstrainedNetwork: false))
         XCTAssertTrue(FileThumbnailPolicy.shouldAutoPrefetch(kind: .presentation, size: FileThumbnailPolicy.autoPrefetchMaxBytes, isExpensiveNetwork: false, isConstrainedNetwork: false))
 
-        // 2. SFTP fetch truncation / limit decision logic.
-        let autoLimit = 15 * 1_048_576
-        let maxLimit = 150 * 1_048_576
-        XCTAssertEqual(SFTPFetchDecision.evaluate(receivedBytes: 1024, reportedTotal: 1024, fetchLimit: autoLimit, maxAllowedLimit: maxLimit), .complete)
-        XCTAssertEqual(SFTPFetchDecision.evaluate(receivedBytes: autoLimit, reportedTotal: 40 * 1_048_576, fetchLimit: autoLimit, maxAllowedLimit: maxLimit), .truncatedRetryable)
-        XCTAssertEqual(SFTPFetchDecision.evaluate(receivedBytes: 0, reportedTotal: 200 * 1_048_576, fetchLimit: autoLimit, maxAllowedLimit: maxLimit), .exceededMaxLimit)
-        XCTAssertEqual(SFTPFetchDecision.evaluate(receivedBytes: maxLimit, reportedTotal: nil, fetchLimit: maxLimit, maxAllowedLimit: maxLimit), .exceededMaxLimit)
-        XCTAssertEqual(SFTPFetchDecision.evaluate(receivedBytes: autoLimit, reportedTotal: nil, fetchLimit: autoLimit, maxAllowedLimit: maxLimit), .truncatedRetryable)
-
-        // 3. Prefetch with allowsExpensive=false propagates flags to URLRequest AND coalesces with a concurrent user tap.
+        // 2. Prefetch with allowsExpensive=false propagates flags to URLRequest AND coalesces with a concurrent user tap.
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ax-r6-prefetch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let config = URLSessionConfiguration.ephemeral

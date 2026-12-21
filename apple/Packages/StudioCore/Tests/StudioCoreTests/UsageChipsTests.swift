@@ -1761,14 +1761,6 @@ final class UsageChipsTests: XCTestCase {
         let dailyJSON = #"{"period":"day","totals":{"totalTokens":42000,"estKrw":420},"byAccount":[]}"#
         store.dailyUsageSnapshot = UsageReport(try JSONDecoder().decode(JSONValue.self, from: Data(dailyJSON.utf8)))
         XCTAssertEqual(store.todayTokens, 42000)
-
-        // 5) DesktopLayoutMetrics.isCompactModalSection aligns with TabRoot modal sheets.
-        XCTAssertTrue(DesktopLayoutMetrics.isCompactModalSection("approvals"))
-        XCTAssertTrue(DesktopLayoutMetrics.isCompactModalSection("mail"))
-        XCTAssertTrue(DesktopLayoutMetrics.isCompactModalSection("terminal"))
-        XCTAssertFalse(DesktopLayoutMetrics.isCompactModalSection("dev"))
-        XCTAssertFalse(DesktopLayoutMetrics.isCompactModalSection("more"))
-        XCTAssertFalse(DesktopLayoutMetrics.isCompactModalSection("todos"))
     }
 
     func testAgyLiveAndEstimatedQuotaWindowsLabelsLastReadingAndPerPeriodCache() throws {

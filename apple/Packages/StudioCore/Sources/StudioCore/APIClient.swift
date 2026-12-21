@@ -70,21 +70,78 @@ public enum AppIdentity {
     }
 }
 
+/// Shared `URLSessionTaskDelegate` that enforces `APIClient.isOwnURL(_:baseURL:)` on HTTP redirects.
+/// On cross-origin, cross-tenant (e.g. `/r/alice` -> `/r/bob`), or HTTPS -> HTTP downgrade redirects,
+/// either blocks the redirect completely (for API/SSE/pairing requests) or strips sensitive auth/access headers
+/// (for external file downloads).
+public final class APIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public let baseURL: URL
+    public let blockExternal: Bool
+
+    public static let sensitiveHeaders: [String] = [
+        "Authorization",
+        "CF-Access-Client-Id",
+        "CF-Access-Client-Secret",
+        "X-App-Version",
+        "X-App-Platform",
+    ]
+
+    public init(baseURL: URL, blockExternal: Bool = true) {
+        self.baseURL = baseURL
+        self.blockExternal = blockExternal
+    }
+
+    /// Evaluates whether a redirect from `originalURL` to `newRequest` stays within `baseURL`'s origin/tenant boundary.
+    public func evaluateRedirect(originalURL: URL?, newRequest: URLRequest) -> URLRequest? {
+        guard let dest = newRequest.url else { return nil }
+        let initialScheme = originalURL?.scheme?.lowercased()
+        let destScheme = dest.scheme?.lowercased()
+        let downgradedFromInitial = initialScheme == "https" && destScheme == "http"
+        let staysOwn = !downgradedFromInitial && APIClient.isOwnURL(dest, baseURL: baseURL)
+        if staysOwn {
+            return newRequest
+        }
+        if blockExternal || downgradedFromInitial {
+            return nil
+        }
+        var stripped = newRequest
+        for header in Self.sensitiveHeaders {
+            stripped.setValue(nil, forHTTPHeaderField: header)
+        }
+        return stripped
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(evaluateRedirect(originalURL: task.originalRequest?.url, newRequest: request))
+    }
+}
+
 public final class APIClient: Sendable {
     public let config: ServerConfig
     let session: URLSession
+    let apiRedirectDelegate: APIRedirectDelegate
+    let downloadRedirectDelegate: APIRedirectDelegate
 
     public init(config: ServerConfig, session: URLSession = .shared) {
         self.config = config
         self.session = session
+        self.apiRedirectDelegate = APIRedirectDelegate(baseURL: config.baseURL, blockExternal: true)
+        self.downloadRedirectDelegate = APIRedirectDelegate(baseURL: config.baseURL, blockExternal: false)
     }
 
     public func url(_ path: String, query: [String: String] = [:]) -> URL {
-        var comps = URLComponents(url: config.baseURL.appending(path: "m/v1/app/" + path, directoryHint: .notDirectory), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty {
-            comps.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        let base = config.baseURL.appending(path: "m/v1/app/" + path, directoryHint: .notDirectory)
+        guard !query.isEmpty, var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
         }
-        return comps.url!
+        comps.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return comps.url ?? base
     }
 
     /// Resolves a server-relative URL (`files/<id>`, `dev/attach/<id>`, with optional query/fragment)
@@ -214,14 +271,23 @@ public final class APIClient: Sendable {
     public func post<T: Decodable>(_ path: String, json: [String: JSONValue] = [:], as type: T.Type = T.self) async throws -> T {
         var r = request(url(path), method: "POST")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try JSONEncoder().encode(json)
+        r.httpBody = try AXJSON.encoder.encode(json)
         return try await send(r)
+    }
+
+    /// Sanitizes an untrusted filename for the `X-File-Name` HTTP header (strips traversal, control characters, and slashes).
+    public static func sanitizedUploadFileNameHeader(_ fileName: String) -> String {
+        let cleanName = FileCache.sanitizeFileName(fileName)
+        let noControl = String(cleanName.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F && !(0x80...0x9F).contains($0.value) })
+        let base = noControl.isEmpty ? "file" : noControl
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/\\"))
+        return base.addingPercentEncoding(withAllowedCharacters: allowed) ?? "file"
     }
 
     public func upload<T: Decodable>(_ path: String, data: Data, contentType: String, fileName: String, headers: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
         var r = request(url(path), method: "POST")
         r.setValue(contentType, forHTTPHeaderField: "Content-Type")
-        r.setValue(fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file", forHTTPHeaderField: "X-File-Name")
+        r.setValue(Self.sanitizedUploadFileNameHeader(fileName), forHTTPHeaderField: "X-File-Name")
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         r.httpBody = data
         r.timeoutInterval = 120
@@ -230,7 +296,7 @@ public final class APIClient: Sendable {
 
     public func data(_ ref: String) async throws -> Data {
         let r = try downloadRequest(for: ref)
-        let (data, response) = try await perform(r)
+        let (data, response) = try await perform(r, allowExternalRedirect: true)
         try check(response, data)
         return data
     }
@@ -270,8 +336,9 @@ public final class APIClient: Sendable {
         return try await send(r)
     }
 
-    func perform(_ r: URLRequest) async throws -> (Data, URLResponse) {
-        do { return try await session.data(for: r) }
+    func perform(_ r: URLRequest, allowExternalRedirect: Bool = false) async throws -> (Data, URLResponse) {
+        let delegate = allowExternalRedirect ? downloadRedirectDelegate : apiRedirectDelegate
+        do { return try await session.data(for: r, delegate: delegate) }
         catch let e as URLError { throw Self.mapURLError(e) }
     }
 
@@ -307,11 +374,11 @@ public final class APIClient: Sendable {
         case 404: throw APIError.notFound
         case 410: throw APIError.gone
         case 423:
-            let body = try? JSONDecoder().decode(JSONValue.self, from: data)
+            let body = try? AXJSON.decoder.decode(JSONValue.self, from: data)
             throw APIError.locked(retryAfter: body?["retryAfterSec"]?.int ?? 900)
         case 429: throw APIError.rateLimited
         default:
-            let body = try? JSONDecoder().decode(JSONValue.self, from: data)
+            let body = try? AXJSON.decoder.decode(JSONValue.self, from: data)
             throw APIError.server(status: http.statusCode, code: body?["error"]?.string, message: body?["message"]?.string ?? body?["detail"]?.string)
         }
     }

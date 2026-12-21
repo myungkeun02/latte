@@ -124,12 +124,15 @@ final class DevWorkspaceAndDesignModeTests: XCTestCase {
         } else {
             XCTFail("expected direct URL")
         }
-        // Out-of-range ports (80, 10000) must NOT become proxied dev-server targets
-        if case .proxied = DevPreviewTarget.parse("http://localhost:80/", defaultHost: "server") {
-            XCTFail("port 80 must not be proxied")
+        // Expanded dev preview port range allows 80, 443, and 1024...65535 while rejecting privileged/invalid ports (22, 1023, 65536)
+        XCTAssertEqual(DevPreviewTarget.parse("http://localhost:80/", defaultHost: "server"), .proxied(host: "server", port: 80, path: "/"))
+        XCTAssertEqual(DevPreviewTarget.parse("https://localhost:443/app", defaultHost: "server"), .proxied(host: "server", port: 443, path: "/app"))
+        XCTAssertEqual(DevPreviewTarget.parse("http://localhost:10000/", defaultHost: "server"), .proxied(host: "server", port: 10000, path: "/"))
+        if case .proxied = DevPreviewTarget.parse("http://localhost:22/", defaultHost: "server") {
+            XCTFail("port 22 must not be proxied")
         }
-        if case .proxied = DevPreviewTarget.parse("http://localhost:10000/", defaultHost: "server") {
-            XCTFail("port 10000 must not be proxied")
+        if case .proxied = DevPreviewTarget.parse("http://localhost:1023/", defaultHost: "server") {
+            XCTFail("port 1023 must not be proxied")
         }
         XCTAssertNil(DevPreviewTarget.parse("   ", defaultHost: "server"))
     }
@@ -149,8 +152,12 @@ final class DevWorkspaceAndDesignModeTests: XCTestCase {
         XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 5173, path: "//evil.com/steal"))
         XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 5173, path: "/a\\b"))
         XCTAssertNil(store.proxiedWebURL(host: "../bad", port: 5173, path: "/"))
-        XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 80, path: "/"))
-        XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 10000, path: "/"))
+        XCTAssertNotNil(store.proxiedWebURL(host: "mac-node", port: 80, path: "/"))
+        XCTAssertNotNil(store.proxiedWebURL(host: "mac-node", port: 443, path: "/"))
+        XCTAssertNotNil(store.proxiedWebURL(host: "mac-node", port: 10000, path: "/"))
+        XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 22, path: "/"))
+        XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 1023, path: "/"))
+        XCTAssertNil(store.proxiedWebURL(host: "mac-node", port: 65536, path: "/"))
     }
 
     func testDesignModeFormattingRedactionDynamicFenceAndCropMath() {
@@ -261,14 +268,14 @@ final class DevWorkspaceAndDesignModeTests: XCTestCase {
         )
         XCTAssertEqual(preview.bestWeb(for: session)?.port, 5173)
 
-        // attachShellCommand ignores untrusted raw `attach.command` ("evil; rm -rf /") and rebuilds from structured fields
+        // attachShellCommand ignores untrusted raw `attach.command` ("evil; rm -rf /") and rebuilds from structured fields with `--`
         XCTAssertEqual(
             DevTerminalBridge.attachShellCommand(for: session, mode: .resumeCLI),
-            "cd '/Users/developer/dev/web/.ax-worktrees/ui' && claude --resume 'c-777'"
+            "cd -- '/Users/developer/dev/web/.ax-worktrees/ui' && claude --resume 'c-777'"
         )
         XCTAssertEqual(
             DevTerminalBridge.attachShellCommand(for: session, mode: .shellOnly),
-            "cd '/Users/developer/dev/web/.ax-worktrees/ui'"
+            "cd -- '/Users/developer/dev/web/.ax-worktrees/ui'"
         )
 
         // Control chars (C0, DEL, and C1 like 8-bit CSI 0x9B) stripped from shell quoting & unsafe CLI session IDs rejected
@@ -453,9 +460,9 @@ final class DevWorkspaceAndDesignModeTests: XCTestCase {
 
         // Codex / Agy / Gemini / empty cwd attach commands
         for (vendor, cliId, expected) in [
-            ("codex", "thr_42", "cd '/tmp/repo' && codex resume 'thr_42'"),
-            ("agy", "conv-99", "cd '/tmp/repo' && agy --conversation 'conv-99'"),
-            ("gemini", "g1", "cd '/tmp/repo' && agy --conversation 'g1'"),
+            ("codex", "thr_42", "cd -- '/tmp/repo' && codex resume 'thr_42'"),
+            ("agy", "conv-99", "cd -- '/tmp/repo' && agy --conversation 'conv-99'"),
+            ("gemini", "g1", "cd -- '/tmp/repo' && agy --conversation 'g1'"),
         ] {
             let json = """
             {"id":"s1","host":"mac-node","source":"studio","title":"t","repoName":"r","repoPath":"/tmp/repo","model":"\(vendor):default","participants":[],"status":"idle","updatedAt":"2026-12-10T10:00:00Z","turnCount":0,"lastLine":"","attach":{"cwd":"/tmp/repo","vendor":"\(vendor)","cliSessionId":"\(cliId)","command":"ignored","resumable":true}}

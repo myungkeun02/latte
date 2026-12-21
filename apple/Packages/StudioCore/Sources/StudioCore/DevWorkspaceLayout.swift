@@ -374,13 +374,42 @@ public final class DevWorkspaceLayoutStore: @unchecked Sendable {
     public static let maxStoredSessions = 200
 
     private let defaults: UserDefaults
-    private let storeKey: String
+    private let baseStoreKey: String
     private let lock = NSLock()
+    private var activeScope: String = ""
     private var cachedAll: [String: DevSessionWorkspaceState]?
 
-    public init(defaults: UserDefaults = .standard, storeKey: String = defaultStoreKey) {
+    public init(defaults: UserDefaults = .standard, storeKey: String = defaultStoreKey, scope: String = "") {
         self.defaults = defaults
-        self.storeKey = storeKey
+        self.baseStoreKey = storeKey
+        self.activeScope = scope
+    }
+
+    public static func storeKey(for scope: String, base: String = defaultStoreKey) -> String {
+        scope.isEmpty ? base : "\(base).\(scope)"
+    }
+
+    /// Switches persistence to a server+device-scoped key (`AppStore.cacheScope`) so layouts never leak across servers.
+    public func setScope(_ scope: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard scope != activeScope else { return }
+        activeScope = scope
+        cachedAll = nil
+    }
+
+    public var currentScope: String {
+        lock.lock(); defer { lock.unlock() }
+        return activeScope
+    }
+
+    public func clearCurrentScope() {
+        lock.lock(); defer { lock.unlock() }
+        cachedAll = [:]
+        defaults.removeObject(forKey: effectiveStoreKeyLocked())
+    }
+
+    private func effectiveStoreKeyLocked() -> String {
+        Self.storeKey(for: activeScope, base: baseStoreKey)
     }
 
     public func state(for sessionId: String) -> DevSessionWorkspaceState {
@@ -432,7 +461,7 @@ public final class DevWorkspaceLayoutStore: @unchecked Sendable {
 
     private func loadAllLocked() -> [String: DevSessionWorkspaceState] {
         if let cachedAll { return cachedAll }
-        guard let data = defaults.data(forKey: storeKey),
+        guard let data = defaults.data(forKey: effectiveStoreKeyLocked()),
               let raw = try? JSONDecoder().decode([String: LossyWorkspaceEntry].self, from: data) else {
             cachedAll = [:]
             return [:]
@@ -448,7 +477,7 @@ public final class DevWorkspaceLayoutStore: @unchecked Sendable {
 
     private func persistLocked(_ all: [String: DevSessionWorkspaceState]) {
         if let data = try? JSONEncoder().encode(all) {
-            defaults.set(data, forKey: storeKey)
+            defaults.set(data, forKey: effectiveStoreKeyLocked())
         }
     }
 }

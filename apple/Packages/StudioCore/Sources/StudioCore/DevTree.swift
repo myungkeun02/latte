@@ -128,21 +128,41 @@ public struct DevTree: Sendable {
     }
 
     /// The visible lines, depth first; a collapsed session hides everything below it.
+    /// Runs in O(N) via a single bottom-up pass for descendant active/working counts and O(1) membership lookup.
     public func rows(collapsed: Set<String> = [], now: Date = .now) -> [Row] {
+        var allIds = Set<String>()
+        var subtreeStats: [String: (activeBelow: Int, workingBelow: Int)] = [:]
+
+        func computeStats(_ n: Node) -> (active: Int, working: Int) {
+            allIds.insert(n.id)
+            var activeBelow = 0
+            var workingBelow = 0
+            for c in n.children {
+                let childStats = computeStats(c)
+                activeBelow += childStats.active
+                workingBelow += childStats.working
+            }
+            subtreeStats[n.id] = (activeBelow, workingBelow)
+            let selfActive = Self.isActiveNode(n.session, now: now) ? 1 : 0
+            let selfWorking = n.session.isWorkingLike(now: now) ? 1 : 0
+            return (activeBelow + selfActive, workingBelow + selfWorking)
+        }
+        for r in roots { _ = computeStats(r) }
+
         var out: [Row] = []
+        out.reserveCapacity(allIds.count)
         func walk(_ n: Node, depth: Int, isRoot: Bool, isLast: Bool, ancestorHasNext: [Bool]) {
             let folded = collapsed.contains(n.id) && !n.children.isEmpty
-            let detached = isRoot && n.session.parentId != nil && n.session.parentId != n.id && !contains(n.session.parentId!)
-            let activeCount = n.children.reduce(0) { $0 + Self.countActive($1, now: now) }
-            let workingCount = n.children.reduce(0) { $0 + Self.countWorking($1, now: now) }
+            let detached = isRoot && n.session.parentId != nil && n.session.parentId != n.id && !allIds.contains(n.session.parentId!)
+            let stats = subtreeStats[n.id] ?? (0, 0)
             out.append(Row(
                 session: n.session,
                 depth: depth,
                 childCount: n.children.count,
                 collapsed: folded,
-                activeBelow: activeCount > 0,
-                activeBelowCount: activeCount,
-                workingBelowCount: workingCount,
+                activeBelow: stats.activeBelow > 0,
+                activeBelowCount: stats.activeBelow,
+                workingBelowCount: stats.workingBelow,
                 detachedParent: detached ? n.session.parentId : nil,
                 isLastSibling: isLast,
                 ancestorHasNext: ancestorHasNext

@@ -73,6 +73,11 @@ public enum DevPreviewTarget: Equatable, Sendable {
     case proxied(host: String, port: Int, path: String)
     case direct(URL)
 
+    /// Allowed localhost dev-server ports for hub proxying: unprivileged ports (`1024...65535`) plus `80` and `443`.
+    public static func isAllowedProxyPort(_ port: Int) -> Bool {
+        port == 80 || port == 443 || (1024...65535).contains(port)
+    }
+
     public var displayLabel: String {
         switch self {
         case .proxied(_, let port, let path):
@@ -99,10 +104,10 @@ public enum DevPreviewTarget: Equatable, Sendable {
         guard let strippedPath = DevBrowserNavigationPolicy.strippingPairedHubPrefix(from: comps.percentEncodedPath, hubBaseURL: hubBaseURL) else {
             return nil
         }
-        guard let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9][A-Za-z0-9_-]{0,30})\/(\d{4,5})(\/.*)?$/) else {
+        guard let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9][A-Za-z0-9_-]{0,30})\/(\d{2,5})(\/.*)?$/) else {
             return nil
         }
-        guard let port = Int(m.2), (3000...9999).contains(port) else { return nil }
+        guard let port = Int(m.2), Self.isAllowedProxyPort(port) else { return nil }
         var rest = m.3.map(String.init) ?? "/"
         if rest.isEmpty { rest = "/" }
         if let q = comps.percentEncodedQuery, !q.isEmpty { rest += "?" + q }
@@ -115,10 +120,10 @@ public enum DevPreviewTarget: Equatable, Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // Bare port (`3000`) or `:3000/path`
+        // Bare port (`3000`, `80`, `10000`) or `:3000/path`
         let barePortStr = trimmed.hasPrefix(":") ? String(trimmed.dropFirst()) : trimmed
-        if let match = barePortStr.firstMatch(of: /^(\d{4,5})(\/.*)?$/) {
-            if let port = Int(match.1), (3000...9999).contains(port) {
+        if let match = barePortStr.firstMatch(of: /^(\d{2,5})(\/.*)?$/) {
+            if let port = Int(match.1), Self.isAllowedProxyPort(port) {
                 let path = match.2.map(String.init) ?? "/"
                 return .proxied(host: defaultHost, port: port, path: path)
             }
@@ -130,7 +135,7 @@ public enum DevPreviewTarget: Equatable, Sendable {
               let host = url.host?.lowercased() else {
             return nil
         }
-        if (host == "localhost" || host == "127.0.0.1" || host == "::1"), let port = url.port, (3000...9999).contains(port) {
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1"), let port = url.port, Self.isAllowedProxyPort(port) {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             var path = comps?.percentEncodedPath ?? ""
             if path.isEmpty { path = "/" }
@@ -165,8 +170,10 @@ public enum DevDesignModeFormatter {
         }()
         if originMatchesHub,
            let strippedPath = DevBrowserNavigationPolicy.strippingPairedHubPrefix(from: comps.percentEncodedPath, hubBaseURL: hubBaseURL),
-           let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9_-]+)\/(\d{4,5})(\/.*)?$/) {
-            let port = Int(m.2) ?? proxyPort ?? 3000
+           let m = strippedPath.firstMatch(of: /^\/m\/v1\/app\/dev\/web\/([A-Za-z0-9_-]+)\/(\d{2,5})(\/.*)?$/),
+           let parsedPort = Int(m.2),
+           DevPreviewTarget.isAllowedProxyPort(parsedPort) {
+            let port = parsedPort
             let rest = m.3.map(String.init) ?? "/"
             var local = URLComponents()
             local.scheme = "http"
@@ -409,7 +416,7 @@ public enum DevBrowserNavigationPolicy {
               resolved[3] == "dev",
               resolved[4] == "web",
               resolved[5].wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/) != nil,
-              let port = Int(resolved[6]), (3000...9999).contains(port) else {
+              let port = Int(resolved[6]), DevPreviewTarget.isAllowedProxyPort(port) else {
             return false
         }
         return true

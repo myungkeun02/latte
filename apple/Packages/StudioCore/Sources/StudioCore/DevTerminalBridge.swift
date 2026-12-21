@@ -73,7 +73,7 @@ public enum DevTerminalBridge {
         let rawCwd = (session.attach?.cwd ?? session.repoPath).trimmingCharacters(in: .whitespacesAndNewlines)
         let cwd = stripControlChars(rawCwd)
         guard !cwd.isEmpty else { return nil }
-        let cd = "cd \(shellSingleQuote(cwd))"
+        let cd = "cd -- \(shellSingleQuote(cwd))"
         switch mode {
         case .shellOnly:
             return cd

@@ -99,6 +99,54 @@ public actor FileCache {
     private var activeDownloaders: [UUID: StreamingFileDownloader] = [:]
     /// Coalesced downloads keyed by scoped cache key, fanning progress out to all waiters and supporting per-waiter cancellation.
     private var coalesced: [String: CoalescedEntry] = [:]
+    /// Pooled `URLSession`s keyed by `(allowsExpensive, allowsConstrained)` (plus custom `protocolClasses` signature for tests)
+    /// so repeated downloads reuse HTTP/2 connections instead of allocating and invalidating a session per file.
+    private var sessionPool: [SessionPoolKey: PooledDownloadSession] = [:]
+
+    private struct SessionPoolKey: Hashable {
+        var allowsExpensive: Bool
+        var allowsConstrained: Bool
+        var protocolSignature: String
+    }
+
+    private final class PooledDownloadSession {
+        let session: URLSession
+        let delegate: PooledDownloadSessionDelegate
+        init(configuration: URLSessionConfiguration) {
+            let del = PooledDownloadSessionDelegate()
+            self.delegate = del
+            self.session = URLSession(configuration: configuration, delegate: del, delegateQueue: nil)
+        }
+    }
+
+    private func pooledSession(
+        for sourceSession: URLSession,
+        allowsExpensive: Bool,
+        allowsConstrained: Bool
+    ) -> PooledDownloadSession {
+        let sig = (sourceSession.configuration.protocolClasses ?? [])
+            .map { NSStringFromClass($0) }
+            .joined(separator: ",")
+        let key = SessionPoolKey(
+            allowsExpensive: allowsExpensive,
+            allowsConstrained: allowsConstrained,
+            protocolSignature: sig
+        )
+        if let existing = sessionPool[key] {
+            return existing
+        }
+        let cfg = sourceSession.configuration
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.allowsExpensiveNetworkAccess = allowsExpensive
+        cfg.allowsConstrainedNetworkAccess = allowsConstrained
+        let created = PooledDownloadSession(configuration: cfg)
+        sessionPool[key] = created
+        return created
+    }
+
+    /// Number of pooled `URLSession` instances currently held (exposed for unit tests).
+    internal var pooledSessionCount: Int { sessionPool.count }
 
     private struct CoalescedWaiter {
         var continuation: CheckedContinuation<URL, Error>
@@ -664,12 +712,12 @@ public actor FileCache {
         let partURL = dir.appendingPathComponent(".\(UUID().uuidString).part")
         let effectiveMax = min(policy.maxSingleFileBytes, maxBytes ?? policy.maxSingleFileBytes)
 
-        // Never store sensitive files in URLCache.shared or serve stale cached HTTP responses on forceRefresh.
-        let cfg = session.configuration
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
-        cfg.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
+        // Reuse a pooled URLSession keyed by (allowsExpensive, allowsConstrained) with URLCache disabled.
+        let pooled = pooledSession(
+            for: session,
+            allowsExpensive: allowsExpensiveNetworkAccess,
+            allowsConstrained: allowsConstrainedNetworkAccess
+        )
 
         var effectiveRequest = request
         effectiveRequest.allowsExpensiveNetworkAccess = allowsExpensiveNetworkAccess
@@ -677,7 +725,8 @@ public actor FileCache {
 
         let dlID = UUID()
         let downloader = StreamingFileDownloader(
-            configuration: cfg,
+            session: pooled.session,
+            muxDelegate: pooled.delegate,
             destination: partURL,
             maxBytes: effectiveMax,
             baseURL: baseURL,
@@ -738,11 +787,66 @@ private struct MacOpenRef: Decodable {
     var size: Int?
 }
 
-/// Streams a `URLRequest` chunk-by-chunk straight into a file on disk using `URLSessionDataDelegate`.
+/// Multiplexes `URLSessionDataDelegate` callbacks from a pooled `URLSession` to each active `StreamingFileDownloader` by `taskIdentifier`.
+final class PooledDownloadSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [Int: StreamingFileDownloader] = [:]
+
+    func register(_ downloader: StreamingFileDownloader, for taskId: Int) {
+        lock.withLock { handlers[taskId] = downloader }
+    }
+
+    func unregister(taskId: Int) {
+        lock.withLock { _ = handlers.removeValue(forKey: taskId) }
+    }
+
+    private func handler(for taskId: Int) -> StreamingFileDownloader? {
+        lock.withLock { handlers[taskId] }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let h = handler(for: task.taskIdentifier) {
+            h.handleRedirection(session, task: task, response: response, newRequest: request, completionHandler: completionHandler)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let h = handler(for: dataTask.taskIdentifier) {
+            h.handleResponse(session, dataTask: dataTask, response: response, completionHandler: completionHandler)
+        } else {
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        handler(for: dataTask.taskIdentifier)?.handleData(session, dataTask: dataTask, data: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let h = lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }
+        h?.handleCompletion(session, task: task, error: error)
+    }
+}
+
+/// Streams a `URLRequest` chunk-by-chunk straight into a file on disk using a pooled `URLSession`.
 /// Fails fast on non-2xx HTTP responses or oversized `Content-Length`, enforces the byte cap while streaming,
 /// reports progress, and cancels immediately when the parent Swift `Task` is cancelled.
-final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let configuration: URLSessionConfiguration
+final class StreamingFileDownloader: @unchecked Sendable {
+    private let session: URLSession
+    private let muxDelegate: PooledDownloadSessionDelegate
     private let destination: URL
     private let maxBytes: Int64
     private let baseURL: URL?
@@ -751,8 +855,8 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
 
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
-    private var session: URLSession?
     private var task: URLSessionDataTask?
+    private var taskIdentifier: Int?
     private var handle: FileHandle?
     private var expectedBytes: Int64?
     private var receivedBytes: Int64 = 0
@@ -764,14 +868,16 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
     private var initialOrigin: (scheme: String?, host: String?, port: Int?)?
 
     init(
-        configuration: URLSessionConfiguration,
+        session: URLSession,
+        muxDelegate: PooledDownloadSessionDelegate,
         destination: URL,
         maxBytes: Int64,
         baseURL: URL? = nil,
         validate: @escaping @Sendable (URLResponse, Data) throws -> Void,
         onProgress: (@Sendable (FileDownloadProgress) -> Void)?
     ) {
-        self.configuration = configuration
+        self.session = session
+        self.muxDelegate = muxDelegate
         self.destination = destination
         self.maxBytes = maxBytes
         self.baseURL = baseURL
@@ -797,10 +903,10 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
                         DevBrowserNavigationPolicy.effectivePort(for: u)
                     )
                 }
-                let s = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-                let t = s.dataTask(with: request)
-                self.session = s
+                let t = session.dataTask(with: request)
                 self.task = t
+                self.taskIdentifier = t.taskIdentifier
+                muxDelegate.register(self, for: t.taskIdentifier)
                 lock.unlock()
                 t.resume()
             }
@@ -816,6 +922,8 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
     private func cancel(with error: Error) {
         lock.lock()
         let taskToCancel = task
+        let tid = taskIdentifier
+        taskIdentifier = nil
         if terminalError == nil { terminalError = error }
         let shouldFinish = !finished
         if shouldFinish { finished = true }
@@ -823,13 +931,11 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         continuation = nil
         let h = handle
         handle = nil
-        let s = session
-        session = nil
         lock.unlock()
 
+        if let tid { muxDelegate.unregister(taskId: tid) }
         try? h?.close()
         taskToCancel?.cancel()
-        s?.invalidateAndCancel()
         cont?.resume(throwing: error)
     }
 
@@ -842,24 +948,24 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         finished = true
         let cont = continuation
         continuation = nil
+        let tid = taskIdentifier
+        taskIdentifier = nil
         let h = handle
         handle = nil
-        let s = session
-        session = nil
         lock.unlock()
 
+        if let tid { muxDelegate.unregister(taskId: tid) }
         try? h?.close()
-        s?.finishTasksAndInvalidate()
         switch result {
         case .success: cont?.resume()
         case .failure(let error): cont?.resume(throwing: error)
         }
     }
 
-    func urlSession(
+    func handleRedirection(
         _ session: URLSession,
         task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
+        response: HTTPURLResponse,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
@@ -897,10 +1003,10 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         completionHandler(next)
     }
 
-    func urlSession(
+    func handleResponse(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
+        response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
@@ -966,7 +1072,7 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    func handleData(_ session: URLSession, dataTask: URLSessionDataTask, data: Data) {
         lock.lock()
         if finished {
             lock.unlock()
@@ -1021,7 +1127,7 @@ final class StreamingFileDownloader: NSObject, URLSessionDataDelegate, @unchecke
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func handleCompletion(_ session: URLSession, task: URLSessionTask, error: Error?) {
         lock.lock()
         let failedResp = failingResponse
         let errBuf = errorBuffer

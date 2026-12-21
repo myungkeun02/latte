@@ -214,13 +214,10 @@ final class DaemonContractTests: XCTestCase {
           }
         }
         """
-        let u1 = try AXJSON.decoder.decode(ViewEnvelope<UsageView>.self, from: Data(wrapped.utf8))
-        XCTAssertEqual(u1.data.period, "7d")
-        XCTAssertEqual(u1.data.totals?.calls, 42)
-        XCTAssertEqual(u1.data.byModel?.first?.model, "claude-opus-5-5")
-
         let jv = try AXJSON.decoder.decode(ViewEnvelope<JSONValue>.self, from: Data(wrapped.utf8))
         let report = UsageReport(jv.data)
+        XCTAssertEqual(report.period, "7d")
+        XCTAssertEqual(report.calls, 42)
         XCTAssertEqual(report.byAccount.first?.resolvedVendor, .claude)
 
         let flat = """
@@ -230,9 +227,10 @@ final class DaemonContractTests: XCTestCase {
           "totals": { "calls": 5, "failures": 0, "costUsd": 0.5 }
         }
         """
-        let u2 = try AXJSON.decoder.decode(ViewEnvelope<UsageView>.self, from: Data(flat.utf8))
-        XCTAssertEqual(u2.data.period, "day")
-        XCTAssertEqual(u2.data.totals?.calls, 5)
+        let jv2 = try AXJSON.decoder.decode(ViewEnvelope<JSONValue>.self, from: Data(flat.utf8))
+        let report2 = UsageReport(jv2.data)
+        XCTAssertEqual(report2.period, "day")
+        XCTAssertEqual(report2.calls, 5)
     }
 
     func testViewsApprovalsWrappedAndFlatContracts() throws {
@@ -567,10 +565,9 @@ final class DaemonContractTests: XCTestCase {
         let devices = try AXJSON.decoder.decode(ViewEnvelope<DevicesView>.self, from: bytes(for: "views/devices"))
         XCTAssertFalse(devices.data.devices.isEmpty)
 
-        let usage = try AXJSON.decoder.decode(ViewEnvelope<UsageView>.self, from: bytes(for: "views/usage"))
-        XCTAssertEqual(usage.data.period, "7d")
         let usageRaw = try AXJSON.decoder.decode(ViewEnvelope<JSONValue>.self, from: bytes(for: "views/usage"))
-        XCTAssertNotNil(UsageReport(usageRaw.data))
+        let usageReport = UsageReport(usageRaw.data)
+        XCTAssertEqual(usageReport.period, "7d")
 
         let approvals = try AXJSON.decoder.decode(ViewEnvelope<ApprovalsView>.self, from: bytes(for: "views/approvals"))
         XCTAssertNotNil(approvals.data.cards)

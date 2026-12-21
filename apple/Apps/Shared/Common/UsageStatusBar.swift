@@ -217,82 +217,6 @@ struct MacWindowStatusBar: View {
     }
 }
 
-/// Live rate-limit & usage section embedded inside the macOS MenuBarExtra popover.
-struct MenuBarUsageSection: View {
-    @Environment(DevStore.self) private var dev
-    var onOpenUsage: () -> Void
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { ctx in
-            let bar = dev.usageStatusBar(now: ctx.date)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("실시간 한도 · 사용량", systemImage: "gauge.with.dots.needle.67percent")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Spacer()
-                    if dev.todayTokens > 0 {
-                        Text("오늘 \(UsageFormat.compactTokens(dev.todayTokens))")
-                            .font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(.indigo)
-                    }
-                    Button("자세히", action: onOpenUsage).font(.caption2.weight(.semibold)).buttonStyle(.borderless)
-                }
-                if bar.items.isEmpty {
-                    Button(action: onOpenUsage) {
-                        HStack {
-                            Text("사용량 대시보드에서 계정 한도를 확인해 보세요")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    ForEach(bar.items.prefix(4)) { item in
-                        Button(action: onOpenUsage) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    AgentLogo(vendor: item.vendor, size: 14)
-                                    Text(item.shortName).font(.caption.weight(.semibold)).lineLimit(1)
-                                    Text(item.windowLabel).font(.caption2).foregroundStyle(.tertiary)
-                                    Spacer()
-                                    if let reset = item.resetCompact(now: ctx.date) {
-                                        Text(reset == "곧" ? "곧 리셋" : "\(reset) 후 리셋")
-                                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                    Text(item.isBlocked ? "한도 도달" : "\(item.usedPercent)%")
-                                        .font(.caption.weight(.bold)).monospacedDigit()
-                                        .foregroundStyle(item.level == .ok ? Color.primary : item.level.tint)
-                                }
-                                RateLimitMeterBar(percent: item.usedPercent, tint: item.level.barTint, height: 5)
-                            }
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                if !dev.hosts.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(dev.hosts.prefix(3)) { h in
-                            HStack(spacing: 4) {
-                                Circle().fill(h.healthTint).frame(width: 6, height: 6)
-                                Text(h.label).font(.caption2).lineLimit(1)
-                                Text(h.latencyLabel).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(Color.primary.opacity(0.05)))
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-            }
-        }
-        .task {
-            await dev.loadUsageChips(force: false)
-            await dev.refreshUsageIfStale(minInterval: 60)
-        }
-    }
-}
-
 /// One crisp line at the top of the sidebar footer: the two tightest providers (`Claude 42% · Codex 18%`) with a
 /// subtle dot when a limit runs warm (≥70%) or critical (≥90% or blocked), else today's tokens. Tap opens usage.
 struct SidebarMiniUsageBar: View {
@@ -555,7 +479,8 @@ struct HostHealthStrip: View {
                     Task {
                         async let r: () = dev.reload()
                         async let a: () = dev.loadAttention(host: next)
-                        _ = await (r, a)
+                        async let o: () = dev.loadOpenAsks(host: next)
+                        _ = await (r, a, o)
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -593,7 +518,8 @@ struct HostHealthStrip: View {
                             Task {
                                 async let r: () = dev.reload()
                                 async let a: () = dev.loadAttention(host: next)
-                                _ = await (r, a)
+                                async let o: () = dev.loadOpenAsks(host: next)
+                                _ = await (r, a, o)
                             }
                         } label: {
                             Label("\(h.label)\(h.latencyLabel.isEmpty ? "" : " · \(h.latencyLabel)")", systemImage: dev.hostFilter == h.id ? "checkmark" : "server.rack")

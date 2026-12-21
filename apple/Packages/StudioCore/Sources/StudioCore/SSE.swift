@@ -1,18 +1,184 @@
 import Foundation
 
-public struct SSEMessage: Sendable {
+public struct SSEMessage: Sendable, Equatable {
     public var event: String
     public var id: String?
     public var data: String
+    /// Optional server-suggested reconnect delay in milliseconds (`retry:` field).
+    public var retry: Int?
+
+    public init(event: String, id: String? = nil, data: String, retry: Int? = nil) {
+        self.event = event
+        self.id = id
+        self.data = data
+        self.retry = retry
+    }
 }
 
-/// A minimal Server-Sent Events reader over URLSession bytes. The caller owns reconnection.
+/// Incremental WHATWG Server-Sent Events parser operating on raw UTF-8 byte streams.
+/// Handles `\n`, `\r\n`, and `\r` line endings, blank-line event dispatch, multi-line `data:` joined by `\n`,
+/// `retry:` millisecond hints, leading UTF-8 BOM stripping, and an 8 MB single-event memory cap.
+struct SSEParser: Sendable {
+    static let defaultMaxEventBytes = 8 * 1024 * 1024
+
+    let maxEventBytes: Int
+    private var lineBuffer: [UInt8] = []
+    private var sawCR = false
+    private var checkedBOM = false
+    private var bomProbe: [UInt8] = []
+
+    private var eventName = ""
+    private var eventId: String?
+    private var dataLines: [String] = []
+    private var eventBytes = 0
+    private var retryMs: Int?
+
+    init(maxEventBytes: Int = defaultMaxEventBytes) {
+        self.maxEventBytes = maxEventBytes
+        self.lineBuffer.reserveCapacity(1024)
+    }
+
+    mutating func feed(_ byte: UInt8) throws -> SSEMessage? {
+        if !checkedBOM {
+            bomProbe.append(byte)
+            let expected: [UInt8] = [0xEF, 0xBB, 0xBF]
+            if bomProbe.count < 3 {
+                if bomProbe[bomProbe.count - 1] == expected[bomProbe.count - 1] {
+                    return nil
+                }
+                checkedBOM = true
+                let replay = bomProbe
+                bomProbe.removeAll(keepingCapacity: false)
+                var yielded: SSEMessage?
+                for b in replay {
+                    if let m = try processByte(b) { yielded = m }
+                }
+                return yielded
+            } else {
+                checkedBOM = true
+                let replay = bomProbe
+                bomProbe.removeAll(keepingCapacity: false)
+                if replay == expected {
+                    return nil
+                }
+                var yielded: SSEMessage?
+                for b in replay {
+                    if let m = try processByte(b) { yielded = m }
+                }
+                return yielded
+            }
+        }
+        return try processByte(byte)
+    }
+
+    mutating func feed<S: Sequence>(_ bytes: S) throws -> [SSEMessage] where S.Element == UInt8 {
+        var out: [SSEMessage] = []
+        for b in bytes {
+            if let m = try feed(b) { out.append(m) }
+        }
+        return out
+    }
+
+    /// Flushes any buffered BOM probe bytes if the stream closed after 1–2 bytes.
+    /// Per WHATWG SSE spec, an unterminated event without a trailing blank line is NOT dispatched on EOF.
+    mutating func finish() {
+        bomProbe.removeAll(keepingCapacity: false)
+        lineBuffer.removeAll(keepingCapacity: false)
+        dataLines.removeAll(keepingCapacity: false)
+        eventName = ""
+        eventBytes = 0
+    }
+
+    private mutating func processByte(_ byte: UInt8) throws -> SSEMessage? {
+        if byte == 0x0A { // '\n'
+            if sawCR {
+                sawCR = false
+                return nil
+            }
+            return try finishLine()
+        }
+        if byte == 0x0D { // '\r'
+            sawCR = true
+            return try finishLine()
+        }
+        sawCR = false
+        if eventBytes + lineBuffer.count + 1 > maxEventBytes {
+            throw APIError.server(
+                status: 413,
+                code: "sse_event_too_large",
+                message: "실시간 이벤트 크기가 제한(8MB)을 넘었어요."
+            )
+        }
+        lineBuffer.append(byte)
+        return nil
+    }
+
+    private mutating func finishLine() throws -> SSEMessage? {
+        if lineBuffer.isEmpty {
+            return dispatch()
+        }
+        let line = String(decoding: lineBuffer, as: UTF8.self)
+        let lineLen = lineBuffer.count
+        lineBuffer.removeAll(keepingCapacity: true)
+
+        if line.hasPrefix(":") {
+            return nil
+        }
+        let (field, value) = SSE.split(line)
+        switch field {
+        case "event":
+            eventName = value
+        case "data":
+            eventBytes += lineLen
+            if eventBytes > maxEventBytes {
+                throw APIError.server(
+                    status: 413,
+                    code: "sse_event_too_large",
+                    message: "실시간 이벤트 크기가 제한(8MB)을 넘었어요."
+                )
+            }
+            dataLines.append(value)
+        case "id":
+            if !value.contains("\0") {
+                eventId = value
+            }
+        case "retry":
+            if !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }), let ms = Int(value) {
+                retryMs = ms
+            }
+        default:
+            break
+        }
+        return nil
+    }
+
+    private mutating func dispatch() -> SSEMessage? {
+        defer {
+            eventName = ""
+            dataLines.removeAll(keepingCapacity: true)
+            eventBytes = 0
+        }
+        guard !dataLines.isEmpty else { return nil }
+        let msg = SSEMessage(
+            event: eventName.isEmpty ? "message" : eventName,
+            id: eventId,
+            data: dataLines.joined(separator: "\n"),
+            retry: retryMs
+        )
+        return msg
+    }
+}
+
+/// A standard WHATWG Server-Sent Events reader over URLSession bytes. The caller owns reconnection.
 public enum SSE {
     /// With `announceOpen`, the first message is this event as soon as the server accepted the stream.
     public static let openEvent = "ax-open"
 
     /// Default client-side keepalive watchdog timeout (daemon sends `: keepalive` every 20-25s).
     public static let defaultKeepaliveTimeout: Duration = .seconds(60)
+
+    /// Single-event payload size cap (8 MB).
+    public static let maxEventBytes = SSEParser.defaultMaxEventBytes
 
     /// Dedicated URLSession tuned for long-lived SSE streams.
     public static let defaultSession: URLSession = {
@@ -59,16 +225,35 @@ public enum SSE {
         }
     }
 
+    private static func inferredBaseURL(for requestURL: URL) -> URL {
+        guard var comps = URLComponents(url: requestURL, resolvingAgainstBaseURL: false) else {
+            return requestURL
+        }
+        if let range = comps.path.range(of: "/m/v1/app/") {
+            comps.path = String(comps.path[..<range.lowerBound])
+        } else {
+            comps.path = ""
+        }
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url ?? requestURL
+    }
+
     public static func stream(
         _ request: URLRequest,
         session: URLSession? = nil,
+        baseURL: URL? = nil,
         announceOpen: Bool = false,
-        keepaliveTimeout: Duration = SSE.defaultKeepaliveTimeout
+        keepaliveTimeout: Duration = SSE.defaultKeepaliveTimeout,
+        maxEventBytes: Int = SSE.maxEventBytes
     ) -> AsyncThrowingStream<SSEMessage, Error> {
         let effectiveSession: URLSession = {
             if let session, session !== URLSession.shared { return session }
             return defaultSessionOverride ?? defaultSession
         }()
+        let redirectDelegate: APIRedirectDelegate? = (baseURL ?? request.url.map(inferredBaseURL)).map {
+            APIRedirectDelegate(baseURL: $0, blockExternal: true)
+        }
         return AsyncThrowingStream { continuation in
             let state = WatchdogState()
             let task = Task {
@@ -79,7 +264,7 @@ public enum SSE {
                     r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     r.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                     r.timeoutInterval = 60
-                    let (bytes, response) = try await effectiveSession.bytes(for: r)
+                    let (bytes, response) = try await effectiveSession.bytes(for: r, delegate: redirectDelegate)
                     if let http = response as? HTTPURLResponse {
                         if !(200..<300).contains(http.statusCode) {
                             var errData = Data()
@@ -113,28 +298,20 @@ public enum SSE {
                             }
                         }
                     }
-                    var event = "message", id: String?, data: [String] = []
-                    for try await line in bytes.lines {
-                        // Reset keepalive watchdog on EVERY line, including `: keepalive` comments.
-                        state.touch()
-                        // `lines` drops empty lines, so a new `event:`/`id:` after data marks the boundary too.
-                        if line.hasPrefix(":") { continue }
-                        let (field, value) = split(line)
-                        if (field == "event" || field == "id") && !data.isEmpty {
-                            continuation.yield(SSEMessage(event: event, id: id, data: data.joined(separator: "\n")))
-                            event = "message"; id = nil; data = []
+                    var parser = SSEParser(maxEventBytes: maxEventBytes)
+                    var bytesSinceTouch = 0
+                    for try await byte in bytes {
+                        bytesSinceTouch += 1
+                        if byte == 0x0A || byte == 0x0D || bytesSinceTouch >= 4096 {
+                            // Reset keepalive watchdog on line boundaries (including `: keepalive`) and large chunks.
+                            state.touch()
+                            bytesSinceTouch = 0
                         }
-                        switch field {
-                        case "event": event = value
-                        case "id": id = value
-                        case "data":
-                            data.append(value)
-                            // Every server here sends one data line per event: flush right away so nothing waits for the next one.
-                            continuation.yield(SSEMessage(event: event, id: id, data: data.joined(separator: "\n")))
-                            event = "message"; id = nil; data = []
-                        default: break
+                        if let msg = try parser.feed(byte) {
+                            continuation.yield(msg)
                         }
                     }
+                    parser.finish()
                     if state.isTimedOut {
                         continuation.finish(throwing: APIError.offline)
                     } else {

@@ -39,44 +39,6 @@ private struct AIReadableWidth: ViewModifier {
     }
 }
 
-/// One number with a caption: "호출 173회", "CPU 15%".
-struct AIStatTile: View {
-    var title: String
-    var value: String
-    var detail: String? = nil
-    var symbol: String? = nil
-    var tint: Color = .accentColor
-    /// 0…1 draws a thin meter under the number (memory, disk, failure rate).
-    var meter: Double? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                if let symbol { Image(systemName: symbol).foregroundStyle(tint) }
-                Text(title).foregroundStyle(.secondary)
-            }
-            .font(.caption.weight(.medium))
-            .lineLimit(1)
-            Text(value).font(.title2.bold()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
-            if let meter {
-                GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.quaternary)
-                        Capsule().fill(tint.gradient).frame(width: max(4, g.size.width * min(max(meter, 0), 1)))
-                    }
-                }
-                .frame(height: 5)
-            }
-            if let detail {
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(14)
-        .card(cornerRadius: 18)
-    }
-}
-
 /// A titled card: "모델별" header with an optional count / trailing control, then the content.
 struct AICard<Content: View, Trailing: View>: View {
     var title: String
@@ -174,33 +136,6 @@ struct AIShareBar: View {
             }
         }
         .frame(height: 6)
-    }
-}
-
-/// Toggle chips above a long list: "전체 179 · 켜짐 62 · 문제 1".
-struct AIFilterChips<Value: Hashable>: View {
-    var options: [(value: Value, label: String, count: Int?, tint: Color)]
-    @Binding var selection: Value
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(options.indices, id: \.self) { i in
-                    let o = options[i]
-                    let on = selection == o.value
-                    Button { withAnimation(.snappy) { selection = o.value } } label: {
-                        HStack(spacing: 4) {
-                            Text(o.label)
-                            if let c = o.count { Text("\(c)").monospacedDigit().foregroundStyle(on ? Color.white.opacity(0.85) : o.tint) }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .foregroundStyle(on ? Color.white : Color.primary)
-                        .background(on ? AnyShapeStyle(o.tint) : AnyShapeStyle(Color.primary.opacity(0.06)), in: .capsule)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
     }
 }
 

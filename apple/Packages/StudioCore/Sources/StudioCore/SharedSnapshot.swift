@@ -42,15 +42,25 @@ public struct SharedSnapshot: Codable, Sendable, Hashable {
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)?.appending(path: "ax-studio-snapshot.json")
     }
 
+    private static let stateLock = NSLock()
+    nonisolated(unsafe) private static var cachedSnapshot: SharedSnapshot?
+    private static let writeQueue = DispatchQueue(label: "dev.axstudio.shared-snapshot", qos: .utility)
+    nonisolated(unsafe) private static var pendingWorkItem: DispatchWorkItem?
+    static let writeDebounceSeconds: TimeInterval = 0.25
+
     public static var current: SharedSnapshot? {
-        guard let url, let data = try? Data(contentsOf: url) else { return nil }
-        return try? AXJSON.decoder.decode(SharedSnapshot.self, from: data)
+        if let cached = stateLock.withLock({ cachedSnapshot }) { return cached }
+        guard let url, let data = try? Data(contentsOf: url),
+              let decoded = try? AXJSON.decoder.decode(SharedSnapshot.self, from: data) else { return nil }
+        stateLock.withLock {
+            if cachedSnapshot == nil { cachedSnapshot = decoded }
+        }
+        return decoded
     }
 
     public static func write(_ s: SharedSnapshot) {
-        guard let url, let data = try? AXJSON.encoder.encode(s) else { return }
-        try? data.write(to: url, options: .atomic)
-        onWrite?()
+        stateLock.withLock { cachedSnapshot = s }
+        scheduleDiskWrite()
     }
 
     public static func update(_ change: (inout SharedSnapshot) -> Void) {
@@ -58,6 +68,21 @@ public struct SharedSnapshot: Codable, Sendable, Hashable {
         change(&s)
         s.updatedAt = .now
         write(s)
+    }
+
+    private static func scheduleDiskWrite() {
+        writeQueue.async {
+            pendingWorkItem?.cancel()
+            let item = DispatchWorkItem {
+                guard let snapshot = stateLock.withLock({ cachedSnapshot }),
+                      let url,
+                      let data = try? AXJSON.encoder.encode(snapshot) else { return }
+                try? data.write(to: url, options: .atomic)
+                onWrite?()
+            }
+            pendingWorkItem = item
+            writeQueue.asyncAfter(deadline: .now() + writeDebounceSeconds, execute: item)
+        }
     }
 
     /// The app sets this to reload widget timelines.

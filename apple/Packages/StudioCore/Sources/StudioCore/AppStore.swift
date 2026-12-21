@@ -79,7 +79,7 @@ public final class AppStore {
     public private(set) var bots: BotsView?
     public private(set) var lastSeq = 0
     public private(set) var oldestLoadedSeq = 0
-    public var pending: [PendingMessage] = [] { didSet { savePending() } }
+    public var pending: [PendingMessage] = [] { didSet { if !suppressPendingSave { savePending() } } }
     public var lastError: String? { didSet { if let e = lastError { toast = e } } }
     /// A short line shown at the bottom for a few seconds.
     public var toast: String?
@@ -104,6 +104,13 @@ public final class AppStore {
     @ObservationIgnored private var answeringCards: [String: UUID] = [:]
     @ObservationIgnored private var pendingReactions: [Int: [String]] = [:]
     @ObservationIgnored private var seen = Set<Int>()
+    @ObservationIgnored private var suppressPendingSave = false
+    @ObservationIgnored private var inFlightPendingIds = Set<String>()
+    @ObservationIgnored private var backfillTask: Task<Void, Never>?
+    @ObservationIgnored private var backfillTaskId: UUID?
+    @ObservationIgnored private var backfillGen = 0
+    @ObservationIgnored public private(set) var isAppActive = true
+    @ObservationIgnored private var activeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var streamTaskId: UUID?
     @ObservationIgnored private var disconnectGraceTask: Task<Void, Never>?
@@ -166,26 +173,45 @@ public final class AppStore {
             capabilities = Capabilities(); capabilitiesLoaded = false
             status = nil
             timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; pendingReactions = [:]; readSeq = [:]
-            channels = []; bots = nil; pending = []; seen = []; lastSeq = 0; oldestLoadedSeq = 0
+            channels = []; bots = nil; seen = []; lastSeq = 0; oldestLoadedSeq = 0
+            suppressPendingSave = true
+            pending = []
+            suppressPendingSave = false
+            inFlightPendingIds.removeAll()
             replyDraft = [:]; lastError = nil; toast = nil
             UserDefaults.standard.removeObject(forKey: oldPendingKey)
         }
         if let oldClient { _ = try? await oldClient.post("unpair", as: OKResponse.self) }
     }
 
-    func adopt(_ c: ServerConfig) {
-        let switching = config.map { $0.baseURL != c.baseURL || $0.deviceId != c.deviceId } ?? false
-        let tokenChanged = config.map { $0.token != c.token } ?? false
+    func adopt(_ c: ServerConfig, serverId: String? = nil) {
+        let prev = config
+        let urlChanged = prev.map { $0.baseURL != c.baseURL } ?? false
+        let deviceChanged = prev.map { $0.deviceId != c.deviceId } ?? false
+        let tokenChanged = prev.map { $0.token != c.token } ?? false
+        // Switching transport (e.g. Tailscale <-> Cloud Relay) for the same paired server/device
+        // preserves timelines, cards, outbox, and file caches while immediately resetting the client/stream.
+        let sameServerTransportSwitch: Bool = {
+            guard let prev, urlChanged else { return false }
+            let sameDeviceAndToken = !prev.deviceId.isEmpty && prev.deviceId == c.deviceId && prev.token == c.token
+            let sameServerId = serverId.map { !$0.isEmpty && status?.serverId == $0 } ?? false
+            return sameDeviceAndToken || sameServerId
+        }()
+        let switching = prev != nil && (urlChanged || deviceChanged) && !sameServerTransportSwitch
         if switching {
             stop()
             capabilities = Capabilities(); capabilitiesLoaded = false
             status = nil
             timelines = [:]; openCards = [:]; closedCards = [:]; reactions = [:]; pendingReactions = [:]; readSeq = [:]
-            channels = []; bots = nil; pending = []; seen = []; lastSeq = 0; oldestLoadedSeq = 0
+            channels = []; bots = nil; seen = []; lastSeq = 0; oldestLoadedSeq = 0
+            suppressPendingSave = true
+            pending = []
+            suppressPendingSave = false
+            inFlightPendingIds.removeAll()
             replyDraft = [:]
             let fc = fileCache
             Task { await fc.resetForServerSwitch() }
-        } else if tokenChanged {
+        } else if tokenChanged || sameServerTransportSwitch {
             stop()
         }
         config = c
@@ -193,10 +219,11 @@ public final class AppStore {
         connection = .connecting
         cache.scope = Self.cacheScope(c)
         for e in cache.load() { ingest(e, live: false) }
+        restorePendingOutbox()
     }
 
     /// One cache per server (origin + normalized path prefix) + device, so another server or relay tenant's lines never show up here.
-    static func cacheScope(_ c: ServerConfig) -> String {
+    public static func cacheScope(_ c: ServerConfig) -> String {
         let pathPrefix = APIClient.normalizedPathPrefix(of: c.baseURL)
         let raw = "\(c.baseURL.host() ?? "")-\(c.baseURL.port ?? 0)-\(pathPrefix)-\(c.deviceId)"
         return String(raw.map { $0.isLetter || $0.isNumber || $0 == "-" ? $0 : "_" })
@@ -231,7 +258,40 @@ public final class AppStore {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(45))
                 guard !Task.isCancelled, let self, self.lifecycle == generation else { break }
+                guard self.isAppActive else { continue }
                 await self.refreshRooms()
+            }
+        }
+    }
+
+    public func setAppActive(_ active: Bool) {
+        isAppActive = active
+        if active {
+            resumeActiveWaiters()
+        }
+    }
+
+    private func resumeActiveWaiters() {
+        let waiters = Array(activeWaiters.values)
+        activeWaiters.removeAll()
+        for w in waiters { w.resume() }
+    }
+
+    private func waitUntilAppActive() async {
+        while !isAppActive && !Task.isCancelled {
+            let waiterId = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if isAppActive || Task.isCancelled {
+                        cont.resume()
+                    } else {
+                        activeWaiters[waiterId] = cont
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.activeWaiters.removeValue(forKey: waiterId)?.resume()
+                }
             }
         }
     }
@@ -239,15 +299,19 @@ public final class AppStore {
     public func stop() {
         lifecycle += 1
         answeringCards.removeAll()
+        inFlightPendingIds.removeAll()
         cancelDisconnectGrace()
         streamIsConnected = false
         streamTaskId = nil
         streamTask?.cancel(); streamTask = nil
         refreshTask?.cancel(); refreshTask = nil
+        backfillTask?.cancel(); backfillTask = nil; backfillTaskId = nil
+        resumeActiveWaiters()
     }
 
     /// Called when the app comes back to the foreground or when the user taps Reconnect.
     public func resume(forceReconnect: Bool = false) async {
+        setAppActive(true)
         guard client != nil else { return }
         if streamTask == nil { await start(); return }
         if forceReconnect {
@@ -327,9 +391,30 @@ public final class AppStore {
     }
 
     /// Loads everything after the newest seq we know (or the last ~1500 lines on a fresh start).
+    /// Coalesces concurrent calls for the same lifecycle into a single in-flight request.
     public func backfill() async {
-        guard let client else { return }
+        guard client != nil else { return }
+        if let existing = backfillTask, backfillGen == lifecycle {
+            await existing.value
+            return
+        }
         let generation = lifecycle
+        let taskId = UUID()
+        backfillGen = generation
+        backfillTaskId = taskId
+        let task = Task<Void, Never> { [weak self] in
+            await self?.performBackfill(generation: generation)
+        }
+        backfillTask = task
+        await task.value
+        if backfillTaskId == taskId {
+            backfillTask = nil
+            backfillTaskId = nil
+        }
+    }
+
+    private func performBackfill(generation: Int) async {
+        guard let client, generation == lifecycle else { return }
         do {
             var after = lastSeq
             if after == 0 {
@@ -361,24 +446,32 @@ public final class AppStore {
                 streamIsConnected = false
             }
         }
-        var delay: Double = 1
+        var baseDelay: Double = 1
+        var delay: Double = baseDelay
         while !Task.isCancelled {
+            if !isAppActive {
+                await waitUntilAppActive()
+                if Task.isCancelled { return }
+            }
             guard let client else { return }
             var r = client.request(client.url("stream"))
             if lastSeq > 0 { r.setValue("\(lastSeq)", forHTTPHeaderField: "Last-Event-ID") }
             do {
                 // `.live` only once the server accepted the stream: flipping it early toggles the iPhone's live bar.
-                for try await m in SSE.stream(r, session: client.urlSession, announceOpen: true) {
+                for try await m in SSE.stream(r, session: client.urlSession, baseURL: client.config.baseURL, announceOpen: true) {
+                    if let retryMs = m.retry {
+                        baseDelay = min(60, max(0.5, Double(retryMs) / 1000.0))
+                    }
                     if m.event == SSE.openEvent {
                         cancelDisconnectGrace()
                         streamIsConnected = true
                         connection = .live
-                        delay = 1
+                        delay = baseDelay
                         continue
                     }
                     guard let data = m.data.data(using: .utf8), let e = try? AXJSON.decoder.decode(AppEvent.self, from: data) else { continue }
                     ingest(e, live: true)
-                    delay = 1
+                    delay = baseDelay
                 }
                 if Task.isCancelled { return } // replaced by a newer stream (resume) or stopped
                 reportTransientDisconnect(.reconnecting("스트림이 끝났어요"))
@@ -386,7 +479,18 @@ public final class AppStore {
                 if Task.isCancelled { return }
                 handle(e, transient: true)
                 if case .unauthorized = e { return }
-                if case .locked(let s) = e { try? await Task.sleep(for: .seconds(Double(s))); continue }
+                if case .locked(let s) = e {
+                    try? await Task.sleep(for: .seconds(Double(max(1, s))))
+                    continue
+                }
+                if case .rateLimited = e {
+                    delay = min(max(delay * 2, 5), 60)
+                    let jittered = delay * Double.random(in: 0.8...1.2)
+                    try? await Task.sleep(for: .seconds(jittered))
+                    if Task.isCancelled { return }
+                    await backfill()
+                    continue
+                }
             } catch is CancellationError {
                 if Task.isCancelled { return }
                 reportTransientDisconnect(.reconnecting("연결이 끊겼어요"))
@@ -394,9 +498,14 @@ public final class AppStore {
                 if Task.isCancelled { return }
                 reportTransientDisconnect(.reconnecting(error.localizedDescription))
             }
-            try? await Task.sleep(for: .seconds(delay))
+            let jittered = delay * Double.random(in: 0.8...1.2)
+            try? await Task.sleep(for: .seconds(jittered))
             if Task.isCancelled { return }
             delay = min(delay * 2, 30)
+            if !isAppActive {
+                await waitUntilAppActive()
+                if Task.isCancelled { return }
+            }
             await backfill()
         }
     }
@@ -473,7 +582,13 @@ public final class AppStore {
         } else {
             list.append(e)
         }
-        if list.count > 3000 { list.removeFirst(list.count - 3000) }
+        if list.count > 3000 {
+            let overflow = list.count - 3000
+            for removed in list.prefix(overflow) {
+                seen.remove(removed.seq)
+            }
+            list.removeFirst(overflow)
+        }
         timelines[e.room] = list
         if live {
             onEvent?(e)
@@ -530,11 +645,26 @@ public final class AppStore {
         if let data = try? JSONEncoder().encode(textOnly) { UserDefaults.standard.set(data, forKey: pendingKey) }
     }
 
-    /// Resends text messages that never reached the server (app killed, offline).
-    func flushOutbox() {
+    /// Restores persisted text-only outbox items for the active server scope into `pending` (deduplicated against loaded timelines).
+    func restorePendingOutbox() {
         guard let data = UserDefaults.standard.data(forKey: pendingKey),
               let saved = try? JSONDecoder().decode([PendingMessage].self, from: data), !saved.isEmpty else { return }
-        for p in saved where !pending.contains(where: { $0.id == p.id }) {
+        let echoedClientIds = Set(timelines.values.flatMap { $0.compactMap(\.clientId) })
+        let existingIds = Set(pending.map(\.id))
+        let toRestore = saved.filter { !existingIds.contains($0.id) && !echoedClientIds.contains($0.id) }
+        guard !toRestore.isEmpty else { return }
+        suppressPendingSave = true
+        pending.append(contentsOf: toRestore)
+        suppressPendingSave = false
+    }
+
+    /// Resends text messages that never reached the server (app killed, offline).
+    func flushOutbox() {
+        restorePendingOutbox()
+        let toSend = pending.filter { p in
+            p.imageData == nil && (p.attachments?.isEmpty ?? true) && p.seq == nil && !inFlightPendingIds.contains(p.id)
+        }
+        for p in toSend {
             send(p.text, in: p.channel, clientId: p.id, replyTo: p.replyTo)
         }
     }
@@ -547,8 +677,16 @@ public final class AppStore {
         let generation = lifecycle
         let id = clientId ?? UUID().uuidString
         let reply = capabilities.has("reply") ? replyTo : nil
-        pending.append(PendingMessage(id: id, channel: room, text: trimmed, at: .now, failed: false, replyTo: reply))
+        if let idx = pending.firstIndex(where: { $0.id == id }) {
+            pending[idx].failed = false
+        } else {
+            pending.append(PendingMessage(id: id, channel: room, text: trimmed, at: .now, failed: false, replyTo: reply))
+        }
+        inFlightPendingIds.insert(id)
         Task { [weak self] in
+            defer {
+                if let self { self.inFlightPendingIds.remove(id) }
+            }
             var body: [String: JSONValue] = ["text": .string(trimmed), "clientId": .string(id)]
             if !room.isEmpty { body["channel"] = .string(room) }
             if let reply { body["replyTo"] = .number(Double(reply.seq)) }
@@ -664,32 +802,62 @@ public final class AppStore {
                 var kind: String?
             }
             do {
-                var uploaded: [Attachment] = []
-                for f in files {
-                    let resp: UploadResp = try await client.upload("latte/attach", data: f.data, contentType: f.contentType, fileName: f.name)
-                    let att: Attachment
-                    if let a = resp.attachment {
-                        att = a
-                    } else if let aid = resp.id, let url = resp.url {
-                        att = Attachment(
-                            id: aid,
-                            name: resp.name ?? f.name,
-                            contentType: resp.contentType ?? f.contentType,
-                            size: resp.size ?? f.data.count,
-                            url: url,
-                            kind: resp.kind
-                        )
-                    } else {
-                        throw APIError.decoding("Missing attachment response")
+                let uploaded: [(Attachment, Data)] = try await withThrowingTaskGroup(of: (Int, Attachment, Data).self) { group in
+                    let maxConcurrency = 3
+                    var nextIndex = 0
+                    var results: [(Attachment, Data)?] = Array(repeating: nil, count: files.count)
+
+                    func enqueue(_ idx: Int) {
+                        let f = files[idx]
+                        group.addTask {
+                            let resp: UploadResp = try await client.upload("latte/attach", data: f.data, contentType: f.contentType, fileName: f.name)
+                            let att: Attachment
+                            if let a = resp.attachment {
+                                att = a
+                            } else if let aid = resp.id, let url = resp.url {
+                                att = Attachment(
+                                    id: aid,
+                                    name: resp.name ?? f.name,
+                                    contentType: resp.contentType ?? f.contentType,
+                                    size: resp.size ?? f.data.count,
+                                    url: url,
+                                    kind: resp.kind
+                                )
+                            } else {
+                                throw APIError.decoding("Missing attachment response")
+                            }
+                            return (idx, att, f.data)
+                        }
                     }
-                    uploaded.append(att)
-                    onUploaded?(att.url, f.data)
+
+                    let initial = min(maxConcurrency, files.count)
+                    while nextIndex < initial {
+                        enqueue(nextIndex)
+                        nextIndex += 1
+                    }
+                    do {
+                        while let (idx, att, data) = try await group.next() {
+                            results[idx] = (att, data)
+                            if nextIndex < files.count {
+                                enqueue(nextIndex)
+                                nextIndex += 1
+                            }
+                        }
+                    } catch {
+                        group.cancelAll()
+                        throw error
+                    }
+                    return results.compactMap { $0 }
                 }
                 guard let self, self.lifecycle == generation, self.client === client else { return }
+                for (att, data) in uploaded {
+                    onUploaded?(att.url, data)
+                }
+                let uploadedAttachments = uploaded.map(\.0)
                 var body: [String: JSONValue] = [
                     "text": .string(trimmed),
                     "clientId": .string(id),
-                    "attachments": .array(uploaded.map { a in
+                    "attachments": .array(uploadedAttachments.map { a in
                         var obj: [String: JSONValue] = [
                             "id": .string(a.id),
                             "name": .string(a.name),

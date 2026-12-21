@@ -66,25 +66,49 @@ extension JSONValue: ExpressibleByStringLiteral, ExpressibleByBooleanLiteral, Ex
 }
 
 public enum AXJSON {
-    /// ISO 8601 with or without fractional seconds, plus plain dates (yyyy-MM-dd).
-    public static func parseDate(_ s: String) -> Date? {
-        if let d = try? Date(s, strategy: .iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .omitted)) { return d }
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: s) { return d }
-        f1.formatOptions = [.withInternetDateTime]
-        if let d = f1.date(from: s) { return d }
+    private static let isoFractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    private static let formatterLock = NSLock()
+    nonisolated(unsafe) private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let isoBasicFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let localMinuteFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.timeZone = TimeZone(identifier: "Asia/Seoul")
-        for format in ["yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd"] {
-            df.dateFormat = format
-            if let d = df.date(from: s) { return d }
+        df.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        return df
+    }()
+    private static let localDayFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(identifier: "Asia/Seoul")
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    /// ISO 8601 with or without fractional seconds, plus plain dates (yyyy-MM-dd).
+    public static func parseDate(_ s: String) -> Date? {
+        if let d = try? Date(s, strategy: isoFractionalStyle) { return d }
+        if let d = try? Date(s, strategy: isoStyle) { return d }
+        return formatterLock.withLock {
+            if let d = isoFractionalFormatter.date(from: s) { return d }
+            if let d = isoBasicFormatter.date(from: s) { return d }
+            if let d = localMinuteFormatter.date(from: s) { return d }
+            if let d = localDayFormatter.date(from: s) { return d }
+            return nil
         }
-        return nil
     }
 
-    public static var decoder: JSONDecoder {
+    public static let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .custom { dec in
             let c = try dec.singleValueContainer()
@@ -94,13 +118,13 @@ public enum AXJSON {
             throw DecodingError.dataCorruptedError(in: c, debugDescription: "bad date \(s)")
         }
         return d
-    }
+    }()
 
-    public static var encoder: JSONEncoder {
+    public static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
         return e
-    }
+    }()
 }
 
 /// Decodes to nil instead of failing the whole payload when one field has an unexpected shape.

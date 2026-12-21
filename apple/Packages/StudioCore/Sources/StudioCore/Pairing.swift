@@ -22,11 +22,20 @@ public struct PairLink: Equatable, Sendable {
         self.accessClientSecret = accessClientSecret
     }
 
+    /// Validates that `url` uses strictly `http` or `https` and carries a non-empty host.
+    public static func isValidHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else { return false }
+        return true
+    }
+
     /// `axstudio://pair?u=<baseUrl>&n=<nonce>&c=<code>` (or the same query on an https link).
     public init?(string: String) {
         guard let comps = URLComponents(string: string.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
         let items = Dictionary((comps.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
-        guard let u = items["u"], let url = URL(string: u), url.scheme?.hasPrefix("http") == true, let n = items["n"], !n.isEmpty else { return nil }
+        guard let u = items["u"], let url = URL(string: u), Self.isValidHTTPURL(url), let n = items["n"], !n.isEmpty else { return nil }
         baseURL = url; nonce = n; code = items["c"].flatMap { $0.isEmpty ? nil : $0 }
         accessClientId = items["ci"].flatMap { $0.isEmpty ? nil : $0 }
         accessClientSecret = items["cs"].flatMap { $0.isEmpty ? nil : $0 }
@@ -68,6 +77,7 @@ public enum Pairing {
     }
 
     public static func pair(_ link: PairLink, code: String, session: URLSession = .shared) async throws -> ServerConfig {
+        guard PairLink.isValidHTTPURL(link.baseURL) else { throw Failure.bad }
         var r = URLRequest(url: link.baseURL.appending(path: "m/p/\(link.nonce)/app"))
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -76,14 +86,26 @@ public enum Pairing {
         r.httpBody = try JSONEncoder().encode(["code": code])
         ServerConfig(baseURL: link.baseURL, token: "", deviceId: "", deviceName: "", accessClientId: link.accessClientId, accessClientSecret: link.accessClientSecret).applyAccess(to: &r)
         r.timeoutInterval = 20
+        let redirectDelegate = APIRedirectDelegate(baseURL: link.baseURL, blockExternal: true)
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: r) } catch { throw Failure.unreachable }
+        do { (data, response) = try await session.data(for: r, delegate: redirectDelegate) } catch { throw Failure.unreachable }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         switch status {
         case 200:
-            guard let token = reply?.token, let id = reply?.deviceId else { throw Failure.bad }
-            let base = reply?.baseUrl.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? link.baseURL
+            guard let token = reply?.token, !token.isEmpty, let id = reply?.deviceId, !id.isEmpty else { throw Failure.bad }
+            let base: URL
+            if let rawBase = reply?.baseUrl, !rawBase.isEmpty {
+                guard let candidate = URL(string: rawBase), PairLink.isValidHTTPURL(candidate) else {
+                    throw Failure.bad
+                }
+                if link.baseURL.scheme?.lowercased() == "https", candidate.scheme?.lowercased() != "https" {
+                    throw Failure.bad
+                }
+                base = candidate
+            } else {
+                base = link.baseURL
+            }
             return ServerConfig(baseURL: base, token: token, deviceId: id, deviceName: reply?.deviceName ?? "기기",
                                 accessClientId: link.accessClientId, accessClientSecret: link.accessClientSecret)
         case 403: throw Failure.wrongCode(attemptsLeft: reply?.attemptsLeft)
@@ -124,12 +146,35 @@ public enum CredentialStore {
 
     @discardableResult
     public static func save(_ config: ServerConfig) -> Bool {
-        guard let url = fileURL, let data = try? JSONEncoder().encode(config) else { return false }
-        do {
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        guard let url = fileURL else { return false }
+        return save(config, to: url)
+    }
+
+    @discardableResult
+    static func save(_ config: ServerConfig, to url: URL) -> Bool {
+        guard let data = try? JSONEncoder().encode(config) else { return false }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmpURL = dir.appending(path: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        var moved = false
+        defer {
+            if !moved { try? fm.removeItem(at: tmpURL) }
+        }
+        guard fm.createFile(atPath: tmpURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            return false
+        }
+        if rename(tmpURL.path, url.path) == 0 {
+            moved = true
             return true
-        } catch { return false }
+        }
+        do {
+            _ = try fm.replaceItemAt(url, withItemAt: tmpURL)
+            moved = true
+            return true
+        } catch {
+            return false
+        }
     }
 
     public static func clear() { if let url = fileURL { try? FileManager.default.removeItem(at: url) } }
@@ -149,17 +194,29 @@ public enum CredentialStore {
         return try? JSONDecoder().decode(ServerConfig.self, from: data)
     }
 
+    private static func upsertKeychain(query base: [String: Any], data: Data) -> OSStatus {
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        var status = SecItemUpdate(base as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        return status
+    }
+
     @discardableResult
     public static func save(_ config: ServerConfig) -> Bool {
         guard let data = try? JSONEncoder().encode(config) else { return false }
-        SecItemDelete(query() as CFDictionary)
         var q = query()
-        q[kSecValueData as String] = data
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        var status = SecItemAdd(q as CFDictionary, nil)
+        var status = upsertKeychain(query: q, data: data)
         if status != errSecSuccess {
             q.removeValue(forKey: kSecAttrAccessGroup as String)
-            status = SecItemAdd(q as CFDictionary, nil)
+            status = upsertKeychain(query: q, data: data)
         }
         #if targetEnvironment(simulator)
         // Unsigned simulator builds have no keychain entitlement; keep the dev token in defaults there only.

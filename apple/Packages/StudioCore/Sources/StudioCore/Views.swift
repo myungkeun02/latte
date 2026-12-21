@@ -134,48 +134,6 @@ public struct BotsView: Decodable, Sendable {
 
 public struct ApprovalsView: Decodable, Sendable { public var cards: [AppEvent] }
 
-public struct UsageView: Decodable, Sendable {
-    public struct Row: Decodable, Sendable, Hashable {
-        public var calls: Double?
-        public var failures: Double?
-        public var costUsd: Double?
-        public var costKrw: Double?
-        public var model: String?
-        public var providerId: String?
-        public var purpose: String?
-        public var label: String?
-        public var botId: String?
-        public var name: String?
-        public var date: String?
-    }
-    public var period: String?
-    public var totals: Row?
-    public var byModel: [Row]?
-    public var byPurpose: [Row]?
-    public var byBot: [Row]?
-    public var daily: [Row]?
-}
-
-public struct ProvidersView: Decodable, Sendable {
-    public struct Provider: Decodable, Sendable, Hashable, Identifiable {
-        public var id: String
-        public var label: String
-        public var connected: Bool?
-        public var status: String?
-        public var detail: String?
-        public var keyHint: String?
-        public var models: [String]?
-        public var help: String?
-    }
-    public var providers: [Provider]
-}
-
-public struct HealthView: Decodable, Sendable {
-    public struct Check: Decodable, Sendable, Hashable, Identifiable { public var id: String; public var label: String; public var status: String; public var detail: String? }
-    public var summary: String?
-    public var checks: [Check]
-}
-
 public struct DevicesView: Decodable, Sendable {
     public struct Device: Decodable, Sendable, Hashable, Identifiable {
         public var id: String

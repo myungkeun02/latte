@@ -4,12 +4,12 @@ import Observation
 /// The 개발 tab: every coding session on both Macs, live turns, PRs, diffs and previews.
 @MainActor @Observable
 public final class DevStore {
-    public internal(set) var hosts: [DevHost] = []
+    public internal(set) var hosts: [DevHost] = [] { didSet { invalidateOpenAsksIndex() } }
     public private(set) var models: [DevModel] = []
     public private(set) var repos: [DevRepo] = []
     /// 개발 탭 projects (workspace project groups). Empty on servers without projects.
     public private(set) var projects: [DevProject] = []
-    public private(set) var sessions: [DevSession] = []
+    public private(set) var sessions: [DevSession] = [] { didSet { invalidateOpenAsksIndex() } }
     public private(set) var nextCursor: String?
     public private(set) var total = 0
     public private(set) var counts: [String: Int] = [:]
@@ -23,12 +23,12 @@ public final class DevStore {
 
     public var query = ""
     public var sourceFilter: String? = nil
-    public var hostFilter: String? = nil
+    public var hostFilter: String? = nil { didSet { invalidateOpenAsksIndex() } }
     /// Also list what the server hides by default (archived and old desktop sessions): `all=1`.
     public var showHidden = false
 
     /// Open session details by id, with live turns.
-    public internal(set) var details: [String: DevSession] = [:]
+    public internal(set) var details: [String: DevSession] = [:] { didSet { invalidateOpenAsksIndex() } }
     public private(set) var prs: [String: [DevPR]] = [:]
     public private(set) var diffs: [String: DevDiff] = [:]
     public private(set) var preview: DevPreview?
@@ -42,13 +42,13 @@ public final class DevStore {
     public private(set) var issuesByKey: [String: DevIssueList] = [:]
     public private(set) var issuesErrors: [String: String] = [:]
     /// Folders, pins and archive for the list (server view `devorg`).
-    public internal(set) var org = DevOrg()
+    public internal(set) var org = DevOrg() { didSet { invalidateOpenAsksIndex() } }
     /// Unified "Needs You" attention queue (`GET views/devstudio?attention=1`, Phase 1).
     public internal(set) var attention: DevAttentionSnapshot?
     /// Open `ask_owner` questions across all hosts (`GET views/devstudio?asks=1`, kept live via SSE).
-    public internal(set) var openAsks: [DevOwnerAsk] = []
+    public internal(set) var openAsks: [DevOwnerAsk] = [] { didSet { invalidateOpenAsksIndex() } }
     /// Standalone or child-routed `owner_ask` cards per viewing session (keeps routed cards & collapsed answers visible).
-    public internal(set) var sessionAsks: [String: [DevOwnerAsk]] = [:]
+    public internal(set) var sessionAsks: [String: [DevOwnerAsk]] = [:] { didSet { invalidateOpenAsksIndex() } }
     /// Latest error returned by `answerAsk` so cards can display a specific Korean toast without clobbering list errors.
     public private(set) var lastAskError: String?
     /// Latest unified usage telemetry (`GET views/usage?period=7d`, Phase 2) for per-session badges & fleet warnings.
@@ -84,6 +84,31 @@ public final class DevStore {
     @ObservationIgnored private var draftFilesOrder: [String] = []
     @ObservationIgnored private var draftSelectionOrder: [String] = []
     public static let maxCachedDraftSessions = 20
+    public static let maxCachedDetails = 40
+    public static let maxCachedDiffs = 30
+    public static let maxCachedPRs = 30
+    public static let maxCachedIssueLists = 30
+    public static let maxCachedFanoutCompares = 20
+
+    @ObservationIgnored private var detailsOrder: [String] = []
+    @ObservationIgnored private var diffsOrder: [String] = []
+    @ObservationIgnored private var prsOrder: [String] = []
+    @ObservationIgnored private var issuesOrder: [String] = []
+    @ObservationIgnored private var fanoutComparesOrder: [String] = []
+
+    /// Observable revision bumped whenever any open-ask input changes so memoized queries track cleanly in SwiftUI.
+    private var openAsksRevision: UInt64 = 0
+    private struct EffectiveOpenAsksIndex {
+        var all: [DevOwnerAsk]
+        var bySession: [String: [DevOwnerAsk]]
+        var rawBySession: [String: [DevOwnerAsk]]
+    }
+    @ObservationIgnored private var cachedOpenAsksIndex: EffectiveOpenAsksIndex?
+
+    private func invalidateOpenAsksIndex() {
+        cachedOpenAsksIndex = nil
+        openAsksRevision &+= 1
+    }
 
     @ObservationIgnored private var listStream: Task<Void, Never>?
     @ObservationIgnored private var listStreamId: UUID?
@@ -94,8 +119,9 @@ public final class DevStore {
     @ObservationIgnored var lastPingAt: Date = .distantPast
     @ObservationIgnored private var reconnectGen = 0
     @ObservationIgnored var loadingUsage = false
-    /// Whether the app is currently active/foregrounded; background polling pauses to avoid unnecessary server load.
+    /// Whether the app is currently active/foregrounded; background polling and stream reconnects pause while inactive.
     @ObservationIgnored public private(set) var isAppActive = true
+    @ObservationIgnored private var activeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// Last applied SSE event ID per session so foreground reconnects resume without replaying duplicate deltas.
     @ObservationIgnored var lastEventIds: [String: String] = [:]
     @ObservationIgnored internal private(set) var usageChipsGen = 0
@@ -107,35 +133,44 @@ public final class DevStore {
     @ObservationIgnored private var usageChipsPollTask: Task<Void, Never>?
     @ObservationIgnored private var lastUsageChipsToken: String?
     @ObservationIgnored private var hasInitializedUsageToken = false
+    private struct ConnectionIdentity: Equatable {
+        var baseURL: URL
+        var deviceId: String
+        var token: String
+    }
+    @ObservationIgnored private var lastConnectionIdentity: ConnectionIdentity?
     /// Bumped by every reload(): only the newest one may apply its answer or clear `loading`.
     @ObservationIgnored private var reloadGen = 0
     @ObservationIgnored private var listRequestGen = 0
     @ObservationIgnored private var attentionGen = 0
     @ObservationIgnored private var asksGen = 0
-    @ObservationIgnored private var asksLoadedFromServer = false
+    @ObservationIgnored private var asksLoadedFromServer = false { didSet { invalidateOpenAsksIndex() } }
     /// True once a global (`host == nil`) `?asks=1` load succeeded; scoped loads only cover `asksLoadedHosts`.
-    @ObservationIgnored private var asksLoadedAllHosts = false
-    @ObservationIgnored private var asksLoadedHosts: Set<String> = []
+    @ObservationIgnored private var asksLoadedAllHosts = false { didSet { invalidateOpenAsksIndex() } }
+    @ObservationIgnored private var asksLoadedHosts: Set<String> = [] { didSet { invalidateOpenAsksIndex() } }
     /// Bumped by every live `owner_ask` change (SSE event, summary upsert, local answer) so an in-flight `?asks=1`
     /// snapshot never undoes an event that arrived after the request started.
     @ObservationIgnored private var askLiveSeq = 0
     @ObservationIgnored private var askLiveTouched: [String: Int] = [:]
     /// Cached asks this client marked `expired` because the authoritative `?asks=1` list dropped them
     /// (e.g. devnode restart). Revived if the server lists them as pending again.
-    @ObservationIgnored private var locallyExpiredAskIds: Set<String> = []
+    @ObservationIgnored private var locallyExpiredAskIds: Set<String> = [] { didSet { invalidateOpenAsksIndex() } }
     @ObservationIgnored private var loadingMore = false
     @ObservationIgnored private var loadingEarlierIds: Set<String> = []
+    @ObservationIgnored private var resyncingSessionIds: Set<String> = []
+    @ObservationIgnored private var lastSessionResyncAt: [String: Date] = [:]
     /// The first-page query of the list on screen: reloading the same one keeps the pages loaded below it.
     @ObservationIgnored private var shownQuery: [String: String]?
     /// Bumped by organize(): a devorg poll that started before a change must not put the old org back.
     @ObservationIgnored var orgVersion = 0
     @ObservationIgnored var orgSaving = 0
+    @ObservationIgnored var orgSerialTask: Task<Void, Never>?
     /// Invalidated by newer snapshots, live events and stopFollowing while a summary is in flight.
     @ObservationIgnored private var summaryRequests: [String: UUID] = [:]
     @ObservationIgnored private var sessionStreams: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var sessionStreamIds: [String: UUID] = [:]
     /// Monotonically incremented on every `disconnect()` (never reset) so in-flight loads from a prior server cannot overwrite a new connection.
-    @ObservationIgnored private var connectionGen = 0
+    @ObservationIgnored var connectionGen = 0
     /// Monotonically increasing request sequence (never reset) so cleared per-key maps never reuse sequence numbers across reconnects.
     @ObservationIgnored private var requestSeq = 0
     @ObservationIgnored private var openLoadGen: [String: Int] = [:]
@@ -152,31 +187,51 @@ public final class DevStore {
     @ObservationIgnored public var onSessionsChanged: (([DevSession]) -> Void)?
     @ObservationIgnored public var onSessionDone: ((DevSession) -> Void)?
     @ObservationIgnored var client: () -> APIClient?
-    @ObservationIgnored private let diskCacheURL: URL?
-    @ObservationIgnored private let annotationsStoreURL: URL?
+    @ObservationIgnored let usesScopedListCache: Bool
+    @ObservationIgnored private let customDiskCacheURL: URL?
+    @ObservationIgnored private let usesScopedAnnotations: Bool
+    @ObservationIgnored private let customAnnotationsStoreURL: URL?
 
     public init(client: @escaping () -> APIClient?, cacheURL: URL? = DevStore.cacheURL, annotationsCacheURL: URL? = nil) {
         self.client = client
-        self.diskCacheURL = cacheURL
-        self.annotationsStoreURL = annotationsCacheURL
+        self.usesScopedListCache = (cacheURL == DevStore.cacheURL)
+        self.customDiskCacheURL = (cacheURL == DevStore.cacheURL) ? nil : cacheURL
+        self.usesScopedAnnotations = (annotationsCacheURL == DevStore.defaultAnnotationsURL)
+        self.customAnnotationsStoreURL = (annotationsCacheURL == DevStore.defaultAnnotationsURL) ? nil : annotationsCacheURL
+
+        if let cfg = client()?.config {
+            lastConnectionIdentity = ConnectionIdentity(baseURL: cfg.baseURL, deviceId: cfg.deviceId, token: cfg.token)
+            if usesScopedListCache {
+                DevWorkspaceLayoutStore.shared.setScope(AppStore.cacheScope(cfg))
+            }
+        }
         // Last list from disk: the tab shows at once while the server rescans.
-        if let cacheURL, let data = try? Data(contentsOf: cacheURL), let list = try? AXJSON.decoder.decode(DevStudioList.self, from: data) {
+        if let resolvedCache = effectiveDiskCacheURL,
+           let data = try? Data(contentsOf: resolvedCache),
+           let env = try? AXJSON.decoder.decode(ViewEnvelope<DevStudioList>.self, from: data) {
+            let list = env.data
             hosts = list.hosts; models = list.models; repos = list.repos; sessions = list.sessions; total = list.total ?? list.sessions.count
             projects = list.projects ?? []
             counts = list.counts ?? [:]; loadedOnce = !list.sessions.isEmpty
         }
-        if let url = annotationsStoreURL,
-           let adata = try? Data(contentsOf: url),
-           let saved = try? AXJSON.decoder.decode([String: [DiffAnnotation]].self, from: adata) {
-            diffAnnotations = saved
-        }
+        loadScopedAnnotationsFromDisk()
     }
 
     public static var cacheURL: URL {
-        (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())).appending(path: "ax-studio-dev-list.json")
+        cacheURL(for: "default")
+    }
+
+    public static func cacheURL(for scope: String) -> URL {
+        let safe = scope.isEmpty ? "default" : scope
+        return (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory()))
+            .appending(path: "ax-studio-dev-list-\(safe).json")
     }
 
     public static var defaultAnnotationsURL: URL {
+        defaultAnnotationsURL(for: "default")
+    }
+
+    public static func defaultAnnotationsURL(for scope: String) -> URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -184,11 +239,36 @@ public final class DevStore {
         let bundleDir = Bundle.main.bundleIdentifier ?? "dev.axstudio.app"
         let dir = appSupport.appending(path: bundleDir, directoryHint: .isDirectory)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appending(path: "ax-studio-diff-annotations.json")
+        let safe = scope.isEmpty ? "default" : scope
+        return dir.appending(path: "ax-studio-diff-annotations-\(safe).json")
+    }
+
+    var effectiveDiskCacheURL: URL? {
+        if usesScopedListCache {
+            guard let cfg = client()?.config else { return nil }
+            return Self.cacheURL(for: AppStore.cacheScope(cfg))
+        }
+        return customDiskCacheURL
+    }
+
+    var effectiveAnnotationsURL: URL? {
+        if usesScopedAnnotations {
+            guard let cfg = client()?.config else { return nil }
+            return Self.defaultAnnotationsURL(for: AppStore.cacheScope(cfg))
+        }
+        return customAnnotationsStoreURL
+    }
+
+    private func loadScopedAnnotationsFromDisk() {
+        if let url = effectiveAnnotationsURL,
+           let adata = try? Data(contentsOf: url),
+           let saved = try? AXJSON.decoder.decode([String: [DiffAnnotation]].self, from: adata) {
+            diffAnnotations = saved
+        }
     }
 
     func persistAnnotations() {
-        guard var url = annotationsStoreURL else { return }
+        guard var url = effectiveAnnotationsURL else { return }
         // Use AXJSON.encoder (ISO8601 dates) so round-trip decoding with AXJSON.decoder preserves createdAt accurately.
         if let data = try? AXJSON.encoder.encode(diffAnnotations) {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -196,6 +276,60 @@ public final class DevStore {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? url.setResourceValues(values)
+        }
+    }
+
+    // MARK: - LRU Cache Helpers
+
+    private func touchDetailCache(_ id: String) {
+        detailsOrder.removeAll { $0 == id }
+        detailsOrder.append(id)
+        while details.count > Self.maxCachedDetails {
+            guard let victim = detailsOrder.first(where: { !openedOrder.contains($0) && sessionStreams[$0] == nil && $0 != id }) else { break }
+            detailsOrder.removeAll { $0 == victim }
+            details.removeValue(forKey: victim)
+        }
+    }
+
+    private func cacheDiff(_ diff: DevDiff, for id: String) {
+        diffs[id] = diff
+        diffsOrder.removeAll { $0 == id }
+        diffsOrder.append(id)
+        while diffsOrder.count > Self.maxCachedDiffs {
+            let victim = diffsOrder.removeFirst()
+            diffs.removeValue(forKey: victim)
+        }
+    }
+
+    private func cachePRs(_ list: [DevPR], for id: String) {
+        prs[id] = list
+        prsOrder.removeAll { $0 == id }
+        prsOrder.append(id)
+        while prsOrder.count > Self.maxCachedPRs {
+            let victim = prsOrder.removeFirst()
+            prs.removeValue(forKey: victim)
+        }
+    }
+
+    private func cacheIssues(_ list: DevIssueList, for key: String) {
+        issuesByKey[key] = list
+        issuesOrder.removeAll { $0 == key }
+        issuesOrder.append(key)
+        while issuesOrder.count > Self.maxCachedIssueLists {
+            let victim = issuesOrder.removeFirst()
+            issuesByKey.removeValue(forKey: victim)
+            issuesErrors.removeValue(forKey: victim)
+        }
+    }
+
+    private func cacheFanoutCompare(_ cmp: DevFanoutCompare, for id: String) {
+        fanoutCompares[id] = cmp
+        fanoutComparesOrder.removeAll { $0 == id }
+        fanoutComparesOrder.append(id)
+        while fanoutComparesOrder.count > Self.maxCachedFanoutCompares {
+            let victim = fanoutComparesOrder.removeFirst()
+            fanoutCompares.removeValue(forKey: victim)
+            fanoutCompareErrors.removeValue(forKey: victim)
         }
     }
 
@@ -213,7 +347,20 @@ public final class DevStore {
     public var attentionCount: Int { effectiveAttention.counts.total }
 
     /// All currently open `ask_owner` questions across non-archived sessions (server `?asks=1` merged with live summaries & old-server fallback).
+    /// Memoized and indexed by session id so list row rendering stays O(1) per row.
     public var effectiveOpenAsks: [DevOwnerAsk] {
+        effectiveOpenAsksIndex.all
+    }
+
+    private var effectiveOpenAsksIndex: EffectiveOpenAsksIndex {
+        _ = openAsksRevision
+        if let cached = cachedOpenAsksIndex { return cached }
+        let built = buildEffectiveOpenAsksIndex()
+        cachedOpenAsksIndex = built
+        return built
+    }
+
+    private func buildEffectiveOpenAsksIndex() -> EffectiveOpenAsksIndex {
         let archived = Set(org.archived)
         var byId: [String: DevOwnerAsk] = [:]
         var settledIds = Set<String>()
@@ -302,7 +449,7 @@ public final class DevStore {
             }
         }
 
-        return byId.values.sorted { a, b in
+        let sorted = byId.values.sorted { a, b in
             let ua = a.urgent == true ? 0 : 1
             let ub = b.urgent == true ? 0 : 1
             if ua != ub { return ua < ub }
@@ -311,11 +458,38 @@ public final class DevStore {
             if ta != tb { return ta > tb }
             return a.id < b.id
         }
+
+        var bySession: [String: [DevOwnerAsk]] = [:]
+        for ask in sorted {
+            if let sid = ask.sessionId, !sid.isEmpty {
+                bySession[sid, default: []].append(ask)
+            }
+            if let pid = ask.parentSessionId, !pid.isEmpty, pid != ask.sessionId {
+                bySession[pid, default: []].append(ask)
+            }
+        }
+
+        var rawBySession: [String: [DevOwnerAsk]] = [:]
+        var rawSeenPerSession: [String: Set<String>] = [:]
+        for ask in openAsks where ask.isPending {
+            if let sid = ask.sessionId, !sid.isEmpty {
+                if rawSeenPerSession[sid, default: []].insert(ask.id).inserted {
+                    rawBySession[sid, default: []].append(ask)
+                }
+            }
+            if let pid = ask.parentSessionId, !pid.isEmpty, pid != ask.sessionId {
+                if rawSeenPerSession[pid, default: []].insert(ask.id).inserted {
+                    rawBySession[pid, default: []].append(ask)
+                }
+            }
+        }
+
+        return EffectiveOpenAsksIndex(all: sorted, bySession: bySession, rawBySession: rawBySession)
     }
 
     /// Open questions attributed to `sessionId` (either asked directly or routed from a child session).
     public func openAsks(for sessionId: String) -> [DevOwnerAsk] {
-        effectiveOpenAsks.filter { $0.sessionId == sessionId || $0.parentSessionId == sessionId }
+        effectiveOpenAsksIndex.bySession[sessionId] ?? []
     }
 
     /// Count of open questions for a session row (including routed child asks).
@@ -339,10 +513,7 @@ public final class DevStore {
 
     /// Pending entries of the raw `openAsks` list attributed to `sessionId` (ignores archive/host filters).
     private func rawOpenAsks(for sessionId: String) -> [DevOwnerAsk] {
-        var seen = Set<String>()
-        return openAsks.filter { a in
-            a.isPending && (a.sessionId == sessionId || a.parentSessionId == sessionId) && seen.insert(a.id).inserted
-        }
+        effectiveOpenAsksIndex.rawBySession[sessionId] ?? []
     }
 
     /// Best-effort host of an ask: explicit `host`, then the asking/parent session's host, then the global `<host>/<id>` prefix.
@@ -520,7 +691,9 @@ public final class DevStore {
             listFiltered = q["q"] != nil || q["source"] != nil || q["host"] != nil
             apply(list, append: false, keepLoaded: q == shownQuery)
             shownQuery = q
-            if let diskCacheURL, query.isEmpty && sourceFilter == nil && hostFilter == nil && !showHidden { try? data.write(to: diskCacheURL, options: .atomic) }
+            if let cacheURL = effectiveDiskCacheURL, query.isEmpty && sourceFilter == nil && hostFilter == nil && !showHidden {
+                try? data.write(to: cacheURL, options: .atomic)
+            }
             error = nil
             loadedOnce = true
             if listStream == nil { startListStream() }
@@ -539,11 +712,17 @@ public final class DevStore {
         if let list: DevStudioList = try? await client.view("devstudio", query: listQuery(cursor: cursor)), gen == reloadGen { apply(list, append: true) }
     }
 
-    /// The list view's raw `data` (kept for the disk cache) and its decoded form.
+    /// The list view's raw HTTP bytes (kept for the disk cache) and its decoded form in a single JSON decode pass.
     func fetchList(_ client: APIClient, _ q: [String: String]) async throws -> (Data, DevStudioList) {
-        let env: ViewEnvelope<JSONValue> = try await client.get("views/devstudio", query: q)
-        let data = try JSONEncoder().encode(env.data)
-        return (data, try AXJSON.decoder.decode(DevStudioList.self, from: data))
+        let req = client.request(client.url("views/devstudio", query: q))
+        let (data, response) = try await client.perform(req)
+        try client.check(response, data)
+        do {
+            let env = try AXJSON.decoder.decode(ViewEnvelope<DevStudioList>.self, from: data)
+            return (data, env.data)
+        } catch {
+            throw APIError.decoding(String(describing: error))
+        }
     }
 
     func listQuery(cursor: String?) -> [String: String] {
@@ -671,11 +850,12 @@ public final class DevStore {
     @discardableResult
     func refreshSummary(_ id: String) async -> Int? {
         guard let client = client() else { return nil }
+        let connGen = connectionGen
         let request = UUID()
         summaryRequests[id] = request
         defer { if summaryRequests[id] == request { summaryRequests[id] = nil } }
         guard let d: DevSessionDetail = try? await client.view("devstudio", query: ["session": id, "limit": "1"]),
-              !Task.isCancelled, summaryRequests[id] == request,
+              !Task.isCancelled, connGen == connectionGen, summaryRequests[id] == request,
               let s = d.session else { return nil }
         mergeSummary(s, full: true)
         if let i = sessions.firstIndex(where: { $0.id == id }) {
@@ -744,7 +924,11 @@ public final class DevStore {
 
     /// Cancels all live SSE streams & background polling tasks, invalidates in-flight loads, and clears server-scoped state.
     /// Call on unpair or server switch so old-server streams and snapshots never leak into a new session.
-    public func disconnect() {
+    public func disconnect(purgeDiskCaches: Bool = false) {
+        let diskCacheToPurge = purgeDiskCaches ? effectiveDiskCacheURL : nil
+        let orgCacheToPurge = purgeDiskCaches ? effectiveOrgCacheURL : nil
+        let annotationsToPurge = purgeDiskCaches ? effectiveAnnotationsURL : nil
+
         stopListStream()
         for id in Array(sessionStreams.keys) {
             stopFollowing(id)
@@ -762,6 +946,11 @@ public final class DevStore {
         diffLoadGen = [:]
         prLoadGen = [:]
         summaryRequests = [:]
+        orgSerialTask = nil
+        orgSaving = 0
+        orgVersion += 1
+        resyncingSessionIds = []
+        lastSessionResyncAt = [:]
 
         hosts = []
         models = []
@@ -781,6 +970,7 @@ public final class DevStore {
         prs = [:]
         diffs = [:]
         preview = nil
+        diffAnnotations = [:]
         fanouts = []
         fanoutCompares = [:]
         fanoutCompareErrors = [:]
@@ -801,10 +991,57 @@ public final class DevStore {
         openedOrder = []
         lastEventIds = [:]
         pendingInjections = [:]
+        composerDraftText = [:]
+        composerDraftFiles = [:]
+        composerDraftSelection = [:]
+        draftTextOrder = []
+        draftFilesOrder = []
+        draftSelectionOrder = []
+        detailsOrder = []
+        diffsOrder = []
+        prsOrder = []
+        issuesOrder = []
+        fanoutComparesOrder = []
         answeringAskIds = []
         pingingHosts = false
         lastPingAt = .distantPast
+        resumeActiveWaiters()
         resetUsageChipsState()
+
+        if purgeDiskCaches {
+            let fm = FileManager.default
+            if let u = diskCacheToPurge { try? fm.removeItem(at: u) }
+            if let u = orgCacheToPurge { try? fm.removeItem(at: u) }
+            if let u = annotationsToPurge { try? fm.removeItem(at: u) }
+            if usesScopedListCache {
+                DevWorkspaceLayoutStore.shared.clearCurrentScope()
+            }
+        }
+    }
+
+    private func resumeActiveWaiters() {
+        let waiters = Array(activeWaiters.values)
+        activeWaiters.removeAll()
+        for w in waiters { w.resume() }
+    }
+
+    private func waitUntilAppActive() async {
+        while !isAppActive && !Task.isCancelled {
+            let waiterId = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if isAppActive || Task.isCancelled {
+                        cont.resume()
+                    } else {
+                        activeWaiters[waiterId] = cont
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.activeWaiters.removeValue(forKey: waiterId)?.resume()
+                }
+            }
+        }
     }
 
     /// True while the background 180s usage refresh task is armed (exposed for tests).
@@ -823,10 +1060,14 @@ public final class DevStore {
             }
         }
         var reconnected = false
-        let baseDelay = listRetryDelay
+        var baseDelay = listRetryDelay
         let maxDelay = max(baseDelay, .seconds(30))
         var delay = baseDelay
         while !Task.isCancelled {
+            if !isAppActive {
+                await waitUntilAppActive()
+                if Task.isCancelled { return }
+            }
             guard let client = client() else { return }
             if reconnected {
                 await reloadQuietly()
@@ -834,7 +1075,10 @@ public final class DevStore {
                 await loadOpenAsks(host: hostFilter)
             }
             do {
-                for try await m in SSE.stream(client.request(client.url("dev/stream")), session: client.session, announceOpen: true) {
+                for try await m in SSE.stream(client.request(client.url("dev/stream")), session: client.session, baseURL: client.config.baseURL, announceOpen: true) {
+                    if let retryMs = m.retry {
+                        baseDelay = .seconds(min(60, max(0.1, Double(retryMs) / 1000.0)))
+                    }
                     if m.event == SSE.openEvent {
                         delay = baseDelay
                         continue
@@ -877,10 +1121,28 @@ public final class DevStore {
                 return
             } catch is CancellationError {
                 return
+            } catch APIError.locked(let retryAfter) {
+                if Task.isCancelled { return }
+                reconnected = true
+                try? await Task.sleep(for: .seconds(Double(max(1, retryAfter))))
+                continue
+            } catch APIError.rateLimited {
+                if Task.isCancelled { return }
+                reconnected = true
+                delay = max(Self.doubledDelay(delay, cap: .seconds(60)), .seconds(5))
+                try? await Task.sleep(for: Self.jitteredDelay(delay))
+                continue
             } catch APIError.notFound {
                 // v1 server: no stream. Poll the list while something runs (without flipping `reconnected`, which would double-reload and hit v2 attention).
+                if !isAppActive {
+                    await waitUntilAppActive()
+                    if Task.isCancelled { return }
+                }
                 try? await Task.sleep(for: v1PollDelay ?? .seconds(running.isEmpty ? 30 : 4))
-                await reloadQuietly()
+                guard !Task.isCancelled else { return }
+                if isAppActive {
+                    await reloadQuietly()
+                }
                 continue
             } catch {}
             if Task.isCancelled { return }
@@ -1090,6 +1352,7 @@ public final class DevStore {
                 let clean = normalizedSession(s)
                 // a refresh of a session already on screen keeps the older pages loaded above (dropping them jumped the list)
                 details[id] = Self.keepingEarlierPages(old: details[id], page: clean)
+                touchDetailCache(id)
                 if let i = sessions.firstIndex(where: { $0.id == id }) {
                     if let ao = clean.autoOrchestrate { sessions[i].autoOrchestrate = ao }
                     if let team = clean.recommendedTeam { sessions[i].recommendedTeam = team }
@@ -1217,26 +1480,39 @@ public final class DevStore {
             }
         }
         // Resume strictly at the latest known sequence so reconnects and re-opens never replay or duplicate deltas.
+        let connGen = connectionGen
         var lastId: String? = resolvedLastEventId(for: id)
         var reconnect = reconnecting
-        let baseDelay = sessionRetryDelay
+        var baseDelay = sessionRetryDelay
         let maxDelay = max(baseDelay, .seconds(30))
         var delay = baseDelay
-        while !Task.isCancelled {
+        while !Task.isCancelled && connGen == connectionGen {
+            if !isAppActive {
+                await waitUntilAppActive()
+                if Task.isCancelled || connGen != connectionGen { return }
+            }
             guard let client = client() else { return }
-            // the stream dropped (server restart, network, foreground resume): what changed meanwhile is not replayed, read it again
+            // the stream dropped (server restart, network, foreground resume): what changed meanwhile may not be replayed, read it again
             if reconnect {
+                let prevTurnCount = max(details[id]?.turnCount ?? 0, details[id]?.turns?.count ?? 0)
+                let prevSeq = lastId.flatMap(Int.init)
                 let latestSeq = await refreshSummary(id)
-                guard !Task.isCancelled else { return }
-                if let latestSeq, let prev = lastId.flatMap(Int.init), latestSeq < prev {
-                    // Server restarted and reset sequence numbers: refresh recent turns and persist reset Last-Event-ID.
-                    lastId = recordSequenceReset(for: id, to: latestSeq)
+                guard !Task.isCancelled, connGen == connectionGen else { return }
+                let updatedTurnCount = details[id]?.turnCount ?? prevTurnCount
+                let seqReset = (latestSeq != nil && prevSeq != nil && latestSeq! < prevSeq!)
+                let largeSeqGap = (latestSeq != nil && prevSeq != nil && (latestSeq! - prevSeq!) > 50)
+                let missedTurns = updatedTurnCount > prevTurnCount
+                if seqReset || largeSeqGap || missedTurns {
+                    if let latestSeq, seqReset {
+                        lastId = recordSequenceReset(for: id, to: latestSeq)
+                    }
                     if let fresh: DevSessionDetail = try? await client.view("devstudio", query: ["session": id, "limit": "30"]),
                        let s = fresh.session {
-                        // Guard against delete/stopFollowing arriving while the refresh request was in flight.
-                        guard !Task.isCancelled, details[id] != nil else { return }
+                        // Guard against disconnect/delete/stopFollowing arriving while the refresh request was in flight.
+                        guard !Task.isCancelled, connGen == connectionGen, details[id] != nil else { return }
                         let clean = normalizedSession(s)
                         details[id] = Self.keepingEarlierPages(old: details[id], page: clean)
+                        touchDetailCache(id)
                         reapplyLocalAskExpiry(id)
                         if let seq = clean.streamSeq { lastId = recordSequenceReset(for: id, to: seq) }
                     }
@@ -1246,8 +1522,11 @@ public final class DevStore {
             var r = client.request(client.url("dev/stream", query: ["session": id]))
             if let lastId { r.setValue(lastId, forHTTPHeaderField: "Last-Event-ID") }
             do {
-                for try await m in SSE.stream(r, session: client.session, announceOpen: true) {
-                    guard !Task.isCancelled else { return }
+                for try await m in SSE.stream(r, session: client.session, baseURL: client.config.baseURL, announceOpen: true) {
+                    guard !Task.isCancelled, connGen == connectionGen else { return }
+                    if let retryMs = m.retry {
+                        baseDelay = .seconds(min(60, max(0.1, Double(retryMs) / 1000.0)))
+                    }
                     if m.event == SSE.openEvent {
                         delay = baseDelay
                         continue
@@ -1264,24 +1543,63 @@ public final class DevStore {
                 return
             } catch is CancellationError {
                 return
+            } catch APIError.locked(let retryAfter) {
+                if Task.isCancelled || connGen != connectionGen { return }
+                try? await Task.sleep(for: .seconds(Double(max(1, retryAfter))))
+                continue
+            } catch APIError.rateLimited {
+                if Task.isCancelled || connGen != connectionGen { return }
+                delay = max(Self.doubledDelay(delay, cap: .seconds(60)), .seconds(5))
+                try? await Task.sleep(for: Self.jitteredDelay(delay))
+                continue
             } catch APIError.notFound {
                 // v1: poll the detail while it runs.
-                while !Task.isCancelled {
+                while !Task.isCancelled && connGen == connectionGen {
+                    if !isAppActive {
+                        await waitUntilAppActive()
+                        if Task.isCancelled || connGen != connectionGen { break }
+                    }
                     try? await Task.sleep(for: .seconds(details[id]?.isBusy == true ? 1.5 : 8))
-                    guard !Task.isCancelled else { break }
+                    guard !Task.isCancelled, connGen == connectionGen else { break }
+                    guard isAppActive else { continue }
                     if let d: DevSessionDetail = try? await client.view("devstudio", query: ["session": id]), let s = d.session {
-                        guard !Task.isCancelled, details[id] != nil else { break }
+                        guard !Task.isCancelled, connGen == connectionGen, details[id] != nil else { break }
                         let clean = normalizedSession(s)
                         details[id] = clean
+                        touchDetailCache(id)
                         reapplyLocalAskExpiry(id)
                         lastEventIds[id] = clean.streamSeq.map(String.init)
                     }
                 }
                 return
             } catch {}
-            if Task.isCancelled { return }
+            if Task.isCancelled || connGen != connectionGen { return }
             try? await Task.sleep(for: Self.jitteredDelay(delay))
             delay = Self.doubledDelay(delay, cap: maxDelay)
+        }
+    }
+
+    /// Coalesced resync of a session's latest 30 turns when an SSE delta/tool arrives for an unknown `turnId`.
+    func scheduleSessionTurnResync(_ id: String) {
+        guard !resyncingSessionIds.contains(id), let client = client() else { return }
+        if let last = lastSessionResyncAt[id], Date.now.timeIntervalSince(last) < 1.0 { return }
+        resyncingSessionIds.insert(id)
+        lastSessionResyncAt[id] = .now
+        let connGen = connectionGen
+        Task { [weak self] in
+            defer { self?.resyncingSessionIds.remove(id) }
+            guard let fresh: DevSessionDetail = try? await client.view("devstudio", query: ["session": id, "limit": "30"]),
+                  let s = fresh.session,
+                  let self,
+                  connGen == self.connectionGen,
+                  self.details[id] != nil else { return }
+            let clean = self.normalizedSession(s)
+            self.details[id] = Self.keepingEarlierPages(old: self.details[id], page: clean)
+            self.touchDetailCache(id)
+            self.reapplyLocalAskExpiry(id)
+            if let seq = clean.streamSeq {
+                _ = self.recordSequenceReset(for: id, to: seq)
+            }
         }
     }
 
@@ -1327,10 +1645,16 @@ public final class DevStore {
                 if t.at > sessions[i].updatedAt { sessions[i].updatedAt = t.at }
             }
         case .delta(let turnId, let text):
-            guard let i = details[id]?.turns?.firstIndex(where: { $0.id == turnId }) else { return }
+            guard let i = details[id]?.turns?.firstIndex(where: { $0.id == turnId }) else {
+                scheduleSessionTurnResync(id)
+                return
+            }
             details[id]?.turns?[i].text += text
         case .tool(let turnId, let tool):
-            guard let i = details[id]?.turns?.firstIndex(where: { $0.id == turnId }) else { return }
+            guard let i = details[id]?.turns?.firstIndex(where: { $0.id == turnId }) else {
+                scheduleSessionTurnResync(id)
+                return
+            }
             var tools = details[id]?.turns?[i].tools ?? []
             if let j = tools.firstIndex(where: { $0.id == tool.id }) { tools[j] = tool } else { tools.append(tool) }
             details[id]?.turns?[i].tools = tools
@@ -1428,18 +1752,27 @@ public final class DevStore {
     // MARK: actions
 
     @discardableResult
-    func act(_ action: String, _ body: [String: JSONValue]) async -> JSONValue? {
+    func actResult(_ action: String, _ body: [String: JSONValue]) async -> Result<JSONValue, Error> {
         guard let client = client() else {
+            let err = APIError.offline
             self.error = "서버에 연결되어 있지 않아요."
-            return nil
+            return .failure(err)
         }
         do {
             let r: JSONValue = try await client.action("devstudio", action, body)
             error = nil
-            return r
+            return .success(r)
         } catch {
             self.error = error.localizedDescription
-            return nil
+            return .failure(error)
+        }
+    }
+
+    @discardableResult
+    func act(_ action: String, _ body: [String: JSONValue]) async -> JSONValue? {
+        switch await actResult(action, body) {
+        case .success(let r): return r
+        case .failure: return nil
         }
     }
 
@@ -1585,19 +1918,39 @@ public final class DevStore {
         return true
     }
 
-    /// Puts sessions in a project on the server too (children then inherit it); the list moves them at once.
+    /// Puts sessions in a project on the server too (children then inherit it); rolls back on failure.
     @discardableResult
     public func setProject(_ ids: [String], projectId: String?) async -> Bool {
-        await move(ids, to: projectId.map { "project:" + $0 })
+        let connGen = connectionGen
+        let prevSessionProjects = Dictionary(uniqueKeysWithValues: ids.compactMap { sid -> (String, String?)? in
+            guard let row = sessions.first(where: { $0.id == sid }) else { return nil }
+            return (sid, row.projectId)
+        })
+        let prevDetailProjects = Dictionary(uniqueKeysWithValues: ids.compactMap { sid -> (String, String?)? in
+            guard let d = details[sid] else { return nil }
+            return (sid, d.projectId)
+        })
         for sid in ids {
             if let i = sessions.firstIndex(where: { $0.id == sid }) { sessions[i].projectId = projectId }
             if details[sid] != nil { details[sid]?.projectId = projectId }
         }
         var body: [String: JSONValue] = ["sessionIds": .array(ids.map(JSONValue.string))]
         body["projectId"] = projectId.map(JSONValue.string) ?? .null
-        let ok = await act("setProject", body) != nil
+        guard await act("setProject", body) != nil else {
+            if connGen == connectionGen {
+                for (sid, prev) in prevSessionProjects {
+                    if let i = sessions.firstIndex(where: { $0.id == sid }) { sessions[i].projectId = prev }
+                }
+                for (sid, prev) in prevDetailProjects where details[sid] != nil {
+                    details[sid]?.projectId = prev
+                }
+            }
+            return false
+        }
+        guard connGen == connectionGen else { return true }
+        await move(ids, to: projectId.map { "project:" + $0 })
         await reloadQuietly()
-        return ok
+        return true
     }
 
     public func deleteProject(_ id: String) async -> Bool {
@@ -1642,7 +1995,13 @@ public final class DevStore {
         testCommand: String? = nil,
         optimisticImages: [DevImageRef]? = nil
     ) async -> Bool {
-        var body: [String: JSONValue] = ["sessionId": .string(id), "prompt": .string(prompt), "mode": .string(mode)]
+        let clientId = UUID().uuidString
+        var body: [String: JSONValue] = [
+            "sessionId": .string(id),
+            "prompt": .string(prompt),
+            "mode": .string(mode),
+            "clientId": .string(clientId),
+        ]
         if let collab, targets.count >= 2 {
             var c: [String: JSONValue] = ["kind": .string(collab), "members": .array(targets.map { .string($0) })]
             if let t = testCommand, !t.isEmpty { c["testCommand"] = .string(t) }
@@ -1650,9 +2009,11 @@ public final class DevStore {
         }
         if !targets.isEmpty { body["targets"] = .array(targets.map { .string($0) }); body["model"] = .string(targets[0]) }
         if !images.isEmpty { body["images"] = .array(images.map { .string($0) }) }
-        let localId = "local-\(UUID().uuidString)"
+        let connGen = connectionGen
+        let localId = "local-\(clientId)"
         sentNonce[id, default: 0] += 1
         let previousStatus = details[id]?.status
+        let previousRowStatus = sessions.first(where: { $0.id == id })?.status
         // The agent is busy: the server queues the message (like Claude desktop), so show it in the queue at once
         // and explicitly signal `queue: true` so brief server transitions never race with the active turn.
         let busy = details[id]?.isActivelyBusy() == true && collab == nil
@@ -1674,9 +2035,13 @@ public final class DevStore {
             let withOptimistic = (details[id]?.turns ?? []) + [optimistic]
             details[id]?.turns = withOptimistic
             details[id]?.status = "running"
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].status = "running"
+            }
         }
         error = nil
         let r = await act("send", body)
+        guard connGen == connectionGen else { return false }
         guard let r else {
             if busy {
                 setQueue(id, (details[id]?.queue ?? []).filter { $0.id != localId })
@@ -1685,12 +2050,19 @@ public final class DevStore {
                 let withoutLocal = (details[id]?.turns ?? []).filter { $0.id != localId }
                 details[id]?.turns = withoutLocal
                 details[id]?.status = previousStatus ?? "idle"
+                if let i = sessions.firstIndex(where: { $0.id == id }), let previousRowStatus {
+                    sessions[i].status = previousRowStatus
+                }
             }
             return false
         }
         if let s = try? AXJSON.decoder.decode(DevSession.self, from: JSONEncoder().encode(r["session"] ?? .null)) {
             details[id] = mergedAfterSend(old: details[id], server: s, localId: localId)
+            touchDetailCache(id)
             reapplyLocalAskExpiry(id)
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].status = s.status
+            }
         }
         if r["queued"] != nil || r["queue"] != nil {
             // queued (also when the agent got busy between our look and the server's): no owner turn yet
@@ -1915,15 +2287,41 @@ public final class DevStore {
         if changed { publish() }
     }
 
+    /// Restores a previously cleared `waiting` banner on optimistic rollback (if no newer waiting state replaced it).
+    private func restoreWaiting(_ id: String, _ prev: DevWaiting?) {
+        guard let prev else { return }
+        var changed = false
+        if let k = sessions.firstIndex(where: { $0.id == id }), sessions[k].waiting == nil {
+            sessions[k].waiting = prev
+            changed = true
+        }
+        if details[id] != nil, details[id]?.waiting == nil {
+            details[id]?.waiting = prev
+        }
+        if changed { publish() }
+    }
+
     /// Answers a live agent's approval card: "allow" | "allow_session" | "deny". Shows the answer at once.
+    /// Marks `"expired"` only when the server explicitly returns `410 Gone` or `404 Not Found`;
+    /// transient/network errors roll back to `"pending"` and surface `error`.
     public func answer(_ id: String, permission p: DevPermission, decision: String) async {
+        let connGen = connectionGen
+        let prevWaiting = sessions.first(where: { $0.id == id })?.waiting ?? details[id]?.waiting
         let shown = decision == "deny" ? "denied" : "allowed"
         setPermission(id, p.id, from: "pending", to: shown, forSession: decision == "allow_session")
         clearWaiting(id, p.id)
-        if await act("permission", ["sessionId": .string(id), "permissionId": .string(p.id), "decision": .string(decision)]) == nil {
-            // already answered elsewhere, expired or the run ended: the stream brings the real state
-            setPermission(id, p.id, from: shown, to: "expired", forSession: false)
-            error = nil
+        switch await actResult("permission", ["sessionId": .string(id), "permissionId": .string(p.id), "decision": .string(decision)]) {
+        case .success:
+            break
+        case .failure(let err):
+            guard connGen == connectionGen else { return }
+            if let api = err as? APIError, api == .gone || api == .notFound {
+                setPermission(id, p.id, from: shown, to: "expired", forSession: false)
+                error = nil
+            } else {
+                setPermission(id, p.id, from: shown, to: "pending", forSession: false)
+                if prevWaiting?.id == p.id { restoreWaiting(id, prevWaiting) }
+            }
         }
     }
 
@@ -1938,20 +2336,29 @@ public final class DevStore {
     /// The same by id (the 확인 필요 list has no card, only the session's `waiting`): the agent's title and AI as they are.
     @discardableResult
     public func answer(_ id: String, proposalId: String, create: Bool, title: String? = nil, model: String? = nil) async -> String? {
+        let connGen = connectionGen
+        let prevWaiting = sessions.first(where: { $0.id == id })?.waiting ?? details[id]?.waiting
         var body: [String: JSONValue] = ["sessionId": .string(id), "proposalId": .string(proposalId), "decision": .string(create ? "create" : "decline")]
         if create, let title { body["title"] = .string(title) }
         if create, let model { body["model"] = .string(model) }
         clearWaiting(id, proposalId)
-        guard let r = await act("subsession", body) else {
-            // answered elsewhere or expired: the stream brings the real state
-            setProposal(id, proposalId, state: "expired", childId: nil)
-            error = nil
+        switch await actResult("subsession", body) {
+        case .failure(let err):
+            guard connGen == connectionGen else { return nil }
+            if let api = err as? APIError, api == .gone || api == .notFound {
+                setProposal(id, proposalId, state: "expired", childId: nil)
+                error = nil
+            } else {
+                if prevWaiting?.id == proposalId { restoreWaiting(id, prevWaiting) }
+            }
             return nil
+        case .success(let r):
+            guard connGen == connectionGen else { return r["sessionId"]?.string }
+            let childId = r["sessionId"]?.string
+            setProposal(id, proposalId, state: create ? "created" : "declined", childId: childId)
+            if childId != nil { await reloadQuietly() }
+            return childId
         }
-        let childId = r["sessionId"]?.string
-        setProposal(id, proposalId, state: create ? "created" : "declined", childId: childId)
-        if childId != nil { await reloadQuietly() }
-        return childId
     }
 
     /// Shows an answer at once, unless the stream already closed the card.
@@ -2024,25 +2431,43 @@ public final class DevStore {
         }
     }
 
-    /// Snoozes an attention item for `minutes` (optimistic update + server persistence).
+    /// Snoozes an attention item for `minutes` (optimistic update + rollback on server failure).
     public func snoozeAttention(_ item: DevAttentionItem, minutes: Int) async {
+        let connGen = connectionGen
+        let prevAttention = attention
         let until = Date.now.addingTimeInterval(Double(minutes) * 60)
         applyLocalAttentionChange(id: item.id, snoozedUntil: until, dismiss: false)
-        _ = await act("attention", ["op": .string("snooze"), "id": .string(item.id), "minutes": .number(Double(minutes)), "itemAt": .string(item.itemAtString)])
+        guard await act("attention", ["op": .string("snooze"), "id": .string(item.id), "minutes": .number(Double(minutes)), "itemAt": .string(item.itemAtString)]) != nil else {
+            if connGen == connectionGen { attention = prevAttention }
+            return
+        }
+        guard connGen == connectionGen else { return }
         await loadAttention(host: hostFilter)
     }
 
-    /// Restores a snoozed attention item back into the active queue.
+    /// Restores a snoozed attention item back into the active queue (optimistic update + rollback on server failure).
     public func unsnoozeAttention(_ item: DevAttentionItem) async {
+        let connGen = connectionGen
+        let prevAttention = attention
         applyLocalAttentionUnsnooze(id: item.id)
-        _ = await act("attention", ["op": .string("unsnooze"), "id": .string(item.id)])
+        guard await act("attention", ["op": .string("unsnooze"), "id": .string(item.id)]) != nil else {
+            if connGen == connectionGen { attention = prevAttention }
+            return
+        }
+        guard connGen == connectionGen else { return }
         await loadAttention(host: hostFilter)
     }
 
-    /// Dismisses an attention item until new activity arrives on that session.
+    /// Dismisses an attention item until new activity arrives on that session (optimistic update + rollback on server failure).
     public func dismissAttention(_ item: DevAttentionItem) async {
+        let connGen = connectionGen
+        let prevAttention = attention
         applyLocalAttentionChange(id: item.id, snoozedUntil: nil, dismiss: true)
-        _ = await act("attention", ["op": .string("dismiss"), "id": .string(item.id), "itemAt": .string(item.itemAtString)])
+        guard await act("attention", ["op": .string("dismiss"), "id": .string(item.id), "itemAt": .string(item.itemAtString)]) != nil else {
+            if connGen == connectionGen { attention = prevAttention }
+            return
+        }
+        guard connGen == connectionGen else { return }
         await loadAttention(host: hostFilter)
     }
 
@@ -2096,32 +2521,64 @@ public final class DevStore {
         notifyLiveActivity()
     }
 
+    /// Removes live SSE rate-limit readings that exceeded TTL, whose reset windows passed,
+    /// or that have been superseded by a newer server snapshot (`report`).
     func pruneStaleLiveRateLimits(against report: UsageReport?, now: Date = .now) {
-        // Keep the newest reading per (vendor, account) and per vendor using uniquingKeysWith so duplicate report rows never trap.
-        let reportTimes: [String: Date] = Dictionary((report?.byAccount ?? []).compactMap { acct -> (String, Date)? in
-            guard let t = acct.lastReadingAt else { return nil }
-            return ("\(acct.resolvedVendor.rawValue):\(acct.account.lowercased())", t)
-        }, uniquingKeysWith: max)
-        let vendorTimes: [Vendor: Date] = Dictionary((report?.byAccount ?? []).compactMap { acct -> (Vendor, Date)? in
-            guard let t = acct.lastReadingAt else { return nil }
-            return (acct.resolvedVendor, t)
-        }, uniquingKeysWith: max)
-        liveRateLimits = liveRateLimits.filter { _, r in
+        let accounts = report?.byAccount ?? []
+        let familyAccountTimes: [String: Date] = Dictionary(
+            accounts.compactMap { row -> (String, Date)? in
+                guard let t = row.lastReadingAt,
+                      let family = UsageProviderFamily.of(vendor: row.vendor, providerId: row.providerId, account: row.account) else {
+                    return nil
+                }
+                return ("\(family.rawValue):\(row.account.lowercased())", t)
+            },
+            uniquingKeysWith: max
+        )
+        let vendorAccountTimes: [String: Date] = Dictionary(
+            accounts.compactMap { row -> (String, Date)? in
+                guard let t = row.lastReadingAt else { return nil }
+                return ("\(row.resolvedVendor.rawValue):\(row.account.lowercased())", t)
+            },
+            uniquingKeysWith: max
+        )
+        let accountsByFamily = Dictionary(grouping: accounts) { row in
+            UsageProviderFamily.of(vendor: row.vendor, providerId: row.providerId, account: row.account)
+        }
+        let accountsByVendor = Dictionary(grouping: accounts) { $0.resolvedVendor }
+
+        liveRateLimits = liveRateLimits.filter { _, reading in
             // Use `receivedAt` strictly as the 10-minute expiry anchor for undated SSE events.
-            if let ageAnchor = r.at ?? r.receivedAt, now.timeIntervalSince(ageAnchor) > 600 { return false }
-            let fiveExpired = r.fiveHour?.resetsAtDate.map { $0 <= now } ?? false
-            let sevenExpired = r.sevenDay?.resetsAtDate.map { $0 <= now } ?? false
-            if (r.fiveHour != nil || r.sevenDay != nil) && (r.fiveHour == nil || fiveExpired) && (r.sevenDay == nil || sevenExpired) {
+            guard let ageAnchor = reading.at ?? reading.receivedAt else { return false }
+            if now.timeIntervalSince(ageAnchor) > UsageChipsSnapshot.liveReadingMaxAgeSeconds {
                 return false
             }
-            if let acct = r.account?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
-                if let rt = reportTimes["\(r.vendor.rawValue):\(acct.lowercased())"] {
-                    guard let at = r.at else { return false }
-                    if rt >= at { return false }
+            let fiveExpired = reading.fiveHour?.resetsAtDate.map { $0 <= now } ?? false
+            let sevenExpired = reading.sevenDay?.resetsAtDate.map { $0 <= now } ?? false
+            if (reading.fiveHour != nil || reading.sevenDay != nil) && (reading.fiveHour == nil || fiveExpired) && (reading.sevenDay == nil || sevenExpired) {
+                return false
+            }
+            let family = UsageProviderFamily.of(vendor: reading.rawVendor ?? reading.vendor.rawValue, account: reading.account)
+            if let acct = reading.account?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
+                let lowered = acct.lowercased()
+                let serverAt = family.flatMap { familyAccountTimes["\($0.rawValue):\(lowered)"] }
+                    ?? vendorAccountTimes["\(reading.vendor.rawValue):\(lowered)"]
+                if let serverAt {
+                    guard let readingAt = reading.at else { return false }
+                    if serverAt >= readingAt { return false }
                 }
-            } else if let vt = vendorTimes[r.vendor] {
-                guard let at = r.at else { return false }
-                if vt >= at { return false }
+            } else if let family,
+                      let famAccounts = accountsByFamily[family],
+                      Set(famAccounts.map { $0.account.lowercased() }).count == 1,
+                      let soleAt = famAccounts.compactMap(\.lastReadingAt).max() {
+                guard let readingAt = reading.at else { return false }
+                if soleAt >= readingAt { return false }
+            } else if family == nil,
+                      let vendorAccounts = accountsByVendor[reading.vendor],
+                      Set(vendorAccounts.map { $0.account.lowercased() }).count == 1,
+                      let soleAt = vendorAccounts.compactMap(\.lastReadingAt).max() {
+                guard let readingAt = reading.at else { return false }
+                if soleAt >= readingAt { return false }
             }
             return true
         }
@@ -2133,11 +2590,14 @@ public final class DevStore {
         await loadSessionUsage()
     }
 
-    /// Updates foreground/active state so background usage polling pauses and resumes cleanly.
+    /// Updates foreground/active state so background usage polling and SSE reconnect loops pause and resume cleanly.
     /// Pass `refreshIfStale: true` only when the caller does not separately refresh usage on resume.
     public func setAppActive(_ active: Bool, refreshIfStale: Bool = false) {
         let wasInactive = !isAppActive
         isAppActive = active
+        if active {
+            resumeActiveWaiters()
+        }
         if refreshIfStale && active && wasInactive && Date.now.timeIntervalSince(lastUsageRefreshAt) > 180 {
             Task { [weak self] in await self?.loadSessionUsage() }
         }
@@ -2461,6 +2921,7 @@ public final class DevStore {
 
     /// Immediately re-establishes SSE streams and refreshes hosts, attention, and usage after iOS background resume (Tailscale resilience).
     public func reconnectOnForeground() async {
+        setAppActive(true)
         reconnectGen += 1
         let gen = reconnectGen
         listStreamId = nil
@@ -2471,22 +2932,93 @@ public final class DevStore {
             sessionStreams[id]?.cancel()
             sessionStreams[id] = nil
         }
-        await reload()
+        // Re-arm SSE streams and refresh list, attention, asks, usage, and host pings in parallel so slow pings never block live streams.
+        if client() != nil {
+            startListStream()
+            if usageRefreshTask == nil {
+                usageRefreshTask = Task { [weak self] in await self?.runUsageRefreshLoop() }
+            }
+            for id in openedOrder where details[id] != nil { follow(id, reconnecting: true) }
+        }
+        async let r: () = reload()
+        async let a: () = loadAttention(host: hostFilter)
+        async let o: () = loadOpenAsks(host: hostFilter)
+        async let u: () = loadSessionUsage()
+        async let p: () = pingHosts(force: false)
+        _ = await (r, a, o, u, p)
         guard gen == reconnectGen else { return }
-        // Even if the first reload fails while Tailscale wakes up, always re-arm the reconnecting list SSE & usage loop.
         if listStream == nil, client() != nil {
             startListStream()
         }
         if usageRefreshTask == nil, client() != nil {
             usageRefreshTask = Task { [weak self] in await self?.runUsageRefreshLoop() }
         }
-        // Re-follow from `openedOrder` with `reconnecting: true` so every open session refreshes its summary after background/server restart.
+    }
+
+    /// Re-establishes live SSE streams immediately when the transport URL changes (e.g. Tailscale <-> Cloud Relay)
+    /// while preserving cached sessions, details, and annotations for the same device/server.
+    private func reconnectStreamsForTransportSwitch() {
+        listStreamId = nil
+        listStream?.cancel()
+        listStream = nil
+        for id in Array(sessionStreams.keys) {
+            sessionStreamIds[id] = nil
+            sessionStreams[id]?.cancel()
+            sessionStreams[id] = nil
+        }
+        guard client() != nil else { return }
+        startListStream()
+        if usageRefreshTask == nil {
+            usageRefreshTask = Task { [weak self] in await self?.runUsageRefreshLoop() }
+        }
         for id in openedOrder where details[id] != nil { follow(id, reconnecting: true) }
-        async let a: () = loadAttention(host: hostFilter)
-        async let o: () = loadOpenAsks(host: hostFilter)
-        async let u: () = loadSessionUsage()
-        async let p: () = pingHosts(force: false)
-        _ = await (a, o, u, p)
+    }
+
+    /// Synchronizes `DevStore` with the active `ServerConfig` (`baseURL`, `deviceId`, `token`).
+    /// - Full server/account change (`deviceId` or `token` changed, or `nil`): disconnects and wipes server-scoped caches.
+    /// - Transport switch (`baseURL` changed while `deviceId` and `token` stay identical): preserves caches and immediately reconnects SSE.
+    @discardableResult
+    public func syncConnection(config: ServerConfig?) -> Bool {
+        let next = config.map { ConnectionIdentity(baseURL: $0.baseURL, deviceId: $0.deviceId, token: $0.token) }
+        if !hasInitializedUsageToken {
+            hasInitializedUsageToken = true
+            lastUsageChipsToken = config?.token
+            lastConnectionIdentity = next
+            if let cfg = config {
+                if usesScopedListCache {
+                    DevWorkspaceLayoutStore.shared.setScope(AppStore.cacheScope(cfg))
+                }
+                if diffAnnotations.isEmpty { loadScopedAnnotationsFromDisk() }
+                return true
+            } else {
+                disconnect()
+                return false
+            }
+        }
+        guard next != lastConnectionIdentity else { return false }
+        let prev = lastConnectionIdentity
+        lastConnectionIdentity = next
+        lastUsageChipsToken = config?.token
+
+        guard let cfg = config else {
+            disconnect()
+            return false
+        }
+        if usesScopedListCache {
+            DevWorkspaceLayoutStore.shared.setScope(AppStore.cacheScope(cfg))
+        }
+        let isTransportOnlySwitch = prev != nil
+            && prev?.deviceId == cfg.deviceId
+            && !cfg.deviceId.isEmpty
+            && prev?.token == cfg.token
+            && prev?.baseURL != cfg.baseURL
+        if isTransportOnlySwitch {
+            reconnectStreamsForTransportSwitch()
+            return true
+        }
+        disconnect()
+        loadScopedAnnotationsFromDisk()
+        return true
     }
 
     /// True while a shared 60-second usage-chips polling loop is currently active (exposed for unit tests).
@@ -2511,20 +3043,27 @@ public final class DevStore {
         }
     }
 
-    /// Resets all usage state (`dailyUsageSnapshot`, `liveRateLimits`, plus 7d `usageSnapshot` & `sessionUsage`)
-    /// ONLY when the paired server token actually changed (or unpaired). Returns `true` when the token changed
-    /// (or initialized with a non-nil token) so callers can pass `force: tokenChanged` and avoid redundant forced
-    /// refreshes when opening a second window (`⌘N`) with the same server token.
+    /// Tracks `(baseURL, deviceId, token)` when `client()` is available (or falls back to `token` alone in nil-client tests):
+    /// - Switching transport URL for the same `(deviceId, token)` reconnects SSE immediately without wiping caches.
+    /// - Switching token/device or unpairing resets all server-scoped state.
+    /// Returns `true` when the connection changed to a non-nil target so callers can pass `force: changed`.
     @discardableResult
     public func resetUsageChipsStateIfTokenChanged(_ token: String?) -> Bool {
+        if let cfg = client()?.config, (token == nil || token == cfg.token) {
+            return syncConnection(config: token == nil ? nil : cfg)
+        }
         if !hasInitializedUsageToken {
             hasInitializedUsageToken = true
             lastUsageChipsToken = token
-            if token == nil { disconnect() }
+            if token == nil {
+                lastConnectionIdentity = nil
+                disconnect()
+            }
             return token != nil
         }
         guard token != lastUsageChipsToken else { return false }
         lastUsageChipsToken = token
+        lastConnectionIdentity = nil
         disconnect()
         return token != nil
     }
@@ -2577,7 +3116,7 @@ public final class DevStore {
     private func applyDailyUsageReport(_ report: UsageReport, at now: Date) {
         dailyUsageSnapshot = report
         usageReportsByPeriod["day"] = report
-        pruneLiveRateLimits(against: report, now: now)
+        pruneStaleLiveRateLimits(against: report, now: now)
         lastUsageChipsFetchAt = now
         lastUsageChipsAttemptAt = now
         usageUpdatedAt = now
@@ -2732,46 +3271,9 @@ public final class DevStore {
         }
     }
 
-    /// Removes live SSE readings that have been superseded by a newer server snapshot or exceeded max age.
+    /// Alias retained for internal callers; delegates to the unified `pruneStaleLiveRateLimits`.
     func pruneLiveRateLimits(against report: UsageReport, now: Date) {
-        let serverReadingAt: [String: Date] = Dictionary(
-            report.byAccount.compactMap { row -> (String, Date)? in
-                guard let t = row.lastReadingAt,
-                      let family = UsageProviderFamily.of(vendor: row.vendor, providerId: row.providerId, account: row.account) else {
-                    return nil
-                }
-                return ("\(family.rawValue):\(row.account.lowercased())", t)
-            },
-            uniquingKeysWith: { max($0, $1) }
-        )
-        let accountsByFamily = Dictionary(grouping: report.byAccount) { row in
-            UsageProviderFamily.of(vendor: row.vendor, providerId: row.providerId, account: row.account)
-        }
-        liveRateLimits = liveRateLimits.filter { _, reading in
-            guard let ageAnchor = reading.at ?? reading.receivedAt else { return false }
-            if now.timeIntervalSince(ageAnchor) > UsageChipsSnapshot.liveReadingMaxAgeSeconds {
-                return false
-            }
-            let fiveExpired = reading.fiveHour?.resetsAtDate.map { $0 <= now } ?? false
-            let sevenExpired = reading.sevenDay?.resetsAtDate.map { $0 <= now } ?? false
-            if (reading.fiveHour != nil || reading.sevenDay != nil) && (reading.fiveHour == nil || fiveExpired) && (reading.sevenDay == nil || sevenExpired) {
-                return false
-            }
-            let family = UsageProviderFamily.of(vendor: reading.rawVendor ?? reading.vendor.rawValue, account: reading.account)
-            if let acct = reading.account?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
-                if let family, let serverAt = serverReadingAt["\(family.rawValue):\(acct.lowercased())"] {
-                    guard let readingAt = reading.at else { return false }
-                    if serverAt >= readingAt { return false }
-                }
-            } else if let family,
-                      let famAccounts = accountsByFamily[family],
-                      Set(famAccounts.map { $0.account.lowercased() }).count == 1,
-                      let soleAt = famAccounts.compactMap(\.lastReadingAt).max() {
-                guard let readingAt = reading.at else { return false }
-                if soleAt >= readingAt { return false }
-            }
-            return true
-        }
+        pruneStaleLiveRateLimits(against: report, now: now)
     }
     public func rename(_ id: String, title: String) async { await act("rename", ["sessionId": .string(id), "title": .string(title)]); await reloadQuietly() }
     @discardableResult
@@ -2782,6 +3284,9 @@ public final class DevStore {
         stopFollowing(id)
         lastEventIds[id] = nil
         openedOrder.removeAll { $0 == id }
+        detailsOrder.removeAll { $0 == id }
+        diffsOrder.removeAll { $0 == id }
+        prsOrder.removeAll { $0 == id }
         sessions.removeAll { $0.id == id }
         details[id] = nil
         sessionAsks[id] = nil
@@ -2809,12 +3314,41 @@ public final class DevStore {
         return true
     }
     public func invite(_ id: String, model: String) async {
-        await act("invite", ["sessionId": .string(id), "model": .string(model)])
-        if details[id]?.participants.contains(model) == false { details[id]?.participants.append(model) }
+        let connGen = connectionGen
+        let addedToDetail = (details[id]?.participants.contains(model) == false)
+        let rowIdx = sessions.firstIndex(where: { $0.id == id })
+        let addedToRow = rowIdx.map { !sessions[$0].participants.contains(model) } ?? false
+        if addedToDetail { details[id]?.participants.append(model) }
+        if addedToRow, let idx = rowIdx { sessions[idx].participants.append(model) }
+        guard await act("invite", ["sessionId": .string(id), "model": .string(model)]) != nil else {
+            if connGen == connectionGen {
+                if addedToDetail { details[id]?.participants.removeAll { $0 == model } }
+                if addedToRow, let idx = sessions.firstIndex(where: { $0.id == id }) {
+                    sessions[idx].participants.removeAll { $0 == model }
+                }
+            }
+            return
+        }
     }
     public func uninvite(_ id: String, model: String) async {
-        await act("uninvite", ["sessionId": .string(id), "model": .string(model)])
+        let connGen = connectionGen
+        let prevDetailParticipants = details[id]?.participants
+        let prevRowParticipants = sessions.first(where: { $0.id == id })?.participants
         details[id]?.participants.removeAll { $0 == model }
+        if let idx = sessions.firstIndex(where: { $0.id == id }) {
+            sessions[idx].participants.removeAll { $0 == model }
+        }
+        guard await act("uninvite", ["sessionId": .string(id), "model": .string(model)]) != nil else {
+            if connGen == connectionGen {
+                if let prevDetailParticipants, details[id] != nil {
+                    details[id]?.participants = prevDetailParticipants
+                }
+                if let prevRowParticipants, let idx = sessions.firstIndex(where: { $0.id == id }) {
+                    sessions[idx].participants = prevRowParticipants
+                }
+            }
+            return
+        }
     }
     @discardableResult
     public func review(_ id: String, reviewer: String, focus: String) async -> Bool {
@@ -2839,17 +3373,53 @@ public final class DevStore {
         return r["sessionId"]?.string ?? r["session"]?["id"]?.string
     }
 
-    /// Uploads all draft attachments and returns their server metadata paired with local bytes.
+    /// Uploads all draft attachments with up to 3-way concurrency, preserving original order.
     /// A partial upload must never be treated as a complete message attachment set.
     public func attachAllWithResults(_ files: [DevDraftAttachment]) async -> [(file: DevDraftAttachment, result: DevAttachResult)]? {
-        if !files.isEmpty { error = nil }
-        var out: [(file: DevDraftAttachment, result: DevAttachResult)] = []
-        for file in files {
-            guard !Task.isCancelled else { return nil }
-            guard let result = await attach(file.data, name: file.name, contentType: file.contentType) else { return nil }
-            out.append((file, result))
+        guard !files.isEmpty else { return [] }
+        error = nil
+        guard let client = client() else { return nil }
+        let maxConcurrency = 3
+        do {
+            let ordered: [(file: DevDraftAttachment, result: DevAttachResult)] = try await withThrowingTaskGroup(of: (Int, DevDraftAttachment, DevAttachResult).self) { group in
+                var nextIndex = 0
+                var slots: [(DevDraftAttachment, DevAttachResult)?] = Array(repeating: nil, count: files.count)
+
+                func enqueue(_ idx: Int) {
+                    let file = files[idx]
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let res: DevAttachResult = try await client.upload("dev/attach", data: file.data, contentType: file.contentType, fileName: file.name)
+                        return (idx, file, res)
+                    }
+                }
+
+                let initial = min(maxConcurrency, files.count)
+                while nextIndex < initial {
+                    enqueue(nextIndex)
+                    nextIndex += 1
+                }
+                do {
+                    while let (idx, file, res) = try await group.next() {
+                        slots[idx] = (file, res)
+                        if nextIndex < files.count {
+                            enqueue(nextIndex)
+                            nextIndex += 1
+                        }
+                    }
+                } catch {
+                    group.cancelAll()
+                    throw error
+                }
+                return slots.compactMap { $0 }
+            }
+            return Task.isCancelled ? nil : ordered
+        } catch is CancellationError {
+            return nil
+        } catch {
+            self.error = error.localizedDescription
+            return nil
         }
-        return Task.isCancelled ? nil : out
     }
 
     /// A partial upload must never be treated as a complete message attachment set.
@@ -2871,7 +3441,7 @@ public final class DevStore {
         prLoadGen[id] = gen
         guard let r: DevPRList = try? await client.view("devprs", query: ["session": id]),
               connGen == connectionGen, prLoadGen[id] == gen else { return }
-        prs[id] = r.prs
+        cachePRs(r.prs, for: id)
     }
 
     public func loadPRs(host: String, repo: String) async -> [DevPR] {
@@ -2886,7 +3456,7 @@ public final class DevStore {
         diffLoadGen[id] = gen
         guard let d: DevDiff = try? await client.view("devstudio", query: ["diff": id]),
               connGen == connectionGen, diffLoadGen[id] == gen else { return }
-        diffs[id] = d
+        cacheDiff(d, for: id)
     }
 
     // MARK: - #5 Inline Diff Annotations
@@ -3083,7 +3653,7 @@ public final class DevStore {
         do {
             let cmp: DevFanoutCompare = try await client.view("devstudio", query: ["fanout": fanoutId])
             guard connGen == connectionGen, fanoutCompareGen[fanoutId] == gen else { return fanoutCompares[fanoutId] }
-            fanoutCompares[fanoutId] = cmp
+            cacheFanoutCompare(cmp, for: fanoutId)
             fanoutCompareErrors[fanoutId] = nil
             if let idx = fanouts.firstIndex(where: { $0.id == cmp.group.id }) { fanouts[idx] = cmp.group }
             else { fanouts.insert(cmp.group, at: 0) }
@@ -3102,6 +3672,9 @@ public final class DevStore {
         for sid in ids {
             stopFollowing(sid)
             openedOrder.removeAll { $0 == sid }
+            detailsOrder.removeAll { $0 == sid }
+            diffsOrder.removeAll { $0 == sid }
+            prsOrder.removeAll { $0 == sid }
             let removedRow = sessions.first(where: { $0.id == sid })
             sessions.removeAll { $0.id == sid }
             details[sid] = nil
@@ -3207,7 +3780,7 @@ public final class DevStore {
         do {
             let list: DevIssueList = try await client.view("devissues", query: query)
             guard connGen == connectionGen, issuesLoadGen[key] == gen else { return issuesByKey[key] }
-            issuesByKey[key] = list
+            cacheIssues(list, for: key)
             issuesErrors[key] = nil
             return list
         } catch {
@@ -3292,7 +3865,7 @@ public final class DevStore {
     /// Builds a validated `/m/v1/app/dev/web/<host>/<port>/<path>` URL guaranteed not to escape its proxy prefix or origin.
     public func proxiedWebURL(host: String, port: Int, path: String = "") -> URL? {
         guard let client = client(),
-              (3000...9999).contains(port),
+              DevPreviewTarget.isAllowedProxyPort(port),
               host.wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/) != nil else { return nil }
         let base = client.url("dev/web/\(host)/\(port)/")
         guard !path.isEmpty, path != "/" else { return base }

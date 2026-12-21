@@ -83,9 +83,11 @@ final class StoreTests: XCTestCase {
         dev.apply(ev, to: s.id)
         XCTAssertEqual(dev.details[s.id]?.turns?.first?.pendingPermission?.title, "npm i left-pad")
         await dev.answer(s.id, permission: dev.details[s.id]!.turns!.first!.permissions!.first!, decision: "allow_session")
-        // no server in the test: the optimistic answer is replaced by "expired" when the call fails
-        XCTAssertNil(dev.details[s.id]?.turns?.first?.pendingPermission)
-        XCTAssertEqual(dev.details[s.id]?.turns?.first?.permissions?.first?.state, "expired")
+        // offline/network failure rolls back optimistic state to pending (only 410/404 marks expired)
+        XCTAssertNotNil(dev.details[s.id]?.turns?.first?.pendingPermission)
+        XCTAssertEqual(dev.details[s.id]?.turns?.first?.permissions?.first?.state, "pending")
+        // once marked expired, stale pending -> allowed transitions are ignored
+        dev.setPermission(s.id, "p-1", from: "pending", to: "expired", forSession: false)
         dev.setPermission(s.id, "p-1", from: "pending", to: "allowed", forSession: true)
         XCTAssertEqual(dev.details[s.id]?.turns?.first?.permissions?.first?.state, "expired")
         // an update for the same card replaces it

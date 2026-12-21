@@ -48,12 +48,6 @@ final class DesktopShellTests: XCTestCase {
         XCTAssertEqual(DesktopLayoutMetrics.devOverviewColumns(width: 500), 2)
         XCTAssertEqual(DesktopLayoutMetrics.devOverviewColumns(width: 720), 4)
 
-        // Docs 3-column / 2-column / compact
-        XCTAssertEqual(DesktopLayoutMetrics.docsLayout(isCompactWidth: true, width: 400), .compact)
-        XCTAssertEqual(DesktopLayoutMetrics.docsLayout(isCompactWidth: false, width: 600), .compact)
-        XCTAssertEqual(DesktopLayoutMetrics.docsLayout(isCompactWidth: false, width: 780), .twoColumn)
-        XCTAssertEqual(DesktopLayoutMetrics.docsLayout(isCompactWidth: false, width: 1100), .threeColumn)
-
         // Inspector sizing scales smoothly up to external display
         XCTAssertEqual(DesktopLayoutMetrics.inspectorIdealWidth(containerWidth: 900), 320)
         XCTAssertEqual(DesktopLayoutMetrics.inspectorIdealWidth(containerWidth: 1200), 360)
@@ -61,12 +55,6 @@ final class DesktopShellTests: XCTestCase {
         XCTAssertFalse(DesktopLayoutMetrics.useInspectorPanel(isCompactWidth: true, width: 900, isMac: false))
         XCTAssertFalse(DesktopLayoutMetrics.useInspectorPanel(isCompactWidth: false, width: 680, isMac: false))
         XCTAssertTrue(DesktopLayoutMetrics.useInspectorPanel(isCompactWidth: false, width: 820, isMac: false))
-
-        // TodoBoard inspector vs sheet state transition
-        XCTAssertEqual(DesktopLayoutMetrics.todoDetailPresentation(useInspector: true, hasSelection: false), .init(showInspector: false, showSheet: false))
-        XCTAssertEqual(DesktopLayoutMetrics.todoDetailPresentation(useInspector: false, hasSelection: false), .init(showInspector: false, showSheet: false))
-        XCTAssertEqual(DesktopLayoutMetrics.todoDetailPresentation(useInspector: true, hasSelection: true), .init(showInspector: true, showSheet: false))
-        XCTAssertEqual(DesktopLayoutMetrics.todoDetailPresentation(useInspector: false, hasSelection: true), .init(showInspector: false, showSheet: true))
     }
 
     func testDesktopNavigationShortcutsRespectCapabilities() throws {
@@ -373,28 +361,7 @@ final class DesktopShellTests: XCTestCase {
         )
     }
 
-    func testCompactTabRouteResolutionAndQuickOpenRefreshFlag() {
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabRoute(targetSectionKey: "approvals", lastTabKey: "dev"),
-            .init(selectedTabKey: "dev", openSheet: .approvals)
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabRoute(targetSectionKey: "mail", lastTabKey: "home"),
-            .init(selectedTabKey: "home", openSheet: .mail)
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabRoute(targetSectionKey: "docs", lastTabKey: "home"),
-            .init(selectedTabKey: "more", openSheet: nil, showDocs: true, showTodos: false)
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabRoute(targetSectionKey: "todos", lastTabKey: "dev"),
-            .init(selectedTabKey: "more", openSheet: nil, showDocs: false, showTodos: true)
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabRoute(targetSectionKey: "calendar", lastTabKey: "home"),
-            .init(selectedTabKey: "calendar")
-        )
-
+    func testQuickOpenRefreshFlag() {
         let noRefresh = QuickOpenEngine.items(
             query: "새로고침",
             capabilities: Capabilities(),
@@ -405,39 +372,5 @@ final class DesktopShellTests: XCTestCase {
             canRefresh: false
         )
         XCTAssertFalse(noRefresh.contains { $0.id == "act-refresh" })
-
-        // Single-tick TabRoot routing: dismissTokenChanged alongside non-tab sections MUST open the sheet (not cancel it)
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "approvals", showTerminal: false, dismissTokenChanged: true, lastTabKey: "home"),
-            .routeNonTab(.init(selectedTabKey: "home", openSheet: .approvals))
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "mail", showTerminal: false, dismissTokenChanged: true, lastTabKey: "dev"),
-            .routeNonTab(.init(selectedTabKey: "dev", openSheet: .mail))
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "home", showTerminal: true, dismissTokenChanged: true, lastTabKey: "home"),
-            .presentTerminal
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "dev", showTerminal: false, dismissTokenChanged: true, lastTabKey: "home"),
-            .selectPrimaryTab(tabKey: "dev", dismissSheet: true, clearQueuedSheet: true)
-        )
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "dev", showTerminal: false, dismissTokenChanged: false, lastTabKey: "home"),
-            .selectPrimaryTab(tabKey: "dev", dismissSheet: false, clearQueuedSheet: true)
-        )
-        // 2-tick modal-to-modal switch sequence:
-        // Tick 1 queues `.approvals` and resets `router.section = lastTab` ("home");
-        // Tick 2 sees `section == lastTab` with `dismissTokenChanged == false` and MUST preserve `queuedSheet`.
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "home", showTerminal: false, dismissTokenChanged: false, lastTabKey: "home"),
-            .selectPrimaryTab(tabKey: "home", dismissSheet: false, clearQueuedSheet: false)
-        )
-        // Explicit re-route to same primary tab (`dismissTokenChanged == true`) still dismisses & clears queued sheet.
-        XCTAssertEqual(
-            DesktopLayoutMetrics.resolveCompactTabTick(sectionKey: "home", showTerminal: false, dismissTokenChanged: true, lastTabKey: "home"),
-            .selectPrimaryTab(tabKey: "home", dismissSheet: true, clearQueuedSheet: true)
-        )
     }
 }

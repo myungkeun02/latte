@@ -540,10 +540,79 @@ public struct UsageReport: Sendable, Hashable {
     public var errors: [(kind: String, count: Int)]
 
     public static func == (lhs: UsageReport, rhs: UsageReport) -> Bool {
-        lhs.period == rhs.period && lhs.calls == rhs.calls && lhs.totalTokens == rhs.totalTokens && lhs.anomalies == rhs.anomalies && lhs.bySession == rhs.bySession && lhs.byAccount == rhs.byAccount
+        lhs.period == rhs.period
+            && lhs.since == rhs.since
+            && lhs.until == rhs.until
+            && lhs.calls == rhs.calls
+            && lhs.failures == rhs.failures
+            && lhs.failureRate == rhs.failureRate
+            && lhs.llmCalls == rhs.llmCalls
+            && lhs.devStudioTurns == rhs.devStudioTurns
+            && lhs.costKrw == rhs.costKrw
+            && lhs.costUsd == rhs.costUsd
+            && lhs.estKrw == rhs.estKrw
+            && lhs.inputTokens == rhs.inputTokens
+            && lhs.outputTokens == rhs.outputTokens
+            && lhs.cacheReadTokens == rhs.cacheReadTokens
+            && lhs.cacheWriteTokens == rhs.cacheWriteTokens
+            && lhs.totalTokens == rhs.totalTokens
+            && lhs.cacheHitRate == rhs.cacheHitRate
+            && lhs.budget == rhs.budget
+            && lhs.hourly == rhs.hourly
+            && lhs.daily == rhs.daily
+            && lhs.todayWindow == rhs.todayWindow
+            && lhs.last7dWindow == rhs.last7dWindow
+            && lhs.last30dWindow == rhs.last30dWindow
+            && lhs.byProvider == rhs.byProvider
+            && lhs.byAccount == rhs.byAccount
+            && lhs.byModel == rhs.byModel
+            && lhs.byPurpose == rhs.byPurpose
+            && lhs.byBot == rhs.byBot
+            && lhs.bySession == rhs.bySession
+            && lhs.byTask == rhs.byTask
+            && lhs.burnRate == rhs.burnRate
+            && lhs.anomalies == rhs.anomalies
+            && lhs.errors.count == rhs.errors.count
+            && zip(lhs.errors, rhs.errors).allSatisfy { $0.kind == $1.kind && $0.count == $1.count }
     }
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(period); hasher.combine(calls); hasher.combine(totalTokens); hasher.combine(anomalies); hasher.combine(byAccount)
+        hasher.combine(period)
+        hasher.combine(since)
+        hasher.combine(until)
+        hasher.combine(calls)
+        hasher.combine(failures)
+        hasher.combine(failureRate)
+        hasher.combine(llmCalls)
+        hasher.combine(devStudioTurns)
+        hasher.combine(costKrw)
+        hasher.combine(costUsd)
+        hasher.combine(estKrw)
+        hasher.combine(inputTokens)
+        hasher.combine(outputTokens)
+        hasher.combine(cacheReadTokens)
+        hasher.combine(cacheWriteTokens)
+        hasher.combine(totalTokens)
+        hasher.combine(cacheHitRate)
+        hasher.combine(budget)
+        hasher.combine(hourly)
+        hasher.combine(daily)
+        hasher.combine(todayWindow)
+        hasher.combine(last7dWindow)
+        hasher.combine(last30dWindow)
+        hasher.combine(byProvider)
+        hasher.combine(byAccount)
+        hasher.combine(byModel)
+        hasher.combine(byPurpose)
+        hasher.combine(byBot)
+        hasher.combine(bySession)
+        hasher.combine(byTask)
+        hasher.combine(burnRate)
+        hasher.combine(anomalies)
+        hasher.combine(errors.count)
+        for e in errors {
+            hasher.combine(e.kind)
+            hasher.combine(e.count)
+        }
     }
 
     public var isEmpty: Bool {
@@ -868,26 +937,6 @@ public struct UsageReport: Sendable, Hashable {
             guard let k = str(e, "errorKind") else { return nil }
             return (k, int(e, "count") ?? 0)
         }
-    }
-}
-
-/// Additive `aiUsage` summary on `GET views/spending` (Phase 2).
-public struct SpendingAIUsage: Sendable, Hashable {
-    public var monthEstKrw: Double
-    public var monthActualKrw: Double
-    public var monthTokens: Double
-    public var projectedMonthEstKrw: Double
-    public var subscriptionPlansUsd: Double
-    public var accountsAtRisk: Int
-
-    public init?(_ j: JSONValue?) {
-        guard let j, case .object = j else { return nil }
-        monthEstKrw = j["monthEstKrw"]?.double ?? 0
-        monthActualKrw = j["monthActualKrw"]?.double ?? 0
-        monthTokens = j["monthTokens"]?.double ?? 0
-        projectedMonthEstKrw = j["projectedMonthEstKrw"]?.double ?? 0
-        subscriptionPlansUsd = j["subscriptionPlansUsd"]?.double ?? 0
-        accountsAtRisk = j["accountsAtRisk"]?.int ?? 0
     }
 }
 

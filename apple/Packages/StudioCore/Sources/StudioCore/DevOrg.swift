@@ -51,40 +51,83 @@ extension DevOrg {
 
 extension DevStore {
     static var orgCacheURL: URL {
-        (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory())).appending(path: "ax-studio-dev-org.json")
+        orgCacheURL(for: "default")
+    }
+
+    static func orgCacheURL(for scope: String) -> URL {
+        let safe = scope.isEmpty ? "default" : scope
+        return (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? URL(fileURLWithPath: NSTemporaryDirectory()))
+            .appending(path: "ax-studio-dev-org-\(safe).json")
+    }
+
+    var effectiveOrgCacheURL: URL? {
+        guard usesScopedListCache, let cfg = client()?.config else { return nil }
+        return Self.orgCacheURL(for: AppStore.cacheScope(cfg))
     }
 
     public func loadOrg() async {
-        if org == DevOrg(), let data = try? Data(contentsOf: Self.orgCacheURL), let v = try? AXJSON.decoder.decode(DevOrg.self, from: data) { org = v }
+        let connGen = connectionGen
+        if org == DevOrg(),
+           let cacheURL = effectiveOrgCacheURL,
+           let data = try? Data(contentsOf: cacheURL),
+           let v = try? AXJSON.decoder.decode(DevOrg.self, from: data) {
+            org = v
+        }
         let version = orgVersion
         guard let client = client(), let env: DevOrgEnvelope = try? await client.view("devorg") else { return }
-        // the 15 s poll must not undo a change made (or still saving) while it loaded
-        guard version == orgVersion, orgSaving == 0 else { return }
+        // the 15 s poll must not undo a change made (or still saving) while it loaded or cross server boundaries
+        guard connGen == connectionGen, version == orgVersion, orgSaving == 0 else { return }
         org = env.org
-        if let data = try? JSONEncoder().encode(env.org) { try? data.write(to: Self.orgCacheURL, options: .atomic) }
+        if let cacheURL = effectiveOrgCacheURL, let data = try? AXJSON.encoder.encode(env.org) {
+            try? data.write(to: cacheURL, options: .atomic)
+        }
     }
 
-    /// Applies the change on screen at once, then saves it; the server's answer replaces the local guess.
+    /// Serializes org mutations in FIFO order with `connectionGen` guards so concurrent operations
+    /// never race or roll back another mutation, and stale replies after `disconnect()` are discarded.
     @discardableResult
     public func organize(_ op: String, _ body: [String: JSONValue] = [:], local: ((inout DevOrg) -> Void)? = nil) async -> String? {
+        let connGen = connectionGen
+        let previous = orgSerialTask
+        var finishBarrier: (() -> Void)?
+        let barrier = Task<Void, Never> {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                finishBarrier = { cont.resume() }
+            }
+        }
+        orgSerialTask = barrier
+        defer { finishBarrier?() }
+
+        if let previous {
+            await previous.value
+        }
+        guard connGen == connectionGen else { return nil }
+
         let before = org
         local?(&org)
         orgVersion += 1
-        guard let client = client() else { return nil }
+        guard let client = client() else {
+            org = before
+            return nil
+        }
         var b = body; b["op"] = .string(op)
         orgSaving += 1
         do {
             let env: DevOrgResult = try await client.action("devorg", "set", b)
-            orgSaving -= 1
+            guard connGen == connectionGen else { return nil }
+            orgSaving = max(0, orgSaving - 1)
             orgVersion += 1
-            if orgSaving == 0 { // another change still saving: its answer will carry both
+            if orgSaving == 0 {
                 org = env.org
-                if let data = try? JSONEncoder().encode(env.org) { try? data.write(to: Self.orgCacheURL, options: .atomic) }
+                if let cacheURL = effectiveOrgCacheURL, let data = try? AXJSON.encoder.encode(env.org) {
+                    try? data.write(to: cacheURL, options: .atomic)
+                }
             }
             error = nil
             return env.folderId
         } catch {
-            orgSaving -= 1
+            guard connGen == connectionGen else { return nil }
+            orgSaving = max(0, orgSaving - 1)
             orgVersion += 1
             org = before
             self.error = error.localizedDescription

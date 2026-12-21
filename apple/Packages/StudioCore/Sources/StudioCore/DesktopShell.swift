@@ -69,21 +69,6 @@ public enum DesktopLayoutMetrics {
         isMac || (!isCompactWidth && width >= 720)
     }
 
-    /// Pure presentation state for `TodoBoardScreen` detail (trailing inspector on wide iPad/Mac vs modal sheet on compact).
-    public struct TodoDetailPresentation: Equatable, Sendable {
-        public var showInspector: Bool
-        public var showSheet: Bool
-        public init(showInspector: Bool, showSheet: Bool) {
-            self.showInspector = showInspector
-            self.showSheet = showSheet
-        }
-    }
-
-    public static func todoDetailPresentation(useInspector: Bool, hasSelection: Bool) -> TodoDetailPresentation {
-        guard hasSelection else { return TodoDetailPresentation(showInspector: false, showSheet: false) }
-        return TodoDetailPresentation(showInspector: useInspector, showSheet: !useInspector)
-    }
-
     /// Pure enablement flags for desktop/iPad menu commands (`⌘N`, `⌘F`, `⌘R`, `⌥⌘S`, `⌥⌘I`) so unsupported shortcuts
     /// are greyed out and hidden from Quick Open across compact tabs, split views, and single-pane detached windows.
     public struct CommandCapabilities: Equatable, Sendable {
@@ -212,87 +197,6 @@ public enum DesktopLayoutMetrics {
         }
     }
 
-    /// Pure routing resolution for compact iPhone / 1/3 Split View `TabRoot` when navigating to non-tab sections.
-    public struct CompactTabRouteOutcome: Equatable, Sendable {
-        public enum Sheet: Equatable, Sendable { case approvals, mail }
-        public var selectedTabKey: String
-        public var openSheet: Sheet?
-        public var showDocs: Bool
-        public var showTodos: Bool
-
-        public init(selectedTabKey: String, openSheet: Sheet? = nil, showDocs: Bool = false, showTodos: Bool = false) {
-            self.selectedTabKey = selectedTabKey
-            self.openSheet = openSheet
-            self.showDocs = showDocs
-            self.showTodos = showTodos
-        }
-    }
-
-    public static func resolveCompactTabRoute(targetSectionKey: String, lastTabKey: String) -> CompactTabRouteOutcome {
-        let primaryTabs: Set<String> = ["home", "rooms", "ledger", "dev", "calendar", "more"]
-        if primaryTabs.contains(targetSectionKey) {
-            return CompactTabRouteOutcome(selectedTabKey: targetSectionKey)
-        }
-        switch targetSectionKey {
-        case "approvals":
-            return CompactTabRouteOutcome(selectedTabKey: lastTabKey, openSheet: .approvals)
-        case "mail":
-            return CompactTabRouteOutcome(selectedTabKey: lastTabKey, openSheet: .mail)
-        case "docs":
-            return CompactTabRouteOutcome(selectedTabKey: "more", showDocs: true, showTodos: false)
-        case "todos":
-            return CompactTabRouteOutcome(selectedTabKey: "more", showDocs: false, showTodos: true)
-        default:
-            return CompactTabRouteOutcome(selectedTabKey: lastTabKey)
-        }
-    }
-
-    /// Pure single-tick decision for compact `TabRoot` combining `section`, `showTerminal`, and `sheetDismissToken`
-    /// so opening a modal section (`approvals`/`mail`/`terminal`) is never cancelled by its own `sheetDismissToken` bump
-    /// or wiped by the immediate self-reset tick (`router.section = lastTab`) before `onDismiss` runs.
-    public enum CompactTabRouteAction: Equatable, Sendable {
-        case presentTerminal
-        case routeNonTab(CompactTabRouteOutcome)
-        case selectPrimaryTab(tabKey: String, dismissSheet: Bool, clearQueuedSheet: Bool)
-    }
-
-    public static func resolveCompactTabTick(
-        sectionKey: String,
-        showTerminal: Bool,
-        dismissTokenChanged: Bool,
-        lastTabKey: String
-    ) -> CompactTabRouteAction {
-        if showTerminal {
-            return .presentTerminal
-        }
-        let primaryTabs: Set<String> = ["home", "rooms", "ledger", "dev", "calendar", "more"]
-        if !primaryTabs.contains(sectionKey) {
-            return .routeNonTab(resolveCompactTabRoute(targetSectionKey: sectionKey, lastTabKey: lastTabKey))
-        }
-        return .selectPrimaryTab(
-            tabKey: sectionKey,
-            dismissSheet: dismissTokenChanged,
-            clearQueuedSheet: dismissTokenChanged || sectionKey != lastTabKey
-        )
-    }
-
-    /// True when a section key opens as a modal sheet on compact iPhone (`TabRoot`) rather than switching tabs.
-    public static func isCompactModalSection(_ sectionKey: String) -> Bool {
-        switch resolveCompactTabTick(
-            sectionKey: sectionKey,
-            showTerminal: sectionKey == "terminal",
-            dismissTokenChanged: false,
-            lastTabKey: "home"
-        ) {
-        case .presentTerminal:
-            return true
-        case .routeNonTab(let outcome):
-            return outcome.openSheet != nil
-        case .selectPrimaryTab:
-            return false
-        }
-    }
-
     /// Calendar right panel width beside the month/week/day grid.
     public static func calendarSideWidth(width: CGFloat) -> CGFloat {
         min(340, max(280, (width * 0.34).rounded()))
@@ -301,19 +205,6 @@ public enum DesktopLayoutMetrics {
     /// Spending left overview column width beside the entries list.
     public static func spendingOverviewWidth(width: CGFloat) -> CGFloat {
         min(400, max(320, (width * 0.40).rounded()))
-    }
-
-    /// Docs 3-column (모음 | 목록 | 읽기) vs 2-column (목록 | 읽기) vs compact stack.
-    public enum DocsLayout: Equatable, Sendable {
-        case compact
-        case twoColumn
-        case threeColumn
-    }
-
-    public static func docsLayout(isCompactWidth: Bool, width: CGFloat) -> DocsLayout {
-        if isCompactWidth || width < 640 { return .compact }
-        if width >= 1040 { return .threeColumn }
-        return .twoColumn
     }
 }
 

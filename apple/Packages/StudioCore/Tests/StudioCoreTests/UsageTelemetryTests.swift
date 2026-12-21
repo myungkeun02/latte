@@ -91,13 +91,7 @@ final class UsageTelemetryTests: XCTestCase {
         XCTAssertTrue(r.byAccount.isEmpty)
     }
 
-    func testSpendingAIUsageAndFormatters() throws {
-        let j = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"monthEstKrw":84500,"monthActualKrw":0,"monthTokens":14200000,"projectedMonthEstKrw":169000,"subscriptionPlansUsd":420,"accountsAtRisk":1}"#.utf8))
-        let ai = SpendingAIUsage(j)
-        XCTAssertEqual(ai?.monthEstKrw, 84500)
-        XCTAssertEqual(ai?.accountsAtRisk, 1)
-        XCTAssertNil(SpendingAIUsage(.null))
-
+    func testUsageFormatters() throws {
         XCTAssertEqual(UsageFormat.compactTokens(1_420_000), "1.4M")
         XCTAssertEqual(UsageFormat.compactTokens(185_000), "185k")
         XCTAssertEqual(UsageFormat.compactTokens(1_500), "1.5k")

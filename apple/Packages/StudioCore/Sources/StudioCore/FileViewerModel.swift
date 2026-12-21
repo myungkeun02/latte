@@ -814,29 +814,3 @@ public enum FileThumbnailPolicy {
         return true
     }
 }
-
-/// Pure classification of an SFTP fetch result so truncation and 150 MB cap logic is unit-testable.
-public enum SFTPFetchDecision {
-    public enum Outcome: Equatable, Sendable {
-        case complete
-        case truncatedRetryable
-        case exceededMaxLimit
-    }
-
-    public static func evaluate(
-        receivedBytes: Int,
-        reportedTotal: UInt64?,
-        fetchLimit: Int,
-        maxAllowedLimit: Int
-    ) -> Outcome {
-        let exceedsMax = reportedTotal != nil && reportedTotal! > UInt64(maxAllowedLimit)
-        let truncated = exceedsMax
-            || (reportedTotal != nil && reportedTotal! > UInt64(receivedBytes))
-            || (reportedTotal == nil && receivedBytes >= fetchLimit)
-        guard truncated else { return .complete }
-        if exceedsMax || fetchLimit >= maxAllowedLimit {
-            return .exceededMaxLimit
-        }
-        return .truncatedRetryable
-    }
-}
