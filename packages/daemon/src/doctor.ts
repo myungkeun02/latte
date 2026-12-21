@@ -1,7 +1,5 @@
 /**
- * CLI Environment Detector (`ax-devstudio doctor`):
- * Probes installed coding agent CLIs (`claude`, `codex`, `agy`, `opencode`, `gemini`, `gh`, `git`),
- * login readiness, and discoverable local sessions & repos — returning structured JSON for Mac app onboarding.
+ * CLI Environment Detector (`ax-devstudio doctor`).
  */
 import fsSync from 'node:fs';
 import os from 'node:os';
@@ -36,45 +34,26 @@ export interface DoctorReport {
   hostId: string;
   studioHome: string;
   tools: DoctorToolStatus[];
-  sessions: {
-    total: number;
-    bySource: Record<string, number>;
-  };
-  repos: {
-    total: number;
-    sample: string[];
-  };
+  sessions: { total: number; bySource: Record<string, number> };
+  repos: { total: number; sample: string[] };
   checkedAt: string;
 }
 
 function findInPath(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const userHome = env.HOME ?? os.homedir();
-  const extra = [
-    path.join(userHome, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-  ];
-  const dirs = [...extra, ...(env.PATH ?? '').split(path.delimiter)].filter(Boolean);
+  const dirs = [
+    path.join(userHome, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
+    ...(env.PATH ?? '').split(path.delimiter),
+  ].filter(Boolean);
   for (const dir of dirs) {
     const candidate = path.join(dir, name);
-    try {
-      if (fsSync.statSync(candidate).isFile()) return candidate;
-    } catch {
-      /* continue */
-    }
+    try { if (fsSync.statSync(candidate).isFile()) return candidate; } catch { /* continue */ }
   }
   return undefined;
 }
 
-async function probeVersion(bin: string, args: string[], exec: Exec): Promise<{ installed: boolean; version?: string }> {
-  const res = await exec(bin, args, { timeoutMs: 3_000, maxOutputChars: 2048 }).catch(() => ({
-    code: -1,
-    stdout: '',
-    stderr: '',
-    timedOut: false,
-  }));
+async function probeVersion(bin: string, exec: Exec): Promise<{ installed: boolean; version?: string }> {
+  const res = await exec(bin, ['--version'], { timeoutMs: 3_000, maxOutputChars: 2048 }).catch(() => ({ code: -1, stdout: '', stderr: '', timedOut: false }));
   if (res.code !== 0) return { installed: false };
   const line = `${res.stdout}\n${res.stderr}`.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   return { installed: true, ...(line ? { version: line.slice(0, 80) } : {}) };
@@ -92,36 +71,25 @@ export async function runDoctor(opts: {
   const studioHome = resolveStudioHome(opts.axHome, env);
   const exec = opts.exec ?? defaultExec;
 
-  const claudeBin = resolveClaudeBin();
-  const codexBin = resolveCodexBin();
-  const agyBin = resolveAgyBin({ env });
-  const opencodeBin = findInPath('opencode', env) ?? 'opencode';
-  const geminiBin = findInPath('gemini', env) ?? 'gemini';
-  const ghBin = findInPath('gh', env) ?? 'gh';
-  const gitBin = findInPath('git', env) ?? 'git';
+  const specs: Array<{ name: string; bin: string }> = [
+    { name: 'claude', bin: resolveClaudeBin() },
+    { name: 'codex', bin: resolveCodexBin() },
+    { name: 'agy', bin: resolveAgyBin({ env }) },
+    ...(['opencode', 'gemini', 'gh', 'git'] as const).map((name) => ({ name, bin: findInPath(name, env) ?? name })),
+  ];
 
-  const [claudeV, codexV, agyV, opencodeV, geminiV, ghV, gitV, agyLoggedIn] = await Promise.all([
-    probeVersion(claudeBin, ['--version'], exec),
-    probeVersion(codexBin, ['--version'], exec),
-    probeVersion(agyBin, ['--version'], exec),
-    probeVersion(opencodeBin, ['--version'], exec),
-    probeVersion(geminiBin, ['--version'], exec),
-    probeVersion(ghBin, ['--version'], exec),
-    probeVersion(gitBin, ['--version'], exec),
+  const [versions, agyLoggedIn] = await Promise.all([
+    Promise.all(specs.map((s) => probeVersion(s.bin, exec))),
     hasAgyCredentials(userHome),
   ]);
-
   const codexLoggedIn = hasCodexLogin(userHome, env);
 
-  const tools: DoctorToolStatus[] = [
-    { name: 'claude', bin: claudeBin, ...claudeV },
-    { name: 'codex', bin: codexBin, ...codexV, loggedIn: codexLoggedIn },
-    { name: 'agy', bin: agyBin, ...agyV, loggedIn: agyLoggedIn },
-    { name: 'opencode', bin: opencodeBin, ...opencodeV },
-    { name: 'gemini', bin: geminiBin, ...geminiV },
-    { name: 'gh', bin: ghBin, ...ghV },
-    { name: 'git', bin: gitBin, ...gitV },
-  ];
+  const tools: DoctorToolStatus[] = specs.map((s, i) => ({
+    name: s.name,
+    bin: s.bin,
+    ...versions[i]!,
+    ...(s.name === 'codex' ? { loggedIn: codexLoggedIn } : s.name === 'agy' ? { loggedIn: agyLoggedIn } : {}),
+  }));
 
   const bySource: Record<string, number> = {};
   let totalSessions = 0;
@@ -130,20 +98,13 @@ export async function runDoctor(opts: {
 
   if (opts.scanSessions !== false) {
     try {
-      const hostId = resolveDefaultHostId();
-      const service = new LocalDevService({ axHome: studioHome, userHome, hostId });
-      const hub = new DevHub({ local: service, localLabel: resolveDefaultHostLabel() });
-      const listed = await hub.list({ limit: 500 });
+      const service = new LocalDevService({ axHome: studioHome, userHome, hostId: resolveDefaultHostId() });
+      const listed = await new DevHub({ local: service, localLabel: resolveDefaultHostLabel() }).list({ limit: 500 });
       totalSessions = listed.sessions.length;
-      for (const s of listed.sessions) {
-        const src = s.source ?? 'studio';
-        bySource[src] = (bySource[src] ?? 0) + 1;
-      }
+      for (const s of listed.sessions) bySource[s.source ?? 'studio'] = (bySource[s.source ?? 'studio'] ?? 0) + 1;
       totalRepos = listed.repos.length;
       sampleRepos = listed.repos.slice(0, 10).map((r) => r.path);
-    } catch {
-      /* non-fatal during onboarding probe */
-    }
+    } catch { /* non-fatal during onboarding probe */ }
   }
 
   return {
@@ -155,14 +116,8 @@ export async function runDoctor(opts: {
     hostId: resolveDefaultHostId(),
     studioHome,
     tools,
-    sessions: {
-      total: totalSessions,
-      bySource,
-    },
-    repos: {
-      total: totalRepos,
-      sample: sampleRepos,
-    },
+    sessions: { total: totalSessions, bySource },
+    repos: { total: totalRepos, sample: sampleRepos },
     checkedAt: new Date().toISOString(),
   };
 }

@@ -1,33 +1,12 @@
 /**
  * Dev-Only Chief Planner & Tool Harness (`ChiefEngine`) for @ax-devstudio/latte.
- *
- * Responsibilities:
- *   - Processes developer messages, choice taps, and next-action chip taps
- *   - Applies Turn Model Pinning (`detectModelDirective`)
- *   - Runs a bounded multi-step tool loop against the 12 Dev Control-Tower tool groups
- *   - Enforces Act-First / Anti-Menu policy (`decideAsk` + automatic read-only inspection & rewrite)
- *   - Preserves developer technical details (file paths, branches, SHAs, commands, error logs)
- *     while redacting secrets (`redactSecrets`)
- *   - Emits native `AppEvent` shapes via `choreography.ts` (zero Discord embeds)
- *   - Answers interactive decision cards (`PR merge/hold`, `permission`, `choice`, `freeText`, `remember`)
+ * Handles developer messages, model pinning, bounded multi-step tool loops (parallel read-only tools),
+ * Act-First / Anti-Menu rewrites, native choreography, and interactive decision card answers.
  */
 
 import { z } from 'zod';
-import {
-  decideAsk,
-  followupNote,
-  isShortFollowup,
-  oneQuestion,
-  READ_ONLY_DEV_TOOLS,
-  REWRITE_SYSTEM_PROMPT,
-} from './ask-policy.js';
-import {
-  extractJsonFromText,
-  type DevStudioBridge,
-  type LlmExecutor,
-  type LlmImageRef,
-  type LlmVendor,
-} from './bridge.js';
+import { decideAsk, followupNote, isShortFollowup, oneQuestion, READ_ONLY_DEV_TOOLS, REWRITE_SYSTEM_PROMPT } from './ask-policy.js';
+import { extractJsonFromText, type DevStudioBridge, type LlmExecutor, type LlmImageRef, type LlmVendor } from './bridge.js';
 import { buildReplyEvents, RichReplySchema, type RichReply } from './choreography.js';
 import type { DevWorkTracker } from './dev-work.js';
 import { detectModelDirective, formatDirectivePrompt, type ModelDirective } from './directive.js';
@@ -35,116 +14,58 @@ import { compactHistory } from './proactive.js';
 import { redactSecrets } from './redact.js';
 import type { LatteStore } from './store.js';
 import { executeDevTool, formatToolCatalogPrompt, type ToolExecutionContext, type ToolResult } from './tools.js';
-import type {
-  AppEvent,
-  CardAnswerBody,
-  CardState,
-  MessageAttachment,
-  MessageEvent,
-  ReplyRef,
-} from './types.js';
-
-const ToolCallSchema = z.object({
-  tool: z.string().min(1),
-  args: z.record(z.string(), z.unknown()).optional().default({}),
-});
+import type { AppEvent, CardAnswerBody, CardState, MessageAttachment, MessageEvent, ReplyRef } from './types.js';
 
 const PlannerOutputSchema = z.object({
   thought: z.string().optional(),
-  tool_calls: z.array(ToolCallSchema).max(6).optional().default([]),
+  tool_calls: z.array(z.object({ tool: z.string().min(1), args: z.record(z.string(), z.unknown()).optional().default({}) })).max(6).optional().default([]),
   reply: z.string().optional().default(''),
   rich: RichReplySchema.nullable().optional(),
-  question: z
-    .object({
-      text: z.string().min(1),
-      options: z.array(z.string().min(1)).max(5).optional(),
-    })
-    .nullable()
-    .optional(),
+  question: z.object({ text: z.string().min(1), options: z.array(z.string().min(1)).max(5).optional() }).nullable().optional(),
   next_actions: z.array(z.string().min(1).max(50)).max(4).optional().default([]),
 });
-
 type PlannerOutput = z.infer<typeof PlannerOutputSchema>;
 
-const PLANNER_JSON_SCHEMA: Record<string, unknown> = {
-  type: 'object',
-  properties: {
-    thought: { type: 'string' },
-    tool_calls: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          tool: { type: 'string' },
-          args: { type: 'object' },
-        },
-        required: ['tool'],
-      },
-    },
-    reply: { type: 'string' },
-    rich: {
-      type: ['object', 'null'],
-      properties: {
-        ack: { type: ['string', 'null'] },
-        summary: { type: 'string' },
-        sections: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              heading: { type: 'string' },
-              body: { type: 'string' },
-            },
-            required: ['heading', 'body'],
-          },
-        },
-        card: {
-          type: ['object', 'null'],
-          properties: {
+const STR = { type: 'string' };
+const NSTR = { type: ['string', 'null'] };
+const objSchema = (properties: Record<string, unknown>, required?: string[], nullable = false) => ({
+  type: nullable ? ['object', 'null'] : 'object',
+  properties,
+  ...(required ? { required } : {}),
+});
+const arrSchema = (items: unknown) => ({ type: 'array', items });
+
+const PLANNER_JSON_SCHEMA: Record<string, unknown> = objSchema(
+  {
+    thought: STR,
+    tool_calls: arrSchema(objSchema({ tool: STR, args: { type: 'object' } }, ['tool'])),
+    reply: STR,
+    rich: objSchema(
+      {
+        ack: NSTR,
+        summary: STR,
+        sections: arrSchema(objSchema({ heading: STR, body: STR }, ['heading', 'body'])),
+        card: objSchema(
+          {
             kind: { type: 'string', enum: ['timeline', 'comparison', 'checklist'] },
-            title: { type: 'string' },
-            items: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  label: { type: 'string' },
-                  detail: { type: 'string' },
-                  date: { type: ['string', 'null'] },
-                },
-                required: ['label', 'detail'],
-              },
-            },
+            title: STR,
+            items: arrSchema(objSchema({ label: STR, detail: STR, date: NSTR }, ['label', 'detail'])),
           },
-          required: ['kind', 'title', 'items'],
-        },
-        followup: { type: ['string', 'null'] },
-        choices: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              id: { type: 'string' },
-              label: { type: 'string' },
-            },
-            required: ['id', 'label'],
-          },
-        },
-        nextActions: { type: 'array', items: { type: 'string' } },
+          ['kind', 'title', 'items'],
+          true,
+        ),
+        followup: NSTR,
+        choices: arrSchema(objSchema({ id: STR, label: STR }, ['id', 'label'])),
+        nextActions: arrSchema(STR),
       },
-      required: ['summary'],
-    },
-    question: {
-      type: ['object', 'null'],
-      properties: {
-        text: { type: 'string' },
-        options: { type: 'array', items: { type: 'string' } },
-      },
-    },
-    next_actions: { type: 'array', items: { type: 'string' } },
+      ['summary'],
+      true,
+    ),
+    question: objSchema({ text: STR, options: arrSchema(STR) }, undefined, true),
+    next_actions: arrSchema(STR),
   },
-  required: ['tool_calls', 'reply'],
-};
+  ['tool_calls', 'reply'],
+);
 
 export interface IncomingMessageInput {
   text?: string;
@@ -171,12 +92,7 @@ export interface AnswerCardResult {
   remembered?: boolean;
 }
 
-export interface ResolvedAttachmentData {
-  bytes: Buffer;
-  contentType: string;
-  name: string;
-  filePath?: string;
-}
+export interface ResolvedAttachmentData { bytes: Buffer; contentType: string; name: string; filePath?: string }
 
 export interface ChiefEngineOptions {
   bridge: DevStudioBridge;
@@ -194,26 +110,20 @@ const MAX_TEXT_ATTACHMENT_CHARS = 4_000;
 const MAX_TOTAL_ATTACHMENT_CHARS = 12_000;
 const TEXT_ATTACHMENT_EXT_RE = /\.(?:txt|log|md|markdown|json|ya?ml|toml|csv|tsv|xml|html?|css|scss|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|swift|java|kt|c|h|cpp|hpp|sh|zsh|bash|sql|diff|patch|ini|conf)$/i;
 
-function serializeForScratchpad(value: unknown, maxChars = MAX_SCRATCHPAD_ENTRY_CHARS): string {
+const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const clipStr = (v: unknown, max: number): string => {
+  if (typeof v !== 'string') return '';
+  const t = v.trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+const serializeForScratchpad = (value: unknown, maxChars = MAX_SCRATCHPAD_ENTRY_CHARS): string => {
   const redacted = redactSecrets(JSON.stringify(value));
-  if (redacted.length <= maxChars) return redacted;
-  return `${redacted.slice(0, maxChars)}… [truncated ${redacted.length - maxChars} chars]`;
-}
-
-function isTextAttachment(att: MessageAttachment, contentType: string): boolean {
+  return redacted.length <= maxChars ? redacted : `${redacted.slice(0, maxChars)}… [truncated ${redacted.length - maxChars} chars]`;
+};
+const isTextAttachment = (att: MessageAttachment, contentType: string): boolean => {
   const mime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
-  if (mime.startsWith('text/')) return true;
-  if (mime === 'application/json' || mime === 'application/xml' || mime === 'application/x-yaml') return true;
-  return TEXT_ATTACHMENT_EXT_RE.test(att.name);
-}
-
-function looksBinary(buf: Buffer): boolean {
-  const len = Math.min(buf.length, 4096);
-  for (let i = 0; i < len; i++) {
-    if (buf[i] === 0) return true;
-  }
-  return false;
-}
+  return mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml' || mime === 'application/x-yaml' || TEXT_ATTACHMENT_EXT_RE.test(att.name);
+};
 
 const BASE_SYSTEM_PROMPT = `
 You are Dev Latte, an Engineering Control Tower assistant for software developers orchestrating multi-AI coding sessions.
@@ -226,172 +136,105 @@ Core Rules:
 5. OUTPUT FORMAT: Return strictly valid JSON matching the planner schema. When calling tools, populate \`tool_calls\` and keep \`reply\` empty or brief; after observing tool results, set \`tool_calls: []\` and write the final \`reply\` (or \`rich\`).
 `.trim();
 
-function clipStr(v: unknown, max: number): string {
-  if (typeof v !== 'string') return '';
-  const t = v.trim();
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
-}
-
 function normalizeRichCandidate(raw: unknown): RichReply | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const summary = clipStr(r.summary ?? r.text ?? r.reply, 2000);
+  if (!isObj(raw)) return undefined;
+  const summary = clipStr(raw.summary ?? raw.text ?? raw.reply, 2000);
   if (!summary) return undefined;
 
-  const rawSections = Array.isArray(r.sections) ? r.sections : [];
-  const sections: { heading: string; body: string }[] = [];
-  for (const s of rawSections) {
-    if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
-    const rec = s as Record<string, unknown>;
-    const heading = clipStr(rec.heading ?? rec.title, 80);
-    let body = '';
-    if (typeof rec.body === 'string' && rec.body.trim()) {
-      body = clipStr(rec.body, 2000);
-    } else if (Array.isArray(rec.items)) {
-      const bullets = rec.items
-        .map((it) => (typeof it === 'string' ? it.trim() : ''))
-        .filter(Boolean)
-        .map((it) => (it.startsWith('- ') ? it : `- ${it}`))
-        .join('\n');
-      body = clipStr(bullets, 2000);
-    }
-    if (heading && body) sections.push({ heading, body });
-    if (sections.length >= 4) break;
-  }
+  const sections = (Array.isArray(raw.sections) ? raw.sections : [])
+    .filter(isObj)
+    .map((rec) => {
+      const heading = clipStr(rec.heading ?? rec.title, 80);
+      const body =
+        typeof rec.body === 'string' && rec.body.trim()
+          ? clipStr(rec.body, 2000)
+          : Array.isArray(rec.items)
+            ? clipStr(rec.items.map((it) => (typeof it === 'string' ? it.trim() : '')).filter(Boolean).map((it) => (it.startsWith('- ') ? it : `- ${it}`)).join('\n'), 2000)
+            : '';
+      return heading && body ? { heading, body } : null;
+    })
+    .filter((s): s is { heading: string; body: string } => s !== null)
+    .slice(0, 4);
 
   let card: RichReply['card'] = null;
-  if (r.card && typeof r.card === 'object' && !Array.isArray(r.card)) {
-    const c = r.card as Record<string, unknown>;
-    const rawKind = typeof c.kind === 'string' ? c.kind : typeof c.type === 'string' ? c.type : '';
-    const kind =
-      rawKind === 'timeline' || rawKind === 'comparison' || rawKind === 'checklist'
-        ? rawKind
-        : 'checklist';
-    const title = clipStr(c.title, 120);
-    const rawItems = Array.isArray(c.items) ? c.items : [];
-    const items: { label: string; detail: string; date?: string | null }[] = [];
-    for (const it of rawItems) {
-      if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
-      const item = it as Record<string, unknown>;
-      const rawLabel = clipStr(item.label ?? item.title, 96);
-      if (!rawLabel) continue;
-      const donePrefix = typeof item.done === 'boolean' ? (item.done ? '✓ ' : '○ ') : '';
-      const label = clipStr(`${donePrefix}${rawLabel}`, 100);
-      const detail = clipStr(item.detail ?? item.note ?? item.description ?? '', 320);
-      const date = typeof item.date === 'string' && item.date.trim() ? clipStr(item.date, 32) : undefined;
-      items.push({ label, detail, ...(date ? { date } : {}) });
-      if (items.length >= 12) break;
-    }
-    if (title && items.length > 0) {
-      card = { kind, title, items };
-    }
+  if (isObj(raw.card)) {
+    const rawKind = typeof raw.card.kind === 'string' ? raw.card.kind : typeof raw.card.type === 'string' ? raw.card.type : '';
+    const kind = rawKind === 'timeline' || rawKind === 'comparison' || rawKind === 'checklist' ? rawKind : 'checklist';
+    const title = clipStr(raw.card.title, 120);
+    const items = (Array.isArray(raw.card.items) ? raw.card.items : [])
+      .filter(isObj)
+      .map((item) => {
+        const rawLabel = clipStr(item.label ?? item.title, 96);
+        if (!rawLabel) return null;
+        const prefix = typeof item.done === 'boolean' ? (item.done ? '✓ ' : '○ ') : '';
+        const date = typeof item.date === 'string' && item.date.trim() ? clipStr(item.date, 32) : undefined;
+        return { label: clipStr(`${prefix}${rawLabel}`, 100), detail: clipStr(item.detail ?? item.note ?? item.description ?? '', 320), ...(date ? { date } : {}) };
+      })
+      .filter((it): it is { label: string; detail: string; date?: string } => it !== null)
+      .slice(0, 12);
+    if (title && items.length) card = { kind, title, items };
   }
 
-  const rawChoices = Array.isArray(r.choices) ? r.choices : [];
-  const choices = rawChoices
+  const choices = (Array.isArray(raw.choices) ? raw.choices : [])
     .map((c, idx) => {
-      if (typeof c === 'string' && c.trim()) {
-        return { id: `c${idx + 1}`, label: clipStr(c, 60) };
-      }
-      if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
-      const rec = c as Record<string, unknown>;
-      const id = clipStr(rec.id ?? `c${idx + 1}`, 64);
-      const label = clipStr(rec.label ?? rec.title, 60);
+      if (typeof c === 'string' && c.trim()) return { id: `c${idx + 1}`, label: clipStr(c, 60) };
+      if (!isObj(c)) return null;
+      const id = clipStr(c.id ?? `c${idx + 1}`, 64);
+      const label = clipStr(c.label ?? c.title, 60);
       return id && label ? { id, label } : null;
     })
     .filter((c): c is { id: string; label: string } => c !== null)
     .slice(0, 5);
 
-  const rawActions = Array.isArray(r.nextActions)
-    ? r.nextActions
-    : Array.isArray(r.next_actions)
-      ? r.next_actions
-      : [];
-  const nextActions = rawActions
-    .map((a) => clipStr(a, 50))
-    .filter(Boolean)
-    .slice(0, 4);
-
-  const ack = clipStr(r.ack, 120) || null;
-  const followup = clipStr(r.followup, 300) || null;
-
+  const rawActions = Array.isArray(raw.nextActions) ? raw.nextActions : Array.isArray(raw.next_actions) ? raw.next_actions : [];
   const parsed = RichReplySchema.safeParse({
-    ack,
+    ack: clipStr(raw.ack, 120) || null,
     summary,
     sections,
     card,
-    followup,
+    followup: clipStr(raw.followup, 300) || null,
     choices,
-    nextActions,
+    nextActions: rawActions.map((a) => clipStr(a, 50)).filter(Boolean).slice(0, 4),
   });
   return parsed.success ? parsed.data : undefined;
 }
 
-function normalizePlannerCandidate(candidate: Record<string, unknown>): PlannerOutput {
-  const rawTools = Array.isArray(candidate.tool_calls) ? candidate.tool_calls : [];
-  const tool_calls: PlannerOutput['tool_calls'] = [];
-  for (const tc of rawTools) {
-    if (!tc || typeof tc !== 'object' || Array.isArray(tc)) continue;
-    const rec = tc as Record<string, unknown>;
-    const tool = typeof rec.tool === 'string' ? rec.tool.trim() : '';
-    if (!tool) continue;
-    const args =
-      rec.args && typeof rec.args === 'object' && !Array.isArray(rec.args)
-        ? (rec.args as Record<string, unknown>)
-        : {};
-    tool_calls.push({ tool, args });
-    if (tool_calls.length >= 6) break;
-  }
+function normalizePlannerCandidate(c: Record<string, unknown>): PlannerOutput {
+  const tool_calls = (Array.isArray(c.tool_calls) ? c.tool_calls : [])
+    .filter(isObj)
+    .map((rec) => {
+      const tool = typeof rec.tool === 'string' ? rec.tool.trim() : '';
+      return tool ? { tool, args: isObj(rec.args) ? rec.args : {} } : null;
+    })
+    .filter((t): t is { tool: string; args: Record<string, unknown> } => t !== null)
+    .slice(0, 6);
 
-  const rich = normalizeRichCandidate(candidate.rich);
-  const reply = typeof candidate.reply === 'string' ? candidate.reply.trim() : '';
-
+  const rich = normalizeRichCandidate(c.rich);
   let question: PlannerOutput['question'] = null;
-  if (candidate.question && typeof candidate.question === 'object' && !Array.isArray(candidate.question)) {
-    const q = candidate.question as Record<string, unknown>;
-    const text = typeof q.text === 'string' ? q.text.trim() : '';
-    if (text) {
-      const options = Array.isArray(q.options)
-        ? q.options
-            .map((o) => (typeof o === 'string' ? o.trim() : ''))
-            .filter(Boolean)
-            .slice(0, 5)
-        : undefined;
-      question = { text, ...(options?.length ? { options } : {}) };
-    }
+  if (isObj(c.question) && typeof c.question.text === 'string' && c.question.text.trim()) {
+    const options = Array.isArray(c.question.options)
+      ? c.question.options.map((o) => (typeof o === 'string' ? o.trim() : '')).filter(Boolean).slice(0, 5)
+      : undefined;
+    question = { text: c.question.text.trim(), ...(options?.length ? { options } : {}) };
   }
-
-  const rawNext = Array.isArray(candidate.next_actions)
-    ? candidate.next_actions
-    : Array.isArray(candidate.nextActions)
-      ? candidate.nextActions
-      : [];
-  const next_actions = rawNext
-    .map((a) => clipStr(a, 50))
-    .filter(Boolean)
-    .slice(0, 4);
-
+  const rawNext = Array.isArray(c.next_actions) ? c.next_actions : Array.isArray(c.nextActions) ? c.nextActions : [];
   return {
-    ...(typeof candidate.thought === 'string' ? { thought: candidate.thought } : {}),
+    ...(typeof c.thought === 'string' ? { thought: c.thought } : {}),
     tool_calls,
-    reply: reply || rich?.summary || '',
+    reply: (typeof c.reply === 'string' ? c.reply.trim() : '') || rich?.summary || '',
     ...(rich ? { rich } : {}),
     ...(question ? { question } : {}),
-    next_actions,
+    next_actions: rawNext.map((a) => clipStr(a, 50)).filter(Boolean).slice(0, 4),
   };
 }
 
 export function extractFallbackReplyFromBrokenJson(raw: string): string | null {
   const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').trim();
-  if (!trimmed.startsWith('{') || !/"(?:thought|tool_calls|reply|rich)"\s*:/.test(trimmed)) {
-    return null;
-  }
+  if (!trimmed.startsWith('{') || !/"(?:thought|tool_calls|reply|rich)"\s*:/.test(trimmed)) return null;
   for (const key of ['reply', 'summary']) {
     const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(trimmed);
     if (m?.[1]?.trim()) {
-      try {
-        return JSON.parse(`"${m[1]}"`) as string;
-      } catch {
+      try { return JSON.parse(`"${m[1]}"`) as string; } catch {
         return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim();
       }
     }
@@ -401,18 +244,11 @@ export function extractFallbackReplyFromBrokenJson(raw: string): string | null {
 
 export function parsePlannerResponse(rawText: string, parsedJson?: unknown): PlannerOutput {
   const candidate = parsedJson ?? extractJsonFromText(rawText);
-  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+  if (isObj(candidate)) {
     const strict = PlannerOutputSchema.safeParse(candidate);
-    if (strict.success) return strict.data;
-    return normalizePlannerCandidate(candidate as Record<string, unknown>);
+    return strict.success ? strict.data : normalizePlannerCandidate(candidate);
   }
-  // Never leak raw planner JSON blobs (`{"thought":...,"tool_calls":...}`) into user chat bubbles.
-  const salvaged = extractFallbackReplyFromBrokenJson(rawText);
-  return {
-    tool_calls: [],
-    reply: salvaged ?? rawText.trim(),
-    next_actions: [],
-  };
+  return { tool_calls: [], reply: extractFallbackReplyFromBrokenJson(rawText) ?? rawText.trim(), next_actions: [] };
 }
 
 export class ChiefEngine {
@@ -438,525 +274,262 @@ export class ChiefEngine {
     this.resolveAttachment = opts.resolveAttachment;
   }
 
-  abortChannel(channel = ''): void {
-    const ac = this.activeAborts.get(channel);
-    if (ac) ac.abort();
-  }
+  abortChannel(channel = ''): void { this.activeAborts.get(channel)?.abort(); }
 
   stop(): void {
-    for (const ac of this.activeAborts.values()) {
-      try {
-        ac.abort();
-      } catch {
-        /* ignore */
-      }
-    }
+    for (const ac of this.activeAborts.values()) { try { ac.abort(); } catch { /* ignore */ } }
     this.activeAborts.clear();
   }
 
   handleMessage(input: IncomingMessageInput): Promise<HandleMessageResult> {
     const channelKey = input.channel ?? '';
-    const prev = this.channelQueues.get(channelKey) ?? Promise.resolve();
-    const run = prev
-      .catch(() => undefined)
-      .then(() => this.runSerializedTurn(input, channelKey));
+    const run = (this.channelQueues.get(channelKey) ?? Promise.resolve()).catch(() => undefined).then(() => this.runSerializedTurn(input, channelKey));
     this.channelQueues.set(channelKey, run);
-    void run.finally(() => {
-      if (this.channelQueues.get(channelKey) === run) {
-        this.channelQueues.delete(channelKey);
-      }
-    });
+    void run.finally(() => { if (this.channelQueues.get(channelKey) === run) this.channelQueues.delete(channelKey); });
     return run;
+  }
+
+  private async resolveAttachments(attachments?: MessageAttachment[]): Promise<{ context: string; images: LlmImageRef[] }> {
+    const lines: string[] = [];
+    const images: LlmImageRef[] = [];
+    let remaining = MAX_TOTAL_ATTACHMENT_CHARS;
+    for (const a of attachments ?? []) {
+      lines.push(`- [${a.kind === 'image' ? 'image' : 'file'}] ${a.name} (${a.contentType}${a.size ? `, ${a.size} bytes` : ''})`);
+      const resolved = this.resolveAttachment ? await this.resolveAttachment(a).catch(() => undefined) : undefined;
+      if (a.kind === 'image') {
+        images.push({ ...(resolved?.filePath ? { path: resolved.filePath } : {}), url: a.url, name: a.name, contentType: a.contentType });
+      } else if (resolved && remaining > 0 && isTextAttachment(a, resolved.contentType) && !resolved.bytes.subarray(0, 4096).includes(0)) {
+        const decoded = redactSecrets(resolved.bytes.toString('utf8')).trim();
+        if (decoded) {
+          const cap = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remaining);
+          const excerpt = decoded.length > cap ? `${decoded.slice(0, cap)}\n… [truncated]` : decoded;
+          remaining -= excerpt.length;
+          lines.push(`<attachment name="${a.name}">\n${excerpt}\n</attachment>`);
+        }
+      }
+    }
+    return { context: lines.join('\n'), images };
   }
 
   private async runSerializedTurn(input: IncomingMessageInput, channelKey: string): Promise<HandleMessageResult> {
     const rawText = (input.text ?? input.nextAction ?? input.choice ?? '').trim();
     const attachments = input.attachments?.length ? input.attachments.slice(0, 12) : undefined;
-    if (!rawText && !attachments?.length) {
-      throw new Error('Message must provide non-empty text, choice, nextAction, or attachments.');
-    }
+    if (!rawText && !attachments?.length) throw new Error('Message must provide non-empty text, choice, nextAction, or attachments.');
 
-    let replyRef: ReplyRef | undefined;
-    if (input.replyTo !== undefined) {
-      const refEv = this.store.getEventBySeq(input.replyTo);
-      if (refEv && (refEv.type === 'message' || refEv.type === 'notice')) {
-        replyRef = {
-          seq: refEv.seq,
-          name: refEv.author?.name ?? (refEv.type === 'message' && refEv.role === 'owner' ? 'Developer' : 'Latte'),
-          text: refEv.text.slice(0, 160),
-        };
-      }
-    }
+    const refEv = input.replyTo !== undefined ? this.store.getEventBySeq(input.replyTo) : null;
+    const replyTo: ReplyRef | undefined =
+      refEv && (refEv.type === 'message' || refEv.type === 'notice')
+        ? { seq: refEv.seq, name: refEv.author?.name ?? (refEv.type === 'message' && refEv.role === 'owner' ? 'Developer' : 'Latte'), text: refEv.text.slice(0, 160) }
+        : undefined;
 
-    const previousUserMsg = this.findLastOwnerText(input.channel);
+    const previousUserMsg = this.store.listMessageEvents({ limit: 1, role: 'owner', channel: input.channel })[0]?.text ?? null;
+    const safeRawText = redactSecrets(rawText);
     const appended = this.store.appendEventIdempotent({
-      type: 'message',
-      role: 'owner',
-      text: redactSecrets(rawText),
-      ...(attachments?.length ? { attachments } : {}),
-      author: { id: 'owner', name: 'Developer' },
-      channel: input.channel,
-      clientId: input.clientId,
-      replyTo: replyRef,
+      type: 'message', role: 'owner', text: safeRawText, ...(attachments?.length ? { attachments } : {}),
+      author: { id: 'owner', name: 'Developer' }, channel: input.channel, clientId: input.clientId, replyTo,
     });
     if (appended.duplicate && appended.event.type === 'message') {
-      return {
-        ownerEvent: appended.event,
-        assistantEvents: [],
-        duplicate: true,
-        toolResults: [],
-      };
+      return { ownerEvent: appended.event, assistantEvents: [], duplicate: true, toolResults: [] };
     }
     const ownerEvent = appended.event as MessageEvent;
 
-    const attachmentLines: string[] = [];
-    const imageRefs: LlmImageRef[] = [];
-    let remainingExcerptChars = MAX_TOTAL_ATTACHMENT_CHARS;
-    if (attachments?.length) {
-      for (const a of attachments) {
-        attachmentLines.push(
-          `- [${a.kind === 'image' ? 'image' : 'file'}] ${a.name} (${a.contentType}${a.size ? `, ${a.size} bytes` : ''})`,
-        );
-        const resolved = this.resolveAttachment
-          ? await this.resolveAttachment(a).catch(() => undefined)
-          : undefined;
-        if (a.kind === 'image') {
-          imageRefs.push({
-            ...(resolved?.filePath ? { path: resolved.filePath } : {}),
-            url: a.url,
-            name: a.name,
-            contentType: a.contentType,
-          });
-        } else if (
-          resolved &&
-          remainingExcerptChars > 0 &&
-          isTextAttachment(a, resolved.contentType) &&
-          !looksBinary(resolved.bytes)
-        ) {
-          const decoded = redactSecrets(resolved.bytes.toString('utf8')).trim();
-          if (decoded) {
-            const cap = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remainingExcerptChars);
-            const excerpt = decoded.length > cap ? `${decoded.slice(0, cap)}\n… [truncated]` : decoded;
-            remainingExcerptChars -= excerpt.length;
-            attachmentLines.push(`<attachment name="${a.name}">\n${excerpt}\n</attachment>`);
-          }
-        }
-      }
-    }
-    const attachmentContext = attachmentLines.join('\n');
-    const safeRawText = redactSecrets(rawText);
-    const effectiveInput = redactSecrets(
-      [
-        safeRawText || 'Attached file(s) for review.',
-        attachmentContext ? `\n[Attached files]\n${attachmentContext}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-    );
-
+    const { context: attCtx, images: imageRefs } = await this.resolveAttachments(attachments);
+    const effectiveInput = redactSecrets([safeRawText || 'Attached file(s) for review.', attCtx ? `\n[Attached files]\n${attCtx}` : ''].filter(Boolean).join('\n'));
     const directive = detectModelDirective(rawText, { disabledVendors: this.disabledVendors });
-    const toolCtx: ToolExecutionContext = {
-      bridge: this.bridge,
-      store: this.store,
-      works: this.works,
-      now: this.nowFn,
-      emittedCards: [],
-      emittedChoices: [],
-    };
+    const toolCtx: ToolExecutionContext = { bridge: this.bridge, store: this.store, works: this.works, now: this.nowFn, emittedCards: [], emittedChoices: [] };
 
     const allToolResults: ToolResult[] = [];
+    const scratchpad: string[] = [];
     let readToolsRan = 0;
     let finalPlan: PlannerOutput | null = null;
     let usedModelLabel = directive && !directive.unsupported ? directive.label : undefined;
+    const recordTool = (label: string, res: ToolResult, countRead: boolean) => {
+      allToolResults.push(res);
+      if (countRead && res.ok) readToolsRan++;
+      scratchpad.push(`${label}\nresult=${serializeForScratchpad(res)}`);
+    };
 
     const systemPrompt = await this.buildSystemPrompt(effectiveInput, directive, previousUserMsg);
     const historyBlock = this.buildHistoryBlock(input.channel);
-    const scratchpad: string[] = [];
-
     const ac = new AbortController();
     this.activeAborts.set(channelKey, ac);
+
     try {
       for (let round = 0; round <= this.maxToolRounds; round++) {
-        if (ac.signal.aborted) {
-          throw new Error('Turn aborted');
-        }
-        const prompt = this.buildRoundPrompt(effectiveInput, historyBlock, scratchpad, round === this.maxToolRounds);
+        if (ac.signal.aborted) throw new Error('Turn aborted');
         const llmRes = await this.llm.complete({
           system: systemPrompt,
-          prompt,
+          prompt: this.buildRoundPrompt(effectiveInput, historyBlock, scratchpad, round === this.maxToolRounds),
           vendor: directive && !directive.unsupported ? directive.vendor : undefined,
           model: directive && !directive.unsupported ? directive.model : undefined,
           jsonSchema: PLANNER_JSON_SCHEMA,
           ...(imageRefs.length ? { images: imageRefs } : {}),
           signal: ac.signal,
         });
-        if (!usedModelLabel && llmRes.model) {
-          usedModelLabel = llmRes.model;
-        }
+        if (!usedModelLabel && llmRes.model) usedModelLabel = llmRes.model;
 
         const plan = parsePlannerResponse(llmRes.text, llmRes.json);
-
-        // Execute any requested tool calls (parallelizing consecutive read-only dev tools)
         if (plan.tool_calls.length > 0 && round < this.maxToolRounds) {
           let i = 0;
           while (i < plan.tool_calls.length) {
             const cur = plan.tool_calls[i]!;
             if (READ_ONLY_DEV_TOOLS.has(cur.tool)) {
               const batch: typeof plan.tool_calls = [];
-              while (i < plan.tool_calls.length && READ_ONLY_DEV_TOOLS.has(plan.tool_calls[i]!.tool)) {
-                batch.push(plan.tool_calls[i]!);
-                i++;
-              }
-              const results = await Promise.all(
-                batch.map((call) => executeDevTool(call.tool, call.args ?? {}, toolCtx)),
-              );
-              for (let j = 0; j < batch.length; j++) {
-                const call = batch[j]!;
-                const res = results[j]!;
-                allToolResults.push(res);
-                if (res.ok) readToolsRan++;
-                scratchpad.push(
-                  `[Tool ${call.tool}] args=${serializeForScratchpad(call.args ?? {}, 2048)}\nresult=${serializeForScratchpad(res)}`,
-                );
-              }
+              while (i < plan.tool_calls.length && READ_ONLY_DEV_TOOLS.has(plan.tool_calls[i]!.tool)) batch.push(plan.tool_calls[i++]!);
+              const results = await Promise.all(batch.map((c) => executeDevTool(c.tool, c.args ?? {}, toolCtx)));
+              batch.forEach((c, idx) => recordTool(`[Tool ${c.tool}] args=${serializeForScratchpad(c.args ?? {}, 2048)}`, results[idx]!, true));
             } else {
-              const res = await executeDevTool(cur.tool, cur.args ?? {}, toolCtx);
-              allToolResults.push(res);
-              scratchpad.push(
-                `[Tool ${cur.tool}] args=${serializeForScratchpad(cur.args ?? {}, 2048)}\nresult=${serializeForScratchpad(res)}`,
-              );
+              recordTool(`[Tool ${cur.tool}] args=${serializeForScratchpad(cur.args ?? {}, 2048)}`, await executeDevTool(cur.tool, cur.args ?? {}, toolCtx), false);
               i++;
             }
           }
           continue;
         }
 
-        // Enforce Act-First / Anti-Menu Policy before finalizing
-        const policy = decideAsk(
-          safeRawText,
-          { reply: plan.rich?.summary ?? plan.reply, question: plan.question, tool_calls: plan.tool_calls },
-          readToolsRan,
-        );
-
+        const policy = decideAsk(safeRawText, { reply: plan.rich?.summary ?? plan.reply, question: plan.question, tool_calls: plan.tool_calls }, readToolsRan);
         if (policy.rewrite && round < this.maxToolRounds) {
-          // Automatically execute suggested read-only tools in parallel so the rewrite has concrete workspace data
-          const results = await Promise.all(
-            policy.suggestedReadTools.map((suggested) => executeDevTool(suggested, {}, toolCtx)),
-          );
-          for (let j = 0; j < policy.suggestedReadTools.length; j++) {
-            const suggested = policy.suggestedReadTools[j]!;
-            const res = results[j]!;
-            allToolResults.push(res);
-            if (res.ok) readToolsRan++;
-            scratchpad.push(`[Auto-Inspect ${suggested}]\nresult=${serializeForScratchpad(res)}`);
-          }
-          scratchpad.push(
-            `${REWRITE_SYSTEM_PROMPT}\n<draft_reply>\n${redactSecrets(plan.rich?.summary ?? plan.reply)}\n</draft_reply>`,
-          );
+          const results = await Promise.all(policy.suggestedReadTools.map((t) => executeDevTool(t, {}, toolCtx)));
+          policy.suggestedReadTools.forEach((t, idx) => recordTool(`[Auto-Inspect ${t}]`, results[idx]!, true));
+          scratchpad.push(`${REWRITE_SYSTEM_PROMPT}\n<draft_reply>\n${redactSecrets(plan.rich?.summary ?? plan.reply)}\n</draft_reply>`);
           continue;
         }
-
         finalPlan = plan;
         break;
       }
     } finally {
-      if (this.activeAborts.get(channelKey) === ac) {
-        this.activeAborts.delete(channelKey);
-      }
+      if (this.activeAborts.get(channelKey) === ac) this.activeAborts.delete(channelKey);
     }
 
     const plan = finalPlan ?? { tool_calls: [], reply: 'Checked current state.', next_actions: [] };
-    const assistantEvents = this.emitFinalPlan(plan, toolCtx, {
-      model: usedModelLabel,
-      channel: input.channel,
-    });
-
-    return {
-      ownerEvent,
-      assistantEvents,
-      toolResults: allToolResults,
-      directive,
-    };
+    return { ownerEvent, assistantEvents: this.emitFinalPlan(plan, toolCtx, { model: usedModelLabel, channel: input.channel }), toolResults: allToolResults, directive };
   }
 
-  /**
-   * Answers an open interactive decision card (`PR merge/hold`, `permission`, `choice`,
-   * `freeText`, standing-rule `remember`).
-   */
   async answerCard(cardId: string, body: CardAnswerBody): Promise<AnswerCardResult | 'gone'> {
     const stored = this.store.getCard(cardId);
     if (!stored || stored.state !== 'open') return 'gone';
 
     const card = stored.event;
-    let state: Exclude<CardState, 'open'> = 'closed';
+    let state: Exclude<CardState, 'open'> = 'approved';
     let answerLabel = '';
     let reply = '';
-    const rememberFlag = 'remember' in body && Boolean(body.remember);
+    const prAct = (kind: 'pr.merge' | 'pr.hold') => this.bridge.runAction(kind, { prUrl: card.prUrl, sessionId: card.devSession, workId: card.workId });
+    const permAct = (decision: 'approve' | 'deny') =>
+      this.bridge.runAction('attention.resolve', { attentionId: card.attentionId ?? card.cardId, sessionId: card.devSession, decision });
 
     if ('decision' in body) {
+      answerLabel = body.decision;
       if (body.decision === 'approve' || body.decision === 'merge') {
-        state = 'approved';
-        answerLabel = body.decision;
-        if (card.cardKind === 'pr_merge' && card.prUrl) {
-          await this.bridge.runAction('pr.merge', {
-            prUrl: card.prUrl,
-            sessionId: card.devSession,
-            workId: card.workId,
-          });
-          reply = `Merged PR (${card.prUrl}).`;
-        } else if (card.cardKind === 'permission' || card.attentionId) {
-          await this.bridge.runAction('attention.resolve', {
-            attentionId: card.attentionId ?? card.cardId,
-            sessionId: card.devSession,
-            decision: 'approve',
-          });
-          reply = 'Approved permission request.';
-        } else {
-          reply = 'Approved.';
-        }
+        if (card.cardKind === 'pr_merge' && card.prUrl) { await prAct('pr.merge'); reply = `Merged PR (${card.prUrl}).`; }
+        else if (card.cardKind === 'permission' || card.attentionId) { await permAct('approve'); reply = 'Approved permission request.'; }
+        else reply = 'Approved.';
       } else if (body.decision === 'deny' || body.decision === 'hold') {
         state = 'denied';
-        answerLabel = body.decision;
-        if (card.cardKind === 'pr_merge' && card.prUrl) {
-          await this.bridge.runAction('pr.hold', {
-            prUrl: card.prUrl,
-            sessionId: card.devSession,
-            workId: card.workId,
-          });
-          reply = `Held PR (${card.prUrl}) — left open for changes.`;
-        } else if (card.cardKind === 'permission' || card.attentionId) {
-          await this.bridge.runAction('attention.resolve', {
-            attentionId: card.attentionId ?? card.cardId,
-            sessionId: card.devSession,
-            decision: 'deny',
-          });
-          reply = 'Denied request.';
-        } else {
-          reply = 'Denied.';
-        }
+        if (card.cardKind === 'pr_merge' && card.prUrl) { await prAct('pr.hold'); reply = `Held PR (${card.prUrl}) — left open for changes.`; }
+        else if (card.cardKind === 'permission' || card.attentionId) { await permAct('deny'); reply = 'Denied request.'; }
+        else reply = 'Denied.';
       } else {
         state = 'edit';
-        answerLabel = 'edit';
         reply = 'Marked for edits.';
       }
     } else if ('option' in body) {
-      const opt = card.options?.find((o) => o.id === body.option);
-      answerLabel = redactSecrets(opt?.label ?? body.option);
-      if (body.option === 'merge' && card.prUrl) {
-        state = 'approved';
-        await this.bridge.runAction('pr.merge', {
-          prUrl: card.prUrl,
-          sessionId: card.devSession,
-          workId: card.workId,
-        });
-        reply = `Merged PR (${card.prUrl}).`;
-      } else if (body.option === 'hold' && card.prUrl) {
-        state = 'denied';
-        await this.bridge.runAction('pr.hold', {
-          prUrl: card.prUrl,
-          sessionId: card.devSession,
-          workId: card.workId,
-        });
-        reply = `Held PR (${card.prUrl}).`;
+      answerLabel = redactSecrets(card.options?.find((o) => o.id === body.option)?.label ?? body.option);
+      if ((body.option === 'merge' || body.option === 'hold') && card.prUrl) {
+        const isMerge = body.option === 'merge';
+        state = isMerge ? 'approved' : 'denied';
+        await prAct(isMerge ? 'pr.merge' : 'pr.hold');
+        reply = `${isMerge ? 'Merged' : 'Held'} PR (${card.prUrl}).`;
       } else {
-        state = 'approved';
-        if (card.devSession) {
-          await this.works.steerWork(card.devSession, `Developer chose: ${answerLabel}`);
-        }
+        if (card.devSession) await this.works.steerWork(card.devSession, `Developer chose: ${answerLabel}`);
         reply = `Selected "${answerLabel}".`;
       }
     } else if ('select' in body) {
-      state = 'approved';
-      answerLabel = redactSecrets(body.select.values.map((v) => redactSecrets(v)).join(', '));
-      if (card.devSession) {
-        await this.works.steerWork(card.devSession, `Developer selected: ${answerLabel}`);
-      }
+      answerLabel = redactSecrets(body.select.values.map(redactSecrets).join(', '));
+      if (card.devSession) await this.works.steerWork(card.devSession, `Developer selected: ${answerLabel}`);
       reply = `Saved selection: ${answerLabel}.`;
     } else if ('form' in body) {
-      state = 'approved';
-      answerLabel = redactSecrets(
-        Object.entries(body.form.fields)
-          .map(([k, v]) => `${k}=${redactSecrets(v)}`)
-          .join('; '),
-      );
-      if (card.devSession) {
-        await this.works.steerWork(card.devSession, `Developer submitted form: ${answerLabel}`);
-      }
+      answerLabel = redactSecrets(Object.entries(body.form.fields).map(([k, v]) => `${k}=${redactSecrets(v)}`).join('; '));
+      if (card.devSession) await this.works.steerWork(card.devSession, `Developer submitted form: ${answerLabel}`);
       reply = 'Submitted form details.';
     } else if ('text' in body) {
-      state = 'approved';
       answerLabel = redactSecrets(body.text.trim());
-      if (card.devSession && answerLabel) {
-        await this.works.steerWork(card.devSession, answerLabel);
-      }
-      reply = card.devSession
-        ? `Forwarded your note to session \`${card.devSession}\`.`
-        : `Recorded your reply: ${answerLabel}`;
+      if (card.devSession && answerLabel) await this.works.steerWork(card.devSession, answerLabel);
+      reply = card.devSession ? `Forwarded your note to session \`${card.devSession}\`.` : `Recorded your reply: ${answerLabel}`;
     }
 
     let remembered = false;
-    if (rememberFlag && card.remember) {
-      const key = card.remember.key ?? `rule:${card.cardKind}`;
-      const value = card.remember.value ?? `${card.remember.label} (${answerLabel})`;
+    if ('remember' in body && body.remember && card.remember) {
       this.store.upsertMemoryFact({
         scope: card.remember.scope ?? (card.remember.project ? 'project' : 'global'),
         project: card.remember.project,
-        key,
-        value,
+        key: card.remember.key ?? `rule:${card.cardKind}`,
+        value: card.remember.value ?? `${card.remember.label} (${answerLabel})`,
         source: 'rule',
       });
       remembered = true;
     }
 
     this.store.closeCard(cardId, state, { answer: answerLabel, remembered });
-
     if (reply) {
       this.store.appendEvent({
-        type: 'message',
-        role: 'assistant',
-        text: redactSecrets(reply),
-        author: { id: 'latte', name: 'Latte' },
-        devSession: card.devSession,
-        workId: card.workId,
+        type: 'message', role: 'assistant', text: redactSecrets(reply),
+        author: { id: 'latte', name: 'Latte' }, devSession: card.devSession, workId: card.workId,
       });
     }
-
     return { cardId, state, reply, remembered };
   }
 
-  private emitFinalPlan(
-    plan: PlannerOutput,
-    toolCtx: ToolExecutionContext,
-    opts: { model?: string; channel?: string },
-  ): AppEvent[] {
-    const emitted: AppEvent[] = [...toolCtx.emittedCards];
-
-    let rich: RichReply;
-    if (plan.rich) {
-      rich = {
-        ...plan.rich,
-        ...(plan.rich.followup ? { followup: oneQuestion(plan.rich.followup) } : {}),
-        choices: plan.rich.choices?.length ? plan.rich.choices : toolCtx.emittedChoices,
-        nextActions: plan.rich.nextActions?.length ? plan.rich.nextActions : plan.next_actions,
-      };
-    } else {
-      let summary = (plan.reply || '').trim();
-      if (!summary && plan.question?.text) {
-        summary = plan.question.text.trim();
-      }
-      if (!summary) {
-        summary = 'Done.';
-      }
-      summary = oneQuestion(summary);
-
-      const choices = toolCtx.emittedChoices.length
-        ? toolCtx.emittedChoices
-        : (plan.question?.options ?? []).map((label, idx) => ({
-            id: `opt_${idx + 1}`,
-            label,
-          }));
-
-      rich = {
-        summary,
-        sections: [],
-        choices,
-        nextActions: plan.next_actions ?? [],
-      };
-    }
-
-    const msgEvents = buildReplyEvents(rich, {
-      model: opts.model,
-      channel: opts.channel,
-    });
-
-    for (const ev of msgEvents) {
-      emitted.push(this.store.appendEvent(ev));
-    }
-
-    return emitted;
+  private emitFinalPlan(plan: PlannerOutput, toolCtx: ToolExecutionContext, opts: { model?: string; channel?: string }): AppEvent[] {
+    const rich: RichReply = plan.rich
+      ? {
+          ...plan.rich,
+          ...(plan.rich.followup ? { followup: oneQuestion(plan.rich.followup) } : {}),
+          choices: plan.rich.choices?.length ? plan.rich.choices : toolCtx.emittedChoices,
+          nextActions: plan.rich.nextActions?.length ? plan.rich.nextActions : plan.next_actions,
+        }
+      : {
+          summary: oneQuestion((plan.reply || '').trim() || plan.question?.text?.trim() || 'Done.'),
+          sections: [],
+          choices: toolCtx.emittedChoices.length
+            ? toolCtx.emittedChoices
+            : (plan.question?.options ?? []).map((label, idx) => ({ id: `opt_${idx + 1}`, label })),
+          nextActions: plan.next_actions ?? [],
+        };
+    return [...toolCtx.emittedCards, ...buildReplyEvents(rich, opts).map((ev) => this.store.appendEvent(ev))];
   }
 
-  private async buildSystemPrompt(
-    message: string,
-    directive: ModelDirective | null,
-    previousUserMsg: string | null,
-  ): Promise<string> {
+  private async buildSystemPrompt(message: string, directive: ModelDirective | null, previousUserMsg: string | null): Promise<string> {
     const parts = [BASE_SYSTEM_PROMPT, `\nAvailable Tools:\n${formatToolCatalogPrompt()}`];
-
     const memory = this.store.formatMemoryContext();
-    if (memory) {
-      parts.push(`\nDeveloper Preferences & Memory:\n${memory}`);
-    }
+    if (memory) parts.push(`\nDeveloper Preferences & Memory:\n${memory}`);
 
     const projects = await this.bridge.listProjects().catch(() => []);
     if (projects.length) {
-      const list = projects
-        .map(
-          (p) =>
-            `- ${p.id} (${p.name}): ${p.repoPath}` +
-            (p.roleModels ? ` | models=${JSON.stringify(p.roleModels)}` : '') +
-            (p.testCommand ? ` | test=\`${p.testCommand}\`` : ''),
-        )
-        .join('\n');
-      parts.push(`\nRegistered Projects:\n${list}`);
+      parts.push(
+        `\nRegistered Projects:\n${projects.map((p) => `- ${p.id} (${p.name}): ${p.repoPath}${p.roleModels ? ` | models=${JSON.stringify(p.roleModels)}` : ''}${p.testCommand ? ` | test=\`${p.testCommand}\`` : ''}`).join('\n')}`,
+      );
     }
 
-    const activeWorks = this.works.listWorks({
-      phases: ['planning', 'discussing', 'shipping', 'waiting_owner', 'needs_owner'],
-      limit: 10,
-    });
+    const activeWorks = this.works.listWorks({ phases: ['planning', 'discussing', 'shipping', 'waiting_owner', 'needs_owner'], limit: 10 });
     if (activeWorks.length) {
-      const wList = activeWorks
-        .map((w) => `- ${w.id} [${w.project}] (${w.phase}) session=${w.sessionId}: ${w.title}`)
-        .join('\n');
-      parts.push(`\nActive Dev Works:\n${wList}`);
+      parts.push(`\nActive Dev Works:\n${activeWorks.map((w) => `- ${w.id} [${w.project}] (${w.phase}) session=${w.sessionId}: ${w.title}`).join('\n')}`);
     }
 
-    if (directive) {
-      parts.push(formatDirectivePrompt(directive));
-    }
-
-    if (previousUserMsg && isShortFollowup(message)) {
-      parts.push(`\n${followupNote(previousUserMsg)}`);
-    }
-
+    if (directive) parts.push(formatDirectivePrompt(directive));
+    if (previousUserMsg && isShortFollowup(message)) parts.push(`\n${followupNote(previousUserMsg)}`);
     return parts.join('\n');
   }
 
   private buildHistoryBlock(channel?: string): string {
-    const messages = this.store.listMessageEvents({ limit: 24, channel });
-    const raw = messages.map((e) => ({ role: e.role, text: e.text, proactive: e.proactive }));
-    const compacted = compactHistory(raw, 2).slice(-12);
-    if (!compacted.length) return '';
-    return compacted
-      .map((m) => `${m.role === 'owner' ? 'Developer' : 'Latte'}: ${m.text}`)
-      .join('\n');
+    const raw = this.store.listMessageEvents({ limit: 24, channel }).map((e) => ({ role: e.role, text: e.text, proactive: e.proactive }));
+    return compactHistory(raw, 2).slice(-12).map((m) => `${m.role === 'owner' ? 'Developer' : 'Latte'}: ${m.text}`).join('\n');
   }
 
-  private buildRoundPrompt(
-    userMessage: string,
-    historyBlock: string,
-    scratchpad: string[],
-    isFinalRound: boolean,
-  ): string {
-    const parts: string[] = [];
-    if (historyBlock) {
-      parts.push(`<recent_conversation>\n${historyBlock}\n</recent_conversation>`);
-    }
-    parts.push(`<developer_message>\n${userMessage}\n</developer_message>`);
-    if (scratchpad.length) {
-      parts.push(`<tool_observations>\n${scratchpad.join('\n\n')}\n</tool_observations>`);
-    }
-    if (isFinalRound) {
-      parts.push(
-        '<instruction>Do not call any more tools. Set tool_calls to [] and return your final concise engineering answer in JSON.</instruction>',
-      );
-    }
-    return parts.join('\n\n');
-  }
-
-  private findLastOwnerText(channel?: string): string | null {
-    const msgs = this.store.listMessageEvents({ limit: 1, role: 'owner', channel });
-    return msgs[0]?.text ?? null;
+  private buildRoundPrompt(userMessage: string, historyBlock: string, scratchpad: string[], isFinalRound: boolean): string {
+    return [
+      historyBlock ? `<recent_conversation>\n${historyBlock}\n</recent_conversation>` : '',
+      `<developer_message>\n${userMessage}\n</developer_message>`,
+      scratchpad.length ? `<tool_observations>\n${scratchpad.join('\n\n')}\n</tool_observations>` : '',
+      isFinalRound ? '<instruction>Do not call any more tools. Set tool_calls to [] and return your final concise engineering answer in JSON.</instruction>' : '',
+    ].filter(Boolean).join('\n\n');
   }
 }

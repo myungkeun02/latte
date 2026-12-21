@@ -1,26 +1,17 @@
 /**
  * Centralized Push Delegate + DevAlertMonitor + LiveActivityMonitor for `@ax-devstudio/daemon`.
- *
- * - `RelayPushClient`: sends APNs alert & Live Activity payloads to `@ax-devstudio/relay-push`
- *   either over the active outbound `RelayTunnelClient` (`push_send` frame) or via
- *   `POST <relayUrl>/v1/push/send` with `Authorization: Bearer <machineSecret>` + `X-Machine-Id`.
- *   Automatically clears invalidated tokens (`shouldClearToken: true`) from `AppDeviceStore`.
- * - `DevAlertMonitor`: watches `DevHub.subscribeSummaries()`, detects new `DEV_PERM`, `DEV_ASK`,
- *   error stops, and turn completions, and suppresses duplicate pushes when `hasActiveStream(deviceId)` is true!
- * - `LiveActivityMonitor`: tracks `POST /m/v1/app/dev/activity` & `/end` tokens (persisted to `activities.json`)
- *   and pushes Live Activity `update` / `end` payloads with Swift `Date` epoch (`2001-01-01`).
  */
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import { isHeadlessSummary, type DevHub, type DevSessionSummary } from '@ax-devstudio/core';
 import type { RelayPushResult, RelayTunnelClient } from './relay-client.js';
-import type { AppDeviceStore } from './storage.js';
+import { atomicWriteJson, type AppDeviceStore } from './storage.js';
 
 const APPLE_EPOCH_OFFSET = 978_307_200;
 const REG_TTL_MS = 8 * 3600_000;
 const MAX_ACTIVITY_REGS = 64;
+
+const sha1Short = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
 
 export interface AlertPushInput {
   token: string;
@@ -77,10 +68,7 @@ export class RelayPushClient {
     this.machineSecret = opts.machineSecret;
   }
 
-  setTunnel(tunnel: RelayTunnelClient | undefined): void {
-    this.tunnel = tunnel;
-  }
-
+  setTunnel(tunnel: RelayTunnelClient | undefined): void { this.tunnel = tunnel; }
   setRelayConfig(config: { relayUrl?: string; machineId?: string; machineSecret?: string }): void {
     this.relayUrl = config.relayUrl;
     if (config.machineId !== undefined) this.machineId = config.machineId;
@@ -99,35 +87,31 @@ export class RelayPushClient {
         return { ok: true, status: 204, reason: 'muted_by_settings', shouldClearToken: false };
       }
     }
-    const payload: Record<string, unknown> = {
-      kind: 'alert',
-      token: input.token,
-      environment: input.environment,
-      topic: input.topic,
-      category: input.category,
-      ...(input.collapseId ? { collapseId: input.collapseId } : {}),
-      ...(input.interruptionLevel ? { interruptionLevel: input.interruptionLevel } : {}),
-      ...(input.threadId ? { threadId: input.threadId } : {}),
-      alert: input.alert,
-      ...(input.data ? { data: input.data } : {}),
-    };
-    return this.dispatch(payload, deviceId, input.token);
+    const { collapseId, interruptionLevel, threadId, data, ...base } = input;
+    return this.dispatch(
+      {
+        kind: 'alert',
+        ...base,
+        ...(collapseId ? { collapseId } : {}),
+        ...(interruptionLevel ? { interruptionLevel } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(data ? { data } : {}),
+      },
+      deviceId,
+      input.token,
+    );
   }
 
   async sendLiveActivity(input: LiveActivityPushInput): Promise<RelayPushResult> {
-    const payload: Record<string, unknown> = {
+    const { collapseId, dismissalDate, alert, ...base } = input;
+    return this.dispatch({
       kind: 'liveactivity',
-      token: input.token,
-      environment: input.environment,
-      topic: input.topic,
-      event: input.event,
+      ...base,
       timestamp: Math.floor(Date.now() / 1000),
-      ...(input.collapseId ? { collapseId: input.collapseId } : {}),
-      ...(input.dismissalDate !== undefined ? { dismissalDate: input.dismissalDate } : {}),
-      contentState: input.contentState,
-      ...(input.alert ? { alert: input.alert } : {}),
-    };
-    return this.dispatch(payload);
+      ...(collapseId ? { collapseId } : {}),
+      ...(dismissalDate !== undefined ? { dismissalDate } : {}),
+      ...(alert ? { alert } : {}),
+    });
   }
 
   private async dispatch(payload: Record<string, unknown>, deviceId?: string, token?: string): Promise<RelayPushResult> {
@@ -137,16 +121,12 @@ export class RelayPushClient {
         result = await this.tunnel.sendPushOverTunnel(payload);
       } catch (err) {
         result = await this.dispatchHttp(payload).catch(() => ({
-          ok: false,
-          status: 503,
-          reason: err instanceof Error ? err.message : 'tunnel_push_failed',
-          shouldClearToken: false,
+          ok: false, status: 503, reason: err instanceof Error ? err.message : 'tunnel_push_failed', shouldClearToken: false,
         }));
       }
     } else {
       result = await this.dispatchHttp(payload);
     }
-
     if (result.shouldClearToken && deviceId && token && this.opts.devices) {
       await this.opts.devices.clearPush(deviceId, token).catch(() => undefined);
     }
@@ -157,14 +137,9 @@ export class RelayPushClient {
     if (!this.relayUrl || !this.machineId || !this.machineSecret) {
       return { ok: false, status: 503, reason: 'relay_not_configured', shouldClearToken: false };
     }
-    const base = this.relayUrl.trim().replace(/\/+$/, '');
-    const res = await this.fetchImpl(`${base}/v1/push/send`, {
+    const res = await this.fetchImpl(`${this.relayUrl.trim().replace(/\/+$/, '')}/v1/push/send`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.machineSecret}`,
-        'X-Machine-Id': this.machineId,
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.machineSecret}`, 'X-Machine-Id': this.machineId },
       body: JSON.stringify({ ...payload, machineId: this.machineId }),
     });
     const parsed = (await res.json().catch(() => ({}))) as Partial<RelayPushResult>;
@@ -183,10 +158,6 @@ export class RelayPushClient {
  *  DevAlertMonitor — DEV_PERM, DEV_ASK, error, done alerts
  * ========================================================================== */
 
-function devCollapseId(kind: 'wait' | 'end' | 'ask', sessionId: string): string {
-  return `dev-${kind}:${crypto.createHash('sha1').update(sessionId).digest('hex').slice(0, 16)}`;
-}
-
 function waitingLineOf(w: NonNullable<DevSessionSummary['waiting']>): string {
   const what = w.kind === 'proposal' ? `하위 세션 제안: ${w.title}` : w.kind === 'owner_ask' ? `질문: ${w.title}` : w.title;
   const line = what.replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -194,9 +165,8 @@ function waitingLineOf(w: NonNullable<DevSessionSummary['waiting']>): string {
 }
 
 function shortTitle(s: DevSessionSummary): string {
-  const t = (s.title || s.repoName || '개발 세션').replace(/\s+/g, ' ').trim();
-  const chars = Array.from(t);
-  return chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : t;
+  const chars = Array.from((s.title || s.repoName || '개발 세션').replace(/\s+/g, ' ').trim());
+  return chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('');
 }
 
 interface SeenSession {
@@ -232,16 +202,10 @@ export class DevAlertMonitor {
   }
 
   start(): void {
-    if (this.off) return;
-    this.off = this.opts.hub.subscribeSummaries((s) => {
-      void this.onSummary(s).catch(() => undefined);
-    });
+    if (!this.off) this.off = this.opts.hub.subscribeSummaries((s) => { void this.onSummary(s).catch(() => undefined); });
   }
 
-  stop(): void {
-    this.off?.();
-    this.off = undefined;
-  }
+  stop(): void { this.off?.(); this.off = undefined; }
 
   async onSummary(s: DevSessionSummary): Promise<void> {
     if (isHeadlessSummary(s)) return;
@@ -249,75 +213,36 @@ export class DevAlertMonitor {
     const prev = this.seen.get(s.id);
     const running = s.status === 'running' || s.status === 'reviewing';
     const wasRunning = prev ? prev.status === 'running' || prev.status === 'reviewing' : false;
-
-    const entry: SeenSession = prev ?? {
-      status: s.status,
-      perms: new Set<string>(),
-      asks: new Set<string>(),
-    };
-
+    const entry: SeenSession = prev ?? { status: s.status, perms: new Set(), asks: new Set() };
     if (!wasRunning && running) entry.runningSince = now;
 
     const prefs = this.opts.getNotificationPrefs?.();
     const allowApprovals = prefs?.notifyApprovals ?? true;
     const allowSessionDone = prefs?.notifySessionDone ?? true;
 
-    // 1. Permission / Owner Ask wait alerts
     if (s.waiting?.id) {
       const wid = s.waiting.id;
-      if (s.waiting.kind === 'owner_ask') {
-        if (!entry.asks.has(wid)) {
-          entry.asks.add(wid);
-          if (allowApprovals) {
-            await this.broadcastAlert({
-              category: 'DEV_ASK',
-              collapseId: devCollapseId('ask', s.id),
-              interruptionLevel: 'time-sensitive',
-              threadId: s.id,
-              alert: {
-                title: `질문 · ${shortTitle(s)}`,
-                body: waitingLineOf(s.waiting),
-              },
-              data: { devSession: s.id, askId: wid, kind: 'dev_ask' },
-            });
-          }
-        }
-      } else if (s.waiting.kind === 'proposal') {
-        if (!entry.perms.has(wid)) {
-          entry.perms.add(wid);
-          if (allowApprovals) {
-            await this.broadcastAlert({
-              category: 'AX_OPEN',
-              collapseId: devCollapseId('wait', s.id),
-              interruptionLevel: 'time-sensitive',
-              threadId: s.id,
-              alert: {
-                title: `제안 확인 · ${shortTitle(s)}`,
-                body: waitingLineOf(s.waiting),
-              },
-              data: { devSession: s.id, proposalId: wid, kind: 'dev_proposal' },
-            });
-          }
-        }
-      } else if (!entry.perms.has(wid)) {
-        entry.perms.add(wid);
+      const spec =
+        s.waiting.kind === 'owner_ask'
+          ? { set: entry.asks, category: 'DEV_ASK' as const, ck: 'ask', prefix: '질문', idKey: 'askId', kind: 'dev_ask' }
+          : s.waiting.kind === 'proposal'
+            ? { set: entry.perms, category: 'AX_OPEN' as const, ck: 'wait', prefix: '제안 확인', idKey: 'proposalId', kind: 'dev_proposal' }
+            : { set: entry.perms, category: 'DEV_PERM' as const, ck: 'wait', prefix: '승인 대기중', idKey: 'permId', kind: 'dev_perm' };
+      if (!spec.set.has(wid)) {
+        spec.set.add(wid);
         if (allowApprovals) {
           await this.broadcastAlert({
-            category: 'DEV_PERM',
-            collapseId: devCollapseId('wait', s.id),
+            category: spec.category,
+            collapseId: `dev-${spec.ck}:${sha1Short(s.id)}`,
             interruptionLevel: 'time-sensitive',
             threadId: s.id,
-            alert: {
-              title: `승인 대기중 · ${shortTitle(s)}`,
-              body: waitingLineOf(s.waiting),
-            },
-            data: { devSession: s.id, permId: wid, kind: 'dev_perm' },
+            alert: { title: `${spec.prefix} · ${shortTitle(s)}`, body: waitingLineOf(s.waiting) },
+            data: { devSession: s.id, [spec.idKey]: wid, kind: spec.kind },
           });
         }
       }
     }
 
-    // 2. Running -> Error or Done transitions
     if (wasRunning && !running) {
       const errored = s.status === 'error' || (s.status === 'idle' && s.lastTurnStatus === 'error');
       const stopped = s.lastTurnStatus === 'stopped';
@@ -325,13 +250,10 @@ export class DevAlertMonitor {
         if (allowSessionDone) {
           await this.broadcastAlert({
             category: 'AX_OPEN',
-            collapseId: devCollapseId('end', s.id),
+            collapseId: `dev-end:${sha1Short(s.id)}`,
             interruptionLevel: 'time-sensitive',
             threadId: s.id,
-            alert: {
-              title: `세션이 오류로 멈췄어요 · ${shortTitle(s)}`,
-              body: (s.lastLine || '실행 중 오류가 발생했어요.').slice(0, 180),
-            },
+            alert: { title: `세션이 오류로 멈췄어요 · ${shortTitle(s)}`, body: (s.lastLine || '실행 중 오류가 발생했어요.').slice(0, 180) },
             data: { devSession: s.id, kind: 'dev_error' },
           });
         }
@@ -343,13 +265,10 @@ export class DevAlertMonitor {
           if (allowSessionDone) {
             await this.broadcastAlert({
               category: 'AX_OPEN',
-              collapseId: devCollapseId('end', s.id),
+              collapseId: `dev-end:${sha1Short(s.id)}`,
               interruptionLevel: 'active',
               threadId: s.id,
-              alert: {
-                title: `작업을 끝냈어요 · ${shortTitle(s)}`,
-                body: (s.lastLine || '작업이 완료됐어요.').slice(0, 180),
-              },
+              alert: { title: `작업을 끝냈어요 · ${shortTitle(s)}`, body: (s.lastLine || '작업이 완료됐어요.').slice(0, 180) },
               data: { devSession: s.id, kind: 'dev_done' },
             });
           }
@@ -368,22 +287,9 @@ export class DevAlertMonitor {
 
   private async broadcastAlert(input: Omit<AlertPushInput, 'token' | 'environment' | 'topic'>): Promise<void> {
     if (!this.opts.push.enabled) return;
-    const devices = await this.opts.devices.listActive();
-    for (const d of devices) {
-      if (!d.push) continue;
-      // Suppress duplicate push while the client has an active foreground SSE stream!
-      if (this.opts.hasActiveStream(d.id)) continue;
-      await this.opts.push
-        .sendAlert(
-          {
-            ...input,
-            token: d.push.token,
-            environment: d.push.environment,
-            topic: d.push.topic,
-          },
-          d.id,
-        )
-        .catch(() => undefined);
+    for (const d of await this.opts.devices.listActive()) {
+      if (!d.push || this.opts.hasActiveStream(d.id)) continue;
+      await this.opts.push.sendAlert({ ...input, token: d.push.token, environment: d.push.environment, topic: d.push.topic }, d.id).catch(() => undefined);
     }
   }
 }
@@ -424,15 +330,10 @@ export class LiveActivityMonitor {
     this.load();
   }
 
-  async register(
-    deviceId: string,
-    input: { sessionId: string; token: string; title?: string; vendor?: string; startedAt?: number },
-  ): Promise<boolean> {
+  async register(deviceId: string, input: { sessionId: string; token: string; title?: string; vendor?: string; startedAt?: number }): Promise<boolean> {
     const dev = await this.opts.devices.byId(deviceId);
     if (!dev || dev.revokedAt || !dev.push) return false;
-    const topic = dev.push.topic.endsWith('.push-type.liveactivity')
-      ? dev.push.topic
-      : `${dev.push.topic}.push-type.liveactivity`;
+    const topic = dev.push.topic.endsWith('.push-type.liveactivity') ? dev.push.topic : `${dev.push.topic}.push-type.liveactivity`;
     const now = this.now();
     this.regs.set(input.token, {
       deviceId,
@@ -457,10 +358,7 @@ export class LiveActivityMonitor {
   unregister(deviceId: string, sessionId?: string): void {
     let changed = false;
     for (const [tok, reg] of this.regs) {
-      if (reg.deviceId === deviceId && (!sessionId || reg.sessionId === sessionId)) {
-        this.regs.delete(tok);
-        changed = true;
-      }
+      if (reg.deviceId === deviceId && (!sessionId || reg.sessionId === sessionId)) { this.regs.delete(tok); changed = true; }
     }
     if (changed) {
       if (this.regs.size === 0) this.stop();
@@ -468,21 +366,14 @@ export class LiveActivityMonitor {
     }
   }
 
-  stop(): void {
-    this.off?.();
-    this.off = undefined;
-  }
+  stop(): void { this.off?.(); this.off = undefined; }
 
   private ensureSubscribed(): void {
-    if (this.off) return;
-    this.off = this.opts.hub.subscribeSummaries((s) => {
-      void this.onSummary(s).catch(() => undefined);
-    });
+    if (!this.off) this.off = this.opts.hub.subscribeSummaries((s) => { void this.onSummary(s).catch(() => undefined); });
   }
 
   async onSummary(s: DevSessionSummary): Promise<void> {
-    const isRun = s.status === 'running' || s.status === 'reviewing';
-    this.running.set(s.id, isRun);
+    this.running.set(s.id, s.status === 'running' || s.status === 'reviewing');
     let runningCount = 0;
     for (const v of this.running.values()) if (v) runningCount++;
 
@@ -493,25 +384,10 @@ export class LiveActivityMonitor {
 
     for (const [tok, reg] of [...this.regs]) {
       if (reg.sessionId !== s.id) continue;
-      const line = waiting
-        ? waitingLineOf(waiting)
-        : errored
-          ? '오류로 멈췄어요'
-          : (s.lastLine || '').slice(0, 120);
+      const line = waiting ? waitingLineOf(waiting) : errored ? '오류로 멈췄어요' : (s.lastLine || '').slice(0, 120);
       const stateKey = `${status}|${line}|${runningCount}|${waiting?.count ?? 0}`;
       if (reg.lastKey === stateKey) continue;
       reg.lastKey = stateKey;
-
-      const contentState: Record<string, unknown> = {
-        title: s.title || reg.title,
-        vendor: reg.vendor,
-        status,
-        line,
-        runningCount: Math.max(1, runningCount),
-        approvals: waiting?.count ?? 0,
-        startedAt: reg.startedAt - APPLE_EPOCH_OFFSET,
-        ...(waiting ? { waitingLine: waitingLineOf(waiting) } : {}),
-      };
 
       const res = await this.opts.push
         .sendLiveActivity({
@@ -519,15 +395,22 @@ export class LiveActivityMonitor {
           environment: reg.environment,
           topic: reg.topic,
           event: ended ? 'end' : 'update',
-          collapseId: `la:${crypto.createHash('sha1').update(s.id).digest('hex').slice(0, 16)}`,
-          contentState,
+          collapseId: `la:${sha1Short(s.id)}`,
+          contentState: {
+            title: s.title || reg.title,
+            vendor: reg.vendor,
+            status,
+            line,
+            runningCount: Math.max(1, runningCount),
+            approvals: waiting?.count ?? 0,
+            startedAt: reg.startedAt - APPLE_EPOCH_OFFSET,
+            ...(waiting ? { waitingLine: waitingLineOf(waiting) } : {}),
+          },
           ...(ended ? { dismissalDate: Math.floor(this.now() / 1000) + 120 } : {}),
         })
         .catch(() => ({ ok: false, status: 500, shouldClearToken: false }));
 
-      if (ended || res.shouldClearToken) {
-        this.regs.delete(tok);
-      }
+      if (ended || res.shouldClearToken) this.regs.delete(tok);
     }
     if (this.regs.size === 0) this.stop();
     await this.persist();
@@ -539,24 +422,14 @@ export class LiveActivityMonitor {
       const raw = JSON.parse(fsSync.readFileSync(this.opts.file, 'utf8')) as { activities?: ActivityRegistration[] };
       const cutoff = this.now() - REG_TTL_MS;
       for (const r of raw.activities ?? []) {
-        if (!r?.token || !r.deviceId || !r.sessionId || r.at < cutoff) continue;
-        this.regs.set(r.token, r);
+        if (r?.token && r.deviceId && r.sessionId && r.at >= cutoff) this.regs.set(r.token, r);
       }
       if (this.regs.size > 0) this.ensureSubscribed();
-    } catch {
-      /* absent or unreadable */
-    }
+    } catch { /* absent or unreadable */ }
   }
 
   private async persist(): Promise<void> {
     if (!this.opts.file) return;
-    try {
-      await fs.mkdir(path.dirname(this.opts.file), { recursive: true, mode: 0o700 });
-      const tmp = `${this.opts.file}.${process.pid}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify({ activities: [...this.regs.values()] }, null, 2), { mode: 0o600 });
-      await fs.rename(tmp, this.opts.file);
-    } catch {
-      /* non-fatal */
-    }
+    await atomicWriteJson(this.opts.file, { activities: [...this.regs.values()] }).catch(() => undefined);
   }
 }

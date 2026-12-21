@@ -1,10 +1,17 @@
 import type http from 'node:http';
 import type { ApnsService } from './apns.js';
-import { PushSendRequestSchema, type PushSendResponse } from './protocol.js';
+import { PushSendRequestSchema } from './protocol.js';
 import type { RelayMachineRegistry } from './registry.js';
-import { extractBearerToken, type RelayLogger, type RelaySecurityGuards } from './security.js';
+import {
+  extractBearerToken,
+  readJsonBody,
+  sendJson,
+  singleHeader,
+  type RelayLogger,
+  type RelaySecurityGuards,
+} from './security.js';
 
-const MAX_PUSH_JSON_BYTES = 64 * 1024; // APNs payloads are max 4 KB; 64 KB cap is generous and safe.
+const MAX_PUSH_JSON_BYTES = 64 * 1024;
 
 export interface PushRouteDeps {
   apns: ApnsService;
@@ -13,112 +20,35 @@ export interface PushRouteDeps {
   log: RelayLogger;
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(Buffer.byteLength(payload)),
-    'cache-control': 'no-store',
-    ...extraHeaders,
-  });
-  res.end(payload);
-}
-
-async function readJsonBody(req: http.IncomingMessage, maxBytes: number): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let settled = false;
-
-    req.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      total += chunk.length;
-      if (total > maxBytes) {
-        settled = true;
-        resolve({ ok: false, status: 413, error: 'payload_too_large' });
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-
-    req.on('end', () => {
-      if (settled) return;
-      settled = true;
-      try {
-        const text = Buffer.concat(chunks).toString('utf8');
-        resolve({ ok: true, data: text.length > 0 ? JSON.parse(text) : {} });
-      } catch {
-        resolve({ ok: false, status: 400, error: 'invalid_json' });
-      }
-    });
-
-    req.on('error', () => {
-      if (settled) return;
-      settled = true;
-      resolve({ ok: false, status: 400, error: 'body_read_error' });
-    });
-  });
-}
-
-function singleHeader(value: string | string[] | undefined): string | undefined {
-  if (typeof value === 'string') return value.trim();
-  if (Array.isArray(value) && value[0]) return value[0].trim();
-  return undefined;
-}
-
-/**
- * Handles `POST /v1/push/send` authenticated by `machineId` + `machineSecret`.
- * Accepts machineId via `X-Machine-Id` header or body `machineId`, and secret via `Authorization: Bearer <secret>`.
- */
+/** Handles `POST /v1/push/send` authenticated by `machineId` + `machineSecret`. */
 export async function handlePushSendHttp(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   deps: PushRouteDeps,
 ): Promise<void> {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-    return;
-  }
-
+  if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method_not_allowed' }); return; }
   const secret = extractBearerToken(req.headers.authorization);
-  if (!secret) {
-    sendJson(res, 401, { ok: false, error: 'missing_authorization' });
-    return;
-  }
+  if (!secret) { sendJson(res, 401, { ok: false, error: 'missing_authorization' }); return; }
 
-  const bodyResult = await readJsonBody(req, MAX_PUSH_JSON_BYTES);
-  if (!bodyResult.ok) {
-    sendJson(res, bodyResult.status, { ok: false, error: bodyResult.error });
-    return;
-  }
+  const body = await readJsonBody(req, MAX_PUSH_JSON_BYTES);
+  if (!body.ok) { sendJson(res, body.status, { ok: false, error: body.error }); return; }
 
-  const rawBody = bodyResult.data;
-  const headerMachineId = singleHeader(req.headers['x-machine-id']);
-  const bodyMachineId =
-    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) && typeof (rawBody as Record<string, unknown>).machineId === 'string'
-      ? ((rawBody as Record<string, unknown>).machineId as string).trim()
-      : undefined;
-
-  const machineId = headerMachineId ?? bodyMachineId;
+  const raw = body.data as Record<string, unknown> | null;
+  const bodyMachineId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.machineId === 'string' ? raw.machineId.trim() : undefined;
+  const machineId = singleHeader(req.headers['x-machine-id']) ?? bodyMachineId;
   if (!machineId || !deps.registry.verify(machineId, secret)) {
     deps.log({ level: 'warn', event: 'push_auth_failed', machineId });
     sendJson(res, 401, { ok: false, error: 'invalid_machine_credentials' });
     return;
   }
 
-  const machineRate = deps.security.perMachine.consume(`push:${machineId}`);
-  if (!machineRate.allowed) {
-    sendJson(
-      res,
-      429,
-      { ok: false, error: 'rate_limited', retryAfterSec: machineRate.retryAfterSec },
-      { 'retry-after': String(machineRate.retryAfterSec) },
-    );
+  const rate = deps.security.perMachine.consume(`push:${machineId}`);
+  if (!rate.allowed) {
+    sendJson(res, 429, { ok: false, error: 'rate_limited', retryAfterSec: rate.retryAfterSec }, { 'retry-after': String(rate.retryAfterSec) });
     return;
   }
 
-  const parsed = PushSendRequestSchema.safeParse(rawBody);
+  const parsed = PushSendRequestSchema.safeParse(body.data);
   if (!parsed.success) {
     sendJson(res, 400, {
       ok: false,
@@ -129,8 +59,7 @@ export async function handlePushSendHttp(
   }
 
   const startedAt = Date.now();
-  const result: PushSendResponse = await deps.apns.sendPush(parsed.data);
-
+  const result = await deps.apns.sendPush(parsed.data);
   deps.log({
     level: result.ok ? 'info' : 'warn',
     event: 'push_send',
@@ -139,11 +68,5 @@ export async function handlePushSendHttp(
     reason: result.reason,
     durationMs: Date.now() - startedAt,
   });
-
-  if (result.status === 403 && result.reason === 'InvalidTopic') {
-    sendJson(res, 403, result);
-    return;
-  }
-
-  sendJson(res, 200, result);
+  sendJson(res, result.status === 403 && result.reason === 'InvalidTopic' ? 403 : 200, result);
 }

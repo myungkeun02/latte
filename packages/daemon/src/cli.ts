@@ -19,18 +19,8 @@ import {
   refreshLiveModelCatalog,
   startDevNodeServer,
 } from '@ax-devstudio/core';
-import {
-  createLatteHttpHandler,
-  LatteService,
-  LocalCliLlmExecutor,
-} from '@ax-devstudio/latte';
-import {
-  checkCliUpdates,
-  MANAGED_CLI_IDS,
-  updateAllCliTools,
-  updateCliTool,
-  type ManagedCliId,
-} from './cli-updater.js';
+import { createLatteHttpHandler, LatteService, LocalCliLlmExecutor } from '@ax-devstudio/latte';
+import { checkCliUpdates, MANAGED_CLI_IDS, updateAllCliTools, updateCliTool, type ManagedCliId } from './cli-updater.js';
 import { runDoctor } from './doctor.js';
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
@@ -40,6 +30,7 @@ import {
   AppDeviceStore,
   DaemonSettingsStore,
   DevOrgStore,
+  expandHomePath,
   generateDefaultMachineId,
   loadRelayCredentials,
   LocalTelemetryStore,
@@ -56,9 +47,7 @@ async function loadOrCreateSecret(file: string): Promise<string> {
   try {
     const existing = (await fs.readFile(file, 'utf8')).trim();
     if (existing.length >= 16) return existing;
-  } catch {
-    /* create new */
-  }
+  } catch { /* create new */ }
   const secret = randomBytes(32).toString('base64url');
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await fs.writeFile(file, `${secret}\n`, { mode: 0o600 });
@@ -76,17 +65,11 @@ export function buildPairUrl(baseUrl: string, nonce: string, code: string): stri
 export function buildRelayPublicUrl(relayUrl: string, machineId: string): string {
   const parsed = new URL(relayUrl);
   const host = parsed.hostname.toLowerCase();
-  const isIpOrLocal =
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
-  if (isIpOrLocal) {
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
     return `${parsed.origin}/r/${encodeURIComponent(machineId)}`;
   }
   const safeId = machineId.toLowerCase().replace(/[^a-z0-9-]/g, '-');
-  const portSuffix = parsed.port ? `:${parsed.port}` : '';
-  return `${parsed.protocol}//${safeId}.${host}${portSuffix}`;
+  return `${parsed.protocol}//${safeId}.${host}${parsed.port ? `:${parsed.port}` : ''}`;
 }
 
 export interface ResolveRelayServeCredentialsInput {
@@ -106,111 +89,70 @@ export interface ResolveRelayServeCredentialsResult {
   machineSecret?: string;
 }
 
-export async function resolveRelayServeCredentials(
-  input: ResolveRelayServeCredentialsInput,
-): Promise<ResolveRelayServeCredentialsResult> {
+export async function resolveRelayServeCredentials(input: ResolveRelayServeCredentialsInput): Promise<ResolveRelayServeCredentialsResult> {
   const explicitMachineId = input.explicitMachineId?.trim() || undefined;
   const explicitSecret = input.explicitSecret?.trim() || undefined;
-
-  if (!input.relayUrl) {
-    return {
-      machineId: explicitMachineId || generateDefaultMachineId(),
-      machineSecret: explicitSecret,
-    };
-  }
+  if (!input.relayUrl) return { machineId: explicitMachineId || generateDefaultMachineId(), machineSecret: explicitSecret };
 
   const relayUrl = normalizeRelayUrl(input.relayUrl);
-  // Always load saved relay.json FIRST when relayUrl is configured
   const saved = await loadRelayCredentials(input.axHome);
-  const savedForRelay = saved && saved.relayUrl === relayUrl ? saved : undefined;
+  const savedForRelay = saved?.relayUrl === relayUrl ? saved : undefined;
 
   if (explicitSecret) {
-    if (explicitMachineId) {
-      return { machineId: explicitMachineId, machineSecret: explicitSecret };
-    }
-    if (savedForRelay) {
-      return { machineId: savedForRelay.machineId, machineSecret: explicitSecret };
-    }
+    if (explicitMachineId) return { machineId: explicitMachineId, machineSecret: explicitSecret };
+    if (savedForRelay) return { machineId: savedForRelay.machineId, machineSecret: explicitSecret };
     throw new Error('Error: --machine-secret requires --machine-id (or an existing relay.json registration)');
   }
-
   if (savedForRelay && (!explicitMachineId || savedForRelay.machineId === explicitMachineId)) {
-    return {
-      machineId: savedForRelay.machineId,
-      machineSecret: savedForRelay.machineSecret,
-    };
+    return { machineId: savedForRelay.machineId, machineSecret: savedForRelay.machineSecret };
   }
 
   const candidateId = explicitMachineId || generateDefaultMachineId();
   try {
-    const regFn = input.registerFn ?? registerMachine;
-    const reg = await regFn({
+    const reg = await (input.registerFn ?? registerMachine)({
       relayUrl,
       machineId: candidateId,
       registrationToken: input.registrationToken?.trim() || undefined,
       label: input.hostLabel,
     });
-    await saveRelayCredentials(input.axHome, {
-      relayUrl,
-      machineId: reg.machineId,
-      machineSecret: reg.machineSecret,
-      registeredAt: new Date().toISOString(),
-    });
-    input.onLog?.(
-      `[relay] registered machine ${reg.machineId} with ${relayUrl} (saved to ${path.join(input.axHome, 'relay.json')})`,
-    );
+    await saveRelayCredentials(input.axHome, { relayUrl, machineId: reg.machineId, machineSecret: reg.machineSecret, registeredAt: new Date().toISOString() });
+    input.onLog?.(`[relay] registered machine ${reg.machineId} with ${relayUrl} (saved to ${path.join(input.axHome, 'relay.json')})`);
     return { machineId: reg.machineId, machineSecret: reg.machineSecret };
   } catch (err) {
-    input.onError?.(
-      `[relay] automatic registration failed: ${err instanceof Error ? err.message : String(err)}. ` +
-        `Run 'ax-devstudio relay register --relay ${relayUrl}' to register this machine.`,
-    );
+    input.onError?.(`[relay] automatic registration failed: ${err instanceof Error ? err.message : String(err)}. Run 'ax-devstudio relay register --relay ${relayUrl}' to register this machine.`);
     return { machineId: candidateId, machineSecret: undefined };
   }
 }
 
-export async function resolvePairBaseUrl(input: {
-  axHome: string;
-  relay?: string;
-  machineId?: string;
-  port?: number;
-  env?: NodeJS.ProcessEnv;
-}): Promise<string> {
+export async function resolvePairBaseUrl(input: { axHome: string; relay?: string; machineId?: string; port?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
   const port = input.port || DEFAULT_DAEMON_PORT;
   const rawRelay = input.relay?.trim();
-  if (!rawRelay) {
-    return `http://127.0.0.1:${port}`;
-  }
+  if (!rawRelay) return `http://127.0.0.1:${port}`;
   const relayUrl = normalizeRelayUrl(rawRelay);
-  const env = input.env ?? process.env;
-  const explicitMachineId = input.machineId?.trim() || env.AX_MACHINE_ID?.trim() || undefined;
   const saved = await loadRelayCredentials(input.axHome);
-  const savedMachineId = saved && saved.relayUrl === relayUrl ? saved.machineId : undefined;
-  const effectiveMachineId = explicitMachineId || savedMachineId;
-  if (effectiveMachineId) {
-    return buildRelayPublicUrl(relayUrl, effectiveMachineId).replace(/\/+$/, '');
-  }
-  return relayUrl;
+  const effectiveId = input.machineId?.trim() || (input.env ?? process.env).AX_MACHINE_ID?.trim() || (saved?.relayUrl === relayUrl ? saved.machineId : undefined);
+  return effectiveId ? buildRelayPublicUrl(relayUrl, effectiveId).replace(/\/+$/, '') : relayUrl;
 }
 
-async function runWithDeadline(fn: () => Promise<void>, deadlineMs = 5_000): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      fn(),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, deadlineMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+function installShutdownHandlers(fn: () => Promise<void>, label?: string): void {
+  let shuttingDown = false;
+  const run = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (label) console.log(label);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([fn(), new Promise<void>((r) => { timer = setTimeout(r, 5_000); timer.unref?.(); })]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    process.exit(0);
+  };
+  process.once('SIGINT', () => void run()).once('SIGTERM', () => void run());
 }
 
 export function createCli(): Command {
-  const program = new Command();
-  program
+  const program = new Command()
     .name('ax-devstudio')
     .description('Open-source multi-AI coding orchestration daemon & CLI')
     .version('0.1.0');
@@ -227,17 +169,9 @@ export function createCli(): Command {
     .option('--public-url <url>', 'Public base URL returned during pairing')
     .option('--host-id <id>', 'Local host identifier (defaults to sanitized hostname)')
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
-    .action(async (opts: {
-      port: string;
-      host: string;
-      relay?: string;
-      machineId?: string;
-      machineSecret?: string;
-      publicUrl?: string;
-      hostId?: string;
-      home?: string;
-    }) => {
+    .action(async (opts: Record<string, string | undefined>) => {
       const port = Number(opts.port) || DEFAULT_DAEMON_PORT;
+      const host = opts.host ?? '127.0.0.1';
       const axHome = resolveStudioHome(opts.home);
       const userHome = os.homedir();
       const hostId = resolveDefaultHostId(opts.hostId);
@@ -253,137 +187,73 @@ export function createCli(): Command {
       const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
       const devOrg = new DevOrgStore(path.join(axHome, 'dev-studio', 'organize.json'));
       const telemetry = new LocalTelemetryStore(path.join(axHome, 'telemetry.db'));
-      const settings = new DaemonSettingsStore({
-        file: path.join(axHome, 'settings.json'),
-        defaultRelayUrl,
-      });
+      const settings = new DaemonSettingsStore({ file: path.join(axHome, 'settings.json'), defaultRelayUrl });
       const initialSettings = await settings.read();
 
-      const applyWorkspaceRoot = (workspaceRoot?: string) => {
+      const applyWorkspaceRoot = (wsRoot?: string) => {
         const next = [...baseExtraRoots];
-        if (workspaceRoot) {
-          const expanded =
-            workspaceRoot === '~'
-              ? userHome
-              : workspaceRoot.startsWith('~/')
-                ? path.join(userHome, workspaceRoot.slice(2))
-                : workspaceRoot;
-          const resolved = path.resolve(expanded);
+        if (wsRoot) {
+          const resolved = path.resolve(expandHomePath(wsRoot, userHome));
           if (!next.includes(resolved)) next.push(resolved);
         }
         extraRoots.splice(0, extraRoots.length, ...next);
       };
       applyWorkspaceRoot(initialSettings.workspaceRoot);
 
+      const resolveCreds = (relayUrl?: string) =>
+        resolveRelayServeCredentials({
+          axHome, relayUrl, explicitMachineId, explicitSecret,
+          registrationToken: process.env.AX_RELAY_REG_TOKEN?.trim(),
+          hostLabel,
+          onLog: (l) => console.log(l),
+          onError: (l) => console.error(l),
+        });
+
       let activeRelayUrl = defaultRelayUrl ?? (initialSettings.relayUrl ? normalizeRelayUrl(initialSettings.relayUrl) : undefined);
-      let { machineId, machineSecret } = await resolveRelayServeCredentials({
-        axHome,
-        relayUrl: activeRelayUrl,
-        explicitMachineId,
-        explicitSecret,
-        registrationToken: process.env.AX_RELAY_REG_TOKEN?.trim(),
-        hostLabel,
-        onLog: (line) => console.log(line),
-        onError: (line) => console.error(line),
-      });
+      let { machineId, machineSecret } = await resolveCreds(activeRelayUrl);
 
       const projectStore = new DevProjectStore(path.join(axHome, 'dev-studio', 'projects.json'), { seedIfMissing: false });
       const attentionStore = new AttentionStore(path.join(axHome, 'dev-studio', 'attention-state.json'));
       const localToken = await loadOrCreateSecret(path.join(axHome, 'local.token'));
+      const archivedSessions = async () => new Set((await devOrg.read()).archived);
 
       const localService = new LocalDevService({
-        axHome,
-        userHome,
-        hostId,
-        extraRoots,
-        projectStore,
+        axHome, userHome, hostId, extraRoots, projectStore, archivedSessions,
         onRateLimit: (r) => telemetry.recordRateLimit(r),
         onTurnUsage: (ev) => telemetry.recordLlmCall(ev),
-        archivedSessions: async () => new Set((await devOrg.read()).archived),
         resolveImageConfig: async () => {
           const s = await settings.read();
-          return {
-            ...(s.geminiApiKey ? { apiKey: s.geminiApiKey } : {}),
-            ...(s.imageModel ? { model: s.imageModel } : {}),
-          };
+          return { ...(s.geminiApiKey ? { apiKey: s.geminiApiKey } : {}), ...(s.imageModel ? { model: s.imageModel } : {}) };
         },
       });
-
       const hub = new DevHub({
-        local: localService,
-        localLabel: hostLabel,
-        attentionStore,
-        projectStore,
+        local: localService, localLabel: hostLabel, attentionStore, projectStore, archivedSessions,
         onRateLimit: (r) => telemetry.recordRateLimit(r),
-        archivedSessions: async () => new Set((await devOrg.read()).archived),
-        audit: async (kind, ref, detail) => {
-          telemetry.recordAudit('hub', kind, ref, detail);
-        },
+        audit: async (kind, ref, detail) => { telemetry.recordAudit('hub', kind, ref, detail); },
       });
 
       let tunnel: RelayTunnelClient | undefined;
       const computePublicUrl = (rUrl?: string, mId?: string) =>
-        opts.publicUrl?.trim() ||
-        (rUrl && mId ? buildRelayPublicUrl(rUrl, mId) : `http://${opts.host}:${port}`);
+        opts.publicUrl?.trim() || (rUrl && mId ? buildRelayPublicUrl(rUrl, mId) : `http://${host}:${port}`);
       let activePublicUrl = computePublicUrl(activeRelayUrl, machineId);
 
-      const latteBridge = createHubLatteBridge({
-        hub,
-        telemetry,
-        projectStore,
-        localHostId: hostId,
-        userHome,
-        extraRoots,
-      });
       const latteService = new LatteService({
         dataDir: axHome,
-        bridge: latteBridge,
-        llm: new LocalCliLlmExecutor({
-          resolveCwd: async () => (await projectStore.read())[0]?.primaryRepo,
-        }),
+        bridge: createHubLatteBridge({ hub, telemetry, projectStore, localHostId: hostId, userHome, extraRoots }),
+        llm: new LocalCliLlmExecutor({ resolveCwd: async () => (await projectStore.read())[0]?.primaryRepo }),
       });
       latteService.start();
-      const latteRouter = createLatteHttpHandler(latteService);
 
-      let daemonServer!: ReturnType<typeof createDaemonServer>;
       const getNotificationPrefs = () => {
         const s = settings.current();
-        return {
-          notifyChat: s.notifyChat,
-          notifyApprovals: s.notifyApprovals,
-          notifySessionDone: s.notifySessionDone,
-        };
+        return { notifyChat: s.notifyChat, notifyApprovals: s.notifyApprovals, notifySessionDone: s.notifySessionDone };
       };
-      const push = new RelayPushClient({
-        relayUrl: activeRelayUrl,
-        machineId,
-        machineSecret,
-        devices,
-        getNotificationPrefs,
-        onLog: (line) => console.log(line),
-      });
-      const activity = new LiveActivityMonitor({
-        hub,
-        devices,
-        push,
-        file: path.join(axHome, 'activities.json'),
-      });
+      const push = new RelayPushClient({ relayUrl: activeRelayUrl, machineId, machineSecret, devices, getNotificationPrefs, onLog: (l) => console.log(l) });
+      const activity = new LiveActivityMonitor({ hub, devices, push, file: path.join(axHome, 'activities.json') });
 
-      daemonServer = createDaemonServer({
-        host: opts.host,
-        port,
-        hub,
-        devices,
-        devOrg,
-        telemetry,
-        settings,
-        localToken,
-        publicUrl: activePublicUrl,
-        userHome,
-        extraRoots,
-        push,
-        activity,
-        latteRouter,
+      const daemonServer = createDaemonServer({
+        host, port, hub, devices, devOrg, telemetry, settings, localToken, publicUrl: activePublicUrl,
+        userHome, extraRoots, push, activity, latteRouter: createLatteHttpHandler(latteService),
         getLastSeq: () => latteService.store.getLatestSeq(),
         getRelayStatus: () => ({
           ...(activeRelayUrl ? { relayUrl: activeRelayUrl } : {}),
@@ -391,39 +261,23 @@ export function createCli(): Command {
           connected: Boolean(tunnel?.isConnected),
           ...(activeRelayUrl && machineId ? { machineId } : {}),
         }),
-        onLog: (line) => console.log(line),
+        onLog: (l) => console.log(l),
       });
 
-      const addr = await daemonServer.listen(port, opts.host);
+      const addr = await daemonServer.listen(port, host);
       console.log(`[ax-devstudio] listening on http://${addr.address}:${addr.port} (hostId=${hostId}, home=${axHome})`);
 
-      // Non-blocking background live model catalog probe on startup + 10-minute refresh cycle
       void refreshLiveModelCatalog({ userHome }).catch(() => undefined);
-      const modelCatalogTimer = setInterval(() => {
-        void refreshLiveModelCatalog({ userHome, force: true }).catch(() => undefined);
-      }, MODEL_CATALOG_TTL_MS);
+      const modelCatalogTimer = setInterval(() => { void refreshLiveModelCatalog({ userHome, force: true }).catch(() => undefined); }, MODEL_CATALOG_TTL_MS);
       modelCatalogTimer.unref?.();
 
-      const alerts = new DevAlertMonitor({
-        hub,
-        devices,
-        push,
-        hasActiveStream: (deviceId) => daemonServer.hasActiveStream(deviceId),
-        getNotificationPrefs,
-      });
+      const alerts = new DevAlertMonitor({ hub, devices, push, hasActiveStream: (id) => daemonServer.hasActiveStream(id), getNotificationPrefs });
       alerts.start();
 
       const localTargetHost = addr.address === '0.0.0.0' ? '127.0.0.1' : addr.address;
       const startTunnelIfReady = () => {
         if (activeRelayUrl && machineSecret) {
-          tunnel = new RelayTunnelClient({
-            relayUrl: activeRelayUrl,
-            machineId,
-            machineSecret,
-            localPort: addr.port,
-            localHost: localTargetHost,
-            onLog: (line) => console.log(line),
-          });
+          tunnel = new RelayTunnelClient({ relayUrl: activeRelayUrl, machineId, machineSecret, localPort: addr.port, localHost: localTargetHost, onLog: (l) => console.log(l) });
           push.setTunnel(tunnel);
           tunnel.start();
         }
@@ -434,63 +288,29 @@ export function createCli(): Command {
       const offSettings = settings.onChange((next) => {
         applyWorkspaceRoot(next.workspaceRoot);
         const nextRelay = next.relayUrl ? normalizeRelayUrl(next.relayUrl) : undefined;
-        if (nextRelay !== activeRelayUrl) {
-          relayReconcileChain = relayReconcileChain
-            .catch(() => undefined)
-            .then(async () => {
-              if (tunnel) {
-                const prev = tunnel;
-                tunnel = undefined;
-                push.setTunnel(undefined);
-                await prev.stop().catch(() => undefined);
-              }
-              activeRelayUrl = nextRelay;
-              const creds = await resolveRelayServeCredentials({
-                axHome,
-                relayUrl: activeRelayUrl,
-                explicitMachineId,
-                explicitSecret,
-                registrationToken: process.env.AX_RELAY_REG_TOKEN?.trim(),
-                hostLabel,
-                onLog: (line) => console.log(line),
-                onError: (line) => console.error(line),
-              });
-              machineId = creds.machineId;
-              machineSecret = creds.machineSecret;
-              activePublicUrl = computePublicUrl(activeRelayUrl, machineId);
-              push.setRelayConfig({ relayUrl: activeRelayUrl, machineId, machineSecret });
-              startTunnelIfReady();
-            });
-        }
+        if (nextRelay === activeRelayUrl) return;
+        relayReconcileChain = relayReconcileChain.catch(() => undefined).then(async () => {
+          if (tunnel) { const prev = tunnel; tunnel = undefined; push.setTunnel(undefined); await prev.stop().catch(() => undefined); }
+          activeRelayUrl = nextRelay;
+          ({ machineId, machineSecret } = await resolveCreds(activeRelayUrl));
+          activePublicUrl = computePublicUrl(activeRelayUrl, machineId);
+          push.setRelayConfig({ relayUrl: activeRelayUrl, machineId, machineSecret });
+          startTunnelIfReady();
+        });
       });
 
-      let shuttingDown = false;
-      const shutdown = async () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        console.log('\n[ax-devstudio] shutting down...');
-        await runWithDeadline(async () => {
-          clearInterval(modelCatalogTimer);
-          offSettings();
-          alerts.stop();
-          activity.stop();
-          try {
-            await Promise.resolve(latteService.stop());
-          } catch {
-            /* ignore */
-          }
-          if (tunnel) {
-            await tunnel.stop().catch(() => undefined);
-          }
-          await daemonServer.close().catch(() => undefined);
-          await Promise.resolve((hub as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
-          await Promise.resolve((localService as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
-          telemetry.close();
-        }, 5_000);
-        process.exit(0);
-      };
-      process.once('SIGINT', () => void shutdown());
-      process.once('SIGTERM', () => void shutdown());
+      installShutdownHandlers(async () => {
+        clearInterval(modelCatalogTimer);
+        offSettings();
+        alerts.stop();
+        activity.stop();
+        try { await Promise.resolve(latteService.stop()); } catch { /* ignore */ }
+        await tunnel?.stop().catch(() => undefined);
+        await daemonServer.close().catch(() => undefined);
+        await Promise.resolve((hub as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
+        await Promise.resolve((localService as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
+        telemetry.close();
+      }, '\n[ax-devstudio] shutting down...');
     });
 
   /* ------------------------------ pair ---------------------------------- */
@@ -504,45 +324,22 @@ export function createCli(): Command {
     .option('--platform <platform>', 'Device platform (ios | macos | android)', 'ios')
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
     .option('--json', 'Output pairing details as JSON')
-    .action(async (opts: {
-      relay?: string;
-      machineId?: string;
-      port: string;
-      name: string;
-      platform: string;
-      home?: string;
-      json?: boolean;
-    }) => {
+    .action(async (opts: { relay?: string; machineId?: string; port: string; name: string; platform: string; home?: string; json?: boolean }) => {
       const axHome = resolveStudioHome(opts.home);
       const devices = new AppDeviceStore({ file: path.join(axHome, 'devices.json') });
-      const platform: DevicePlatform =
-        opts.platform === 'macos' || opts.platform === 'android' ? opts.platform : 'ios';
-      const port = Number(opts.port) || DEFAULT_DAEMON_PORT;
-      const baseUrl = await resolvePairBaseUrl({
-        axHome,
-        relay: opts.relay,
-        machineId: opts.machineId,
-        port,
-      });
+      const platform: DevicePlatform = opts.platform === 'macos' || opts.platform === 'android' ? opts.platform : 'ios';
+      const baseUrl = await resolvePairBaseUrl({ axHome, relay: opts.relay, machineId: opts.machineId, port: Number(opts.port) || DEFAULT_DAEMON_PORT });
       const pairing = await devices.createPairing({ name: opts.name, platform, baseUrl });
       const pairUrl = buildPairUrl(baseUrl, pairing.nonce, pairing.code);
-
-      if (opts.json) {
-        console.log(JSON.stringify({ ok: true, pairUrl, baseUrl, ...pairing }, null, 2));
-        return;
-      }
-
-      const qr = await QRCode.toString(pairUrl, { type: 'terminal', small: true });
-      console.log(qr);
-      console.log(`Pairing URL : ${pairUrl}`);
-      console.log(`6-Digit Code: ${pairing.code}`);
-      console.log(`Expires At  : ${pairing.expiresAt}`);
+      if (opts.json) return console.log(JSON.stringify({ ok: true, pairUrl, baseUrl, ...pairing }, null, 2));
+      console.log(await QRCode.toString(pairUrl, { type: 'terminal', small: true }));
+      console.log(`Pairing URL : ${pairUrl}\n6-Digit Code: ${pairing.code}\nExpires At  : ${pairing.expiresAt}`);
     });
 
   /* ------------------------------ relay --------------------------------- */
-  const relay = program.command('relay').description('Manage Cloud Relay machine registration & credentials');
-
-  relay
+  program
+    .command('relay')
+    .description('Manage Cloud Relay machine registration & credentials')
     .command('register')
     .description('Register this machine with a Cloud Relay server and save credentials to ~/.ax-devstudio/relay.json')
     .requiredOption('--relay <url>', 'Cloud Relay URL (e.g. https://relay.example.com)')
@@ -551,46 +348,23 @@ export function createCli(): Command {
     .option('--label <label>', 'Human-friendly machine label')
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
     .option('--json', 'Output registration details as JSON')
-    .action(async (opts: {
-      relay: string;
-      machineId?: string;
-      token?: string;
-      label?: string;
-      home?: string;
-      json?: boolean;
-    }) => {
+    .action(async (opts: { relay: string; machineId?: string; token?: string; label?: string; home?: string; json?: boolean }) => {
       const axHome = resolveStudioHome(opts.home);
       const relayUrl = normalizeRelayUrl(opts.relay);
-      const machineId = opts.machineId?.trim() || generateDefaultMachineId();
-      const registrationToken = opts.token?.trim() || process.env.AX_RELAY_REG_TOKEN?.trim();
-      const label = opts.label?.trim() || resolveDefaultHostLabel();
-      const reg = await registerMachine({ relayUrl, machineId, registrationToken, label });
-      const savedFile = await saveRelayCredentials(axHome, {
+      const reg = await registerMachine({
         relayUrl,
-        machineId: reg.machineId,
-        machineSecret: reg.machineSecret,
-        registeredAt: new Date().toISOString(),
+        machineId: opts.machineId?.trim() || generateDefaultMachineId(),
+        registrationToken: opts.token?.trim() || process.env.AX_RELAY_REG_TOKEN?.trim(),
+        label: opts.label?.trim() || resolveDefaultHostLabel(),
       });
+      const savedFile = await saveRelayCredentials(axHome, { relayUrl, machineId: reg.machineId, machineSecret: reg.machineSecret, registeredAt: new Date().toISOString() });
       const publicUrl = reg.relayUrl ?? buildRelayPublicUrl(relayUrl, reg.machineId);
-      if (opts.json) {
-        console.log(
-          JSON.stringify(
-            { ok: true, relayUrl, machineId: reg.machineId, publicUrl, credentialsFile: savedFile },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      console.log(`Registered machine "${reg.machineId}" with ${relayUrl}`);
-      console.log(`Public URL  : ${publicUrl}`);
-      console.log(`Credentials : ${savedFile} (mode 0600)`);
-      console.log(`Next step   : ax-devstudio serve --relay ${relayUrl}`);
+      if (opts.json) return console.log(JSON.stringify({ ok: true, relayUrl, machineId: reg.machineId, publicUrl, credentialsFile: savedFile }, null, 2));
+      console.log(`Registered machine "${reg.machineId}" with ${relayUrl}\nPublic URL  : ${publicUrl}\nCredentials : ${savedFile} (mode 0600)\nNext step   : ax-devstudio serve --relay ${relayUrl}`);
     });
 
   /* ---------------------------- devnode --------------------------------- */
   const devnode = program.command('devnode').description('Run or pair a headless remote Dev Studio node');
-
   devnode
     .command('serve')
     .description('Start a headless remote Dev Studio node server')
@@ -601,23 +375,13 @@ export function createCli(): Command {
       const axHome = resolveStudioHome(opts.home);
       const userHome = os.homedir();
       const hostId = resolveDefaultHostId(opts.hostId);
-      const extraRoots = parseWorkspaceRoots(process.env.AX_WORKSPACE_ROOTS, userHome);
-      const port = Number(opts.port) || DEVNODE_PORT;
-      const service = new LocalDevService({ axHome, userHome, hostId, extraRoots });
-      const started = await startDevNodeServer({ backend: service, axHome, port });
+      const service = new LocalDevService({ axHome, userHome, hostId, extraRoots: parseWorkspaceRoots(process.env.AX_WORKSPACE_ROOTS, userHome) });
+      const started = await startDevNodeServer({ backend: service, axHome, port: Number(opts.port) || DEVNODE_PORT });
       console.log(`[ax-devstudio devnode] listening on port ${started.port} (hostId=${hostId})`);
-      let shuttingDown = false;
-      const shutdown = async () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        await runWithDeadline(async () => {
-          await started.close().catch(() => undefined);
-          await Promise.resolve((service as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
-        }, 5_000);
-        process.exit(0);
-      };
-      process.once('SIGINT', () => void shutdown());
-      process.once('SIGTERM', () => void shutdown());
+      installShutdownHandlers(async () => {
+        await started.close().catch(() => undefined);
+        await Promise.resolve((service as { close?: () => Promise<void> | void }).close?.()).catch(() => undefined);
+      });
     });
 
   devnode
@@ -625,9 +389,7 @@ export function createCli(): Command {
     .description('Create or rotate the Bearer token for a headless remote Dev Studio node')
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
     .action(async (opts: { home?: string }) => {
-      const axHome = resolveStudioHome(opts.home);
-      const token = await createNodeToken(axHome);
-      console.log(`DevNode Bearer Token (shown once):\n${token}`);
+      console.log(`DevNode Bearer Token (shown once):\n${await createNodeToken(resolveStudioHome(opts.home))}`);
     });
 
   /* ----------------------------- doctor --------------------------------- */
@@ -639,39 +401,28 @@ export function createCli(): Command {
     .option('--home <dir>', 'Data directory (defaults to AX_STUDIO_HOME or ~/.ax-devstudio)')
     .action(async (opts: { json?: boolean; scan?: boolean; home?: string }) => {
       const report = await runDoctor({ axHome: opts.home, scanSessions: opts.scan !== false });
-      if (opts.json) {
-        console.log(JSON.stringify(report, null, 2));
-        return;
-      }
-      console.log(`AX Dev Studio Doctor (${report.hostname} · ${report.platform}/${report.arch} · Node ${report.nodeVersion})`);
-      console.log(`Home: ${report.studioHome}\n`);
-      console.log('Detected CLIs:');
+      if (opts.json) return console.log(JSON.stringify(report, null, 2));
+      console.log(`AX Dev Studio Doctor (${report.hostname} · ${report.platform}/${report.arch} · Node ${report.nodeVersion})\nHome: ${report.studioHome}\n\nDetected CLIs:`);
       for (const t of report.tools) {
-        const mark = t.installed ? '✓' : '✗';
         const login = t.loggedIn !== undefined ? (t.loggedIn ? ' [logged in]' : ' [not logged in]') : '';
-        console.log(`  ${mark} ${t.name.padEnd(10)} ${t.installed ? (t.version ?? t.bin) : 'not found'}${login}`);
+        console.log(`  ${t.installed ? '✓' : '✗'} ${t.name.padEnd(10)} ${t.installed ? (t.version ?? t.bin) : 'not found'}${login}`);
       }
       console.log(`\nLocal Repos: ${report.repos.total}, Local Sessions: ${report.sessions.total}`);
     });
 
   /* --------------------------- cli-updates ------------------------------ */
   const cliCmd = program.command('cli').description('Check and safely update installed AI coding CLIs (claude, codex, opencode, gemini, agy)');
-
   cliCmd
     .command('status')
     .description('Check installed vs latest versions of coding CLIs')
     .option('--json', 'Output JSON')
     .action(async (opts: { json?: boolean }) => {
       const snap = await checkCliUpdates({ fresh: true });
-      if (opts.json) {
-        console.log(JSON.stringify(snap, null, 2));
-        return;
-      }
+      if (opts.json) return console.log(JSON.stringify(snap, null, 2));
       for (const t of snap.tools) {
         const ver = t.installed ? (t.currentVersion ?? 'installed') : 'not installed';
         const latest = t.latestVersion ? ` (latest ${t.latestVersion})` : '';
-        const flag = t.updateAvailable ? ' [UPDATE AVAILABLE]' : '';
-        console.log(`  ${t.installed ? '✓' : '✗'} ${t.id.padEnd(10)} ${ver}${latest}${flag}${t.updateCommandPreview ? ` · ${t.updateCommandPreview}` : ''}`);
+        console.log(`  ${t.installed ? '✓' : '✗'} ${t.id.padEnd(10)} ${ver}${latest}${t.updateAvailable ? ' [UPDATE AVAILABLE]' : ''}${t.updateCommandPreview ? ` · ${t.updateCommandPreview}` : ''}`);
       }
     });
 
@@ -683,13 +434,8 @@ export function createCli(): Command {
       const target = (tool ?? 'all').trim().toLowerCase();
       if (target === 'all') {
         const results = await updateAllCliTools({ onlyOutdated: !opts.all });
-        if (results.length === 0) {
-          console.log('All installed coding CLIs are already up to date.');
-          return;
-        }
-        for (const r of results) {
-          console.log(`${r.ok ? '✓' : '✗'} ${r.id}: ${r.message}`);
-        }
+        if (!results.length) return console.log('All installed coding CLIs are already up to date.');
+        for (const r of results) console.log(`${r.ok ? '✓' : '✗'} ${r.id}: ${r.message}`);
         return;
       }
       if (!MANAGED_CLI_IDS.includes(target as ManagedCliId)) {
@@ -705,9 +451,7 @@ export function createCli(): Command {
   return program;
 }
 
-const argv1 = process.argv[1] ? path.resolve(process.argv[1]) : '';
-const isMain = /(?:^|[\\/])cli\.(?:m?js|ts)$/.test(argv1);
-if (isMain) {
+if (/(?:^|[\\/])cli\.(?:m?js|ts)$/.test(process.argv[1] ? path.resolve(process.argv[1]) : '')) {
   createCli().parseAsync(process.argv).catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

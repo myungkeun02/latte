@@ -1,15 +1,5 @@
 /**
  * Outbound Cloud Relay Tunnel Client for `@ax-devstudio/daemon`.
- *
- * Connects outbound over WebSocket (`wss://<relay>/tunnel/connect?machineId=<id>`) with Bearer
- * authentication (`Authorization: Bearer <machineSecret>`), matching `@ax-devstudio/relay-push`'s
- * multiplexed binary/JSON frame protocol:
- *   - Forwards incoming `req_open` / `req_chunk` / `req_end` HTTP requests to the local daemon HTTP
- *     server (`127.0.0.1:<localPort>`), injecting `X-Forwarded-Proto: https` and streaming responses
- *     (including long-lived SSE) back frame-by-frame with immediate cancellation on `stream_cancel`.
- *   - Forwards incoming `ws_open` / `ws_data` / `ws_close` upgrades to the local WebSocket endpoint
- *     (e.g. `/m/v1/app/dev/pty`).
- *   - Sends push notification frames (`push_send` → `push_result`) over the active tunnel.
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -20,12 +10,11 @@ const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
 const LOW_WS_BUFFERED_BYTES = 256 * 1024;
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
-const BINARY_FRAME_KIND = {
-  REQ_CHUNK: 0x01,
-  RES_CHUNK: 0x02,
-  WS_DATA: 0x03,
-} as const;
+const BINARY_FRAME_KIND = { REQ_CHUNK: 0x01, RES_CHUNK: 0x02, WS_DATA: 0x03 } as const;
 const WS_DATA_FLAG_BINARY = 0x01;
+const HOP_BY_HOP_REQ = new Set(['connection', 'upgrade', 'keep-alive', 'transfer-encoding']);
+const HOP_BY_HOP_RES = new Set(['connection', 'keep-alive', 'transfer-encoding']);
+const WS_FORWARD_HEADERS = new Set(['authorization', 'cookie', 'x-app-version', 'x-app-platform']);
 
 export type HeaderMap = Record<string, string | string[]>;
 
@@ -76,68 +65,35 @@ function decodeBinaryChunkFrame(buf: Buffer): DecodedFrame | null {
   const data = buf.subarray(4 + idLen);
   if (kind === BINARY_FRAME_KIND.REQ_CHUNK) return { type: 'req_chunk', streamId, data };
   if (kind === BINARY_FRAME_KIND.RES_CHUNK) return { type: 'res_chunk', streamId, data };
-  if (kind === BINARY_FRAME_KIND.WS_DATA) {
-    return { type: 'ws_data', streamId, data, isBinary: (flags & WS_DATA_FLAG_BINARY) !== 0 };
-  }
+  if (kind === BINARY_FRAME_KIND.WS_DATA) return { type: 'ws_data', streamId, data, isBinary: (flags & WS_DATA_FLAG_BINARY) !== 0 };
   return null;
 }
 
 function decodeFrame(raw: Buffer, isBinary: boolean): DecodedFrame | null {
   if (isBinary) return decodeBinaryChunkFrame(raw);
   let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw.toString('utf8'));
-  } catch {
-    return null;
-  }
+  try { parsed = JSON.parse(raw.toString('utf8')); } catch { return null; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const o = parsed as Record<string, unknown>;
+  const sid = String(o.streamId ?? '');
+  const hdrs = (o.headers && typeof o.headers === 'object' ? o.headers : {}) as HeaderMap;
+
   switch (o.type) {
-    case 'req_open':
-      return {
-        type: 'req_open',
-        streamId: String(o.streamId ?? ''),
-        method: String(o.method ?? 'GET'),
-        path: String(o.path ?? '/'),
-        headers: (o.headers && typeof o.headers === 'object' ? o.headers : {}) as HeaderMap,
-      };
-    case 'req_chunk':
-      return {
-        type: 'req_chunk',
-        streamId: String(o.streamId ?? ''),
-        data: Buffer.from(String(o.data ?? ''), 'base64'),
-      };
-    case 'req_end':
-      return { type: 'req_end', streamId: String(o.streamId ?? '') };
-    case 'stream_cancel':
-      return {
-        type: 'stream_cancel',
-        streamId: String(o.streamId ?? ''),
-        ...(typeof o.reason === 'string' ? { reason: o.reason } : {}),
-      };
-    case 'ws_open':
-      return {
-        type: 'ws_open',
-        streamId: String(o.streamId ?? ''),
-        path: String(o.path ?? '/'),
-        headers: (o.headers && typeof o.headers === 'object' ? o.headers : {}) as HeaderMap,
-        ...(Array.isArray(o.protocols) ? { protocols: o.protocols.filter((x): x is string => typeof x === 'string') } : {}),
-      };
-    case 'ws_data':
-      return {
-        type: 'ws_data',
-        streamId: String(o.streamId ?? ''),
-        data: Buffer.from(String(o.data ?? ''), 'base64'),
-        isBinary: Boolean(o.isBinary),
-      };
-    case 'ws_close':
-      return {
-        type: 'ws_close',
-        streamId: String(o.streamId ?? ''),
-        ...(typeof o.code === 'number' ? { code: o.code } : {}),
-        ...(typeof o.reason === 'string' ? { reason: o.reason } : {}),
-        ...(typeof o.httpStatus === 'number' ? { httpStatus: o.httpStatus } : {}),
-      };
+    case 'req_open': return { type: 'req_open', streamId: sid, method: String(o.method ?? 'GET'), path: String(o.path ?? '/'), headers: hdrs };
+    case 'req_chunk': return { type: 'req_chunk', streamId: sid, data: Buffer.from(String(o.data ?? ''), 'base64') };
+    case 'req_end': return { type: 'req_end', streamId: sid };
+    case 'stream_cancel': return { type: 'stream_cancel', streamId: sid, ...(typeof o.reason === 'string' ? { reason: o.reason } : {}) };
+    case 'ws_open': return {
+      type: 'ws_open', streamId: sid, path: String(o.path ?? '/'), headers: hdrs,
+      ...(Array.isArray(o.protocols) ? { protocols: o.protocols.filter((x): x is string => typeof x === 'string') } : {}),
+    };
+    case 'ws_data': return { type: 'ws_data', streamId: sid, data: Buffer.from(String(o.data ?? ''), 'base64'), isBinary: Boolean(o.isBinary) };
+    case 'ws_close': return {
+      type: 'ws_close', streamId: sid,
+      ...(typeof o.code === 'number' ? { code: o.code } : {}),
+      ...(typeof o.reason === 'string' ? { reason: o.reason } : {}),
+      ...(typeof o.httpStatus === 'number' ? { httpStatus: o.httpStatus } : {}),
+    };
     case 'push_result': {
       const res = o.result as Record<string, unknown> | undefined;
       if (!res) return null;
@@ -155,19 +111,17 @@ function decodeFrame(raw: Buffer, isBinary: boolean): DecodedFrame | null {
       };
     }
     case 'ping':
-      return { type: 'ping', ts: Number(o.ts) || Date.now() };
-    case 'pong':
-      return { type: 'pong', ts: Number(o.ts) || Date.now() };
-    default:
-      return null;
+    case 'pong': return { type: o.type, ts: Number(o.ts) || Date.now() };
+    default: return null;
   }
 }
 
-function rawToBuffer(data: RawData): Buffer {
-  if (Buffer.isBuffer(data)) return data;
-  if (Array.isArray(data)) return Buffer.concat(data);
-  return Buffer.from(data);
-}
+const rawToBuffer = (data: RawData): Buffer =>
+  Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+
+const safeCloseWs = (ws: WebSocket, code: number, reason: string) => {
+  try { ws.close(code, reason); } catch { /* ignore */ }
+};
 
 export function buildRelayWsUrl(relayUrl: string, machineId: string, preferBinary = true): string {
   const normalized = relayUrl.trim().replace(/\/+$/, '');
@@ -196,33 +150,19 @@ export interface RegisterMachineResult {
 }
 
 export async function registerMachine(input: RegisterMachineInput): Promise<RegisterMachineResult> {
-  const fetchFn = input.fetchImpl ?? fetch;
   const base = input.relayUrl.trim().replace(/\/+$/, '');
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (input.registrationToken?.trim()) {
-    headers['X-Registration-Token'] = input.registrationToken.trim();
-  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (input.registrationToken?.trim()) headers['X-Registration-Token'] = input.registrationToken.trim();
   const body: Record<string, string> = {};
   if (input.machineId?.trim()) body.machineId = input.machineId.trim();
   if (input.label?.trim()) body.label = input.label.trim();
 
-  const res = await fetchFn(`${base}/v1/machines/register`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
+  const res = await (input.fetchImpl ?? fetch)(`${base}/v1/machines/register`, { method: 'POST', headers, body: JSON.stringify(body) });
   const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const errCode = typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`;
-    throw new Error(`Relay registration failed (${res.status}): ${errCode}`);
-  }
+  if (!res.ok) throw new Error(`Relay registration failed (${res.status}): ${typeof parsed.error === 'string' ? parsed.error : `http_${res.status}`}`);
   const machineId = typeof parsed.machineId === 'string' ? parsed.machineId.trim() : '';
   const machineSecret = typeof parsed.machineSecret === 'string' ? parsed.machineSecret.trim() : '';
-  if (!machineId || !machineSecret) {
-    throw new Error('Relay registration response missing machineId or machineSecret');
-  }
+  if (!machineId || !machineSecret) throw new Error('Relay registration response missing machineId or machineSecret');
   return {
     machineId,
     machineSecret,
@@ -248,11 +188,6 @@ export interface RelayTunnelClientOptions {
   onLog?: (line: string) => void;
 }
 
-interface HttpStreamEntry {
-  req: http.ClientRequest;
-  cancel: () => void;
-}
-
 export class RelayTunnelClient {
   private ws?: WebSocket;
   private stopped = false;
@@ -267,13 +202,10 @@ export class RelayTunnelClient {
   private readonly preferBinary: boolean;
   private readonly pingIntervalMs: number;
   private readonly pongTimeoutMs: number;
-  private readonly httpStreams = new Map<string, HttpStreamEntry>();
+  private readonly httpStreams = new Map<string, { req: http.ClientRequest; cancel: () => void }>();
   private readonly wsStreams = new Map<string, WebSocket>();
   private readonly pausedResumers = new Set<() => void>();
-  private readonly pushPending = new Map<
-    string,
-    { resolve: (r: RelayPushResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
-  >();
+  private readonly pushPending = new Map<string, { resolve: (r: RelayPushResult) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
   constructor(private readonly opts: RelayTunnelClientOptions) {
     this.localHost = opts.localHost ?? '127.0.0.1';
@@ -282,13 +214,8 @@ export class RelayTunnelClient {
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
   }
 
-  get isConnected(): boolean {
-    return this.connected && Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
-  }
-
-  get authRejected(): boolean {
-    return this.authRejectedCode !== undefined;
-  }
+  get isConnected(): boolean { return this.connected && Boolean(this.ws?.readyState === WebSocket.OPEN); }
+  get authRejected(): boolean { return this.authRejectedCode !== undefined; }
 
   start(): void {
     this.stopped = false;
@@ -300,39 +227,24 @@ export class RelayTunnelClient {
   async stop(): Promise<void> {
     this.stopped = true;
     this.connected = false;
-    this.clearHeartbeat();
-    this.clearDrainTimer();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
+    this.clearTimers();
     this.cleanupStreams('client_stopped');
     const ws = this.ws;
     this.ws = undefined;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       await new Promise<void>((resolve) => {
         ws.once('close', () => resolve());
-        try {
-          ws.close(1000, 'daemon_shutdown');
-        } catch {
-          resolve();
-        }
+        try { ws.close(1000, 'daemon_shutdown'); } catch { resolve(); }
         setTimeout(resolve, 1000).unref?.();
       });
     }
   }
 
-  /** Sends a push payload directly over the active relay tunnel WebSocket. */
   sendPushOverTunnel(payload: Record<string, unknown>, timeoutMs = 15_000): Promise<RelayPushResult> {
-    if (!this.isConnected) {
-      return Promise.reject(new Error('relay_tunnel_disconnected'));
-    }
+    if (!this.isConnected) return Promise.reject(new Error('relay_tunnel_disconnected'));
     const requestId = crypto.randomUUID();
     return new Promise<RelayPushResult>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pushPending.delete(requestId);
-        reject(new Error('relay_push_timeout'));
-      }, timeoutMs);
+      const timer = setTimeout(() => { this.pushPending.delete(requestId); reject(new Error('relay_push_timeout')); }, timeoutMs);
       timer.unref?.();
       this.pushPending.set(requestId, { resolve, reject, timer });
       this.sendJson({ type: 'push_send', requestId, payload });
@@ -341,11 +253,8 @@ export class RelayTunnelClient {
 
   private connect(): void {
     if (this.stopped) return;
-    const url = buildRelayWsUrl(this.opts.relayUrl, this.opts.machineId, this.preferBinary);
-    const ws = new WebSocket(url, {
-      headers: {
-        Authorization: `Bearer ${this.opts.machineSecret}`,
-      },
+    const ws = new WebSocket(buildRelayWsUrl(this.opts.relayUrl, this.opts.machineId, this.preferBinary), {
+      headers: { Authorization: `Bearer ${this.opts.machineSecret}` },
       handshakeTimeout: 15_000,
     });
     this.ws = ws;
@@ -362,38 +271,25 @@ export class RelayTunnelClient {
     ws.on('unexpected-response', (_req, res) => {
       const code = res.statusCode ?? 0;
       res.resume();
-      if (this.ws === ws) {
-        this.ws = undefined;
-        this.clearHeartbeat();
-      }
+      if (this.ws === ws) { this.ws = undefined; this.clearHeartbeat(); }
       this.connected = false;
       this.opts.onStateChange?.(false);
-      if (code === 401 || code === 403) {
-        this.handleAuthRejection(code);
-      } else {
+      if (code === 401 || code === 403) this.handleAuthRejection(code);
+      else {
         this.opts.onLog?.(`[relay] unexpected HTTP response ${code} during tunnel handshake`);
         if (!this.stopped) this.scheduleReconnect();
       }
-      try {
-        ws.terminate();
-      } catch {
-        /* ignore */
-      }
+      try { ws.terminate(); } catch { /* ignore */ }
     });
 
     ws.on('message', (data, isBinary) => {
       this.clearPongWatchdog();
       const frame = decodeFrame(rawToBuffer(data), isBinary);
-      if (!frame) return;
-      this.handleFrame(frame);
+      if (frame) this.handleFrame(frame);
     });
 
     ws.on('close', (code, reasonBuf) => {
-      if (this.ws === ws) {
-        this.ws = undefined;
-        this.clearHeartbeat();
-        this.clearDrainTimer();
-      }
+      if (this.ws === ws) { this.ws = undefined; this.clearHeartbeat(); this.clearDrainTimer(); }
       this.connected = false;
       this.cleanupStreams('tunnel_closed');
       this.opts.onStateChange?.(false);
@@ -404,10 +300,7 @@ export class RelayTunnelClient {
 
     ws.on('error', (err) => {
       const m = /Unexpected server response:\s*(401|403)\b/.exec(err.message);
-      if (m) {
-        this.handleAuthRejection(Number(m[1]));
-        return;
-      }
+      if (m) return this.handleAuthRejection(Number(m[1]));
       this.opts.onLog?.(`[relay] socket error: ${err.message}`);
     });
   }
@@ -416,21 +309,14 @@ export class RelayTunnelClient {
     this.clearHeartbeat();
     if (this.pingIntervalMs <= 0) return;
     this.pingTimer = setInterval(() => {
-      if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
-        this.clearHeartbeat();
-        return;
-      }
+      if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return this.clearHeartbeat();
       this.sendJson({ type: 'ping', ts: Date.now() });
       if (!this.pongTimer && this.pongTimeoutMs > 0) {
         this.pongTimer = setTimeout(() => {
           this.pongTimer = undefined;
           if (this.ws === ws && !this.stopped) {
             this.opts.onLog?.('[relay] pong watchdog timeout; terminating dead tunnel');
-            try {
-              ws.terminate();
-            } catch {
-              /* ignore */
-            }
+            try { ws.terminate(); } catch { /* ignore */ }
           }
         }, this.pongTimeoutMs);
         this.pongTimer.unref?.();
@@ -439,37 +325,18 @@ export class RelayTunnelClient {
     this.pingTimer.unref?.();
   }
 
-  private clearPongWatchdog(): void {
-    if (this.pongTimer) {
-      clearTimeout(this.pongTimer);
-      this.pongTimer = undefined;
-    }
-  }
-
-  private clearHeartbeat(): void {
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = undefined;
-    }
-    this.clearPongWatchdog();
-  }
-
-  private clearDrainTimer(): void {
-    if (this.drainTimer) {
-      clearTimeout(this.drainTimer);
-      this.drainTimer = undefined;
-    }
-    this.pausedResumers.clear();
+  private clearPongWatchdog(): void { if (this.pongTimer) { clearTimeout(this.pongTimer); this.pongTimer = undefined; } }
+  private clearHeartbeat(): void { if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = undefined; } this.clearPongWatchdog(); }
+  private clearDrainTimer(): void { if (this.drainTimer) { clearTimeout(this.drainTimer); this.drainTimer = undefined; } this.pausedResumers.clear(); }
+  private clearTimers(): void {
+    this.clearHeartbeat();
+    this.clearDrainTimer();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }
   }
 
   private pauseUntilDrained(pauseFn: () => void, resumeFn: () => void): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    if (this.ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) return;
-    try {
-      pauseFn();
-    } catch {
-      return;
-    }
+    if (this.ws?.readyState !== WebSocket.OPEN || this.ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) return;
+    try { pauseFn(); } catch { return; }
     this.pausedResumers.add(resumeFn);
     this.scheduleDrainCheck();
   }
@@ -479,15 +346,9 @@ export class RelayTunnelClient {
     this.drainTimer = setTimeout(() => {
       this.drainTimer = undefined;
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.ws.bufferedAmount <= LOW_WS_BUFFERED_BYTES) {
-        const toResume = [...this.pausedResumers];
+        const list = [...this.pausedResumers];
         this.pausedResumers.clear();
-        for (const fn of toResume) {
-          try {
-            fn();
-          } catch {
-            /* ignore */
-          }
-        }
+        for (const fn of list) { try { fn(); } catch { /* ignore */ } }
         return;
       }
       this.scheduleDrainCheck();
@@ -500,156 +361,80 @@ export class RelayTunnelClient {
     this.authRejectedCode = statusCode;
     this.stopped = true;
     this.connected = false;
-    this.clearHeartbeat();
-    this.clearDrainTimer();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-    this.opts.onLog?.(
-      `Relay rejected machine credentials (${statusCode}). Run 'ax-devstudio relay register --relay ${this.opts.relayUrl}' to register this machine.`,
-    );
+    this.clearTimers();
+    this.opts.onLog?.(`Relay rejected machine credentials (${statusCode}). Run 'ax-devstudio relay register --relay ${this.opts.relayUrl}' to register this machine.`);
     this.opts.onAuthError?.(statusCode);
   }
 
   private scheduleReconnect(): void {
     if (this.stopped || this.reconnectTimer) return;
-    const base = this.opts.reconnectBaseMs ?? 1000;
-    const max = this.opts.reconnectMaxMs ?? 30_000;
-    const exp = Math.min(max, base * 2 ** Math.min(this.reconnectAttempt, 6));
+    const exp = Math.min(this.opts.reconnectMaxMs ?? 30_000, (this.opts.reconnectBaseMs ?? 1000) * 2 ** Math.min(this.reconnectAttempt++, 6));
     const jitter = Math.round(exp * (0.8 + Math.random() * 0.4));
-    this.reconnectAttempt += 1;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      this.connect();
-    }, jitter);
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connect(); }, jitter);
     this.reconnectTimer.unref?.();
   }
 
   private sendJson(frame: Record<string, unknown>): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    try {
-      this.ws.send(JSON.stringify(frame));
-    } catch {
-      /* close event handles cleanup */
-    }
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    try { this.ws.send(JSON.stringify(frame)); } catch { /* close event cleans up */ }
   }
 
-  private sendResChunk(streamId: string, chunk: Buffer): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-    for (let offset = 0; offset < chunk.length; offset += CHUNK_SIZE_BYTES) {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-      const slice = chunk.subarray(offset, Math.min(chunk.length, offset + CHUNK_SIZE_BYTES));
-      try {
-        if (this.preferBinary) {
-          this.ws.send(encodeBinaryChunkFrame(BINARY_FRAME_KIND.RES_CHUNK, streamId, slice), { binary: true });
-        } else {
-          this.sendJson({ type: 'res_chunk', streamId, data: slice.toString('base64') });
-        }
-      } catch {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private sendWsData(streamId: string, data: Buffer, isBinary: boolean): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+  private sendDataFrame(kind: number, jsonType: 'res_chunk' | 'ws_data', streamId: string, data: Buffer, flags = 0, extra?: Record<string, unknown>): boolean {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
     try {
-      if (this.preferBinary) {
-        this.ws.send(
-          encodeBinaryChunkFrame(BINARY_FRAME_KIND.WS_DATA, streamId, data, isBinary ? WS_DATA_FLAG_BINARY : 0),
-          { binary: true },
-        );
-      } else {
-        this.sendJson({ type: 'ws_data', streamId, data: data.toString('base64'), isBinary });
-      }
+      if (this.preferBinary) this.ws.send(encodeBinaryChunkFrame(kind, streamId, data, flags), { binary: true });
+      else this.sendJson({ type: jsonType, streamId, data: data.toString('base64'), ...extra });
       return true;
     } catch {
       return false;
     }
   }
 
+  private sendResChunk(streamId: string, chunk: Buffer): boolean {
+    for (let offset = 0; offset < chunk.length; offset += CHUNK_SIZE_BYTES) {
+      const slice = chunk.subarray(offset, Math.min(chunk.length, offset + CHUNK_SIZE_BYTES));
+      if (!this.sendDataFrame(BINARY_FRAME_KIND.RES_CHUNK, 'res_chunk', streamId, slice)) return false;
+    }
+    return this.ws?.readyState === WebSocket.OPEN;
+  }
+
   private handleFrame(frame: DecodedFrame): void {
     switch (frame.type) {
-      case 'ping':
-        this.sendJson({ type: 'pong', ts: frame.ts });
-        return;
-      case 'pong':
-        this.clearPongWatchdog();
-        return;
-      case 'req_open':
-        this.openLocalHttp(frame);
-        return;
-      case 'req_chunk': {
-        const entry = this.httpStreams.get(frame.streamId);
-        if (entry && !entry.req.destroyed) entry.req.write(frame.data);
-        return;
-      }
-      case 'req_end': {
-        const entry = this.httpStreams.get(frame.streamId);
-        if (entry && !entry.req.destroyed) entry.req.end();
-        return;
-      }
+      case 'ping': this.sendJson({ type: 'pong', ts: frame.ts }); return;
+      case 'pong': this.clearPongWatchdog(); return;
+      case 'req_open': this.openLocalHttp(frame); return;
+      case 'req_chunk': { const e = this.httpStreams.get(frame.streamId); if (e && !e.req.destroyed) e.req.write(frame.data); return; }
+      case 'req_end': { const e = this.httpStreams.get(frame.streamId); if (e && !e.req.destroyed) e.req.end(); return; }
       case 'stream_cancel': {
-        const entry = this.httpStreams.get(frame.streamId);
-        if (entry) {
-          this.httpStreams.delete(frame.streamId);
-          entry.cancel();
-        }
+        const e = this.httpStreams.get(frame.streamId);
+        if (e) { this.httpStreams.delete(frame.streamId); e.cancel(); }
         const ws = this.wsStreams.get(frame.streamId);
-        if (ws) {
-          this.wsStreams.delete(frame.streamId);
-          try {
-            ws.close(1000, frame.reason ?? 'cancelled');
-          } catch {
-            /* ignore */
-          }
-        }
+        if (ws) { this.wsStreams.delete(frame.streamId); safeCloseWs(ws, 1000, frame.reason ?? 'cancelled'); }
         return;
       }
-      case 'ws_open':
-        this.openLocalWs(frame);
-        return;
+      case 'ws_open': this.openLocalWs(frame); return;
       case 'ws_data': {
         const localWs = this.wsStreams.get(frame.streamId);
-        if (localWs && localWs.readyState === WebSocket.OPEN) {
-          localWs.send(frame.data, { binary: frame.isBinary });
-        }
+        if (localWs?.readyState === WebSocket.OPEN) localWs.send(frame.data, { binary: frame.isBinary });
         return;
       }
       case 'ws_close': {
         const localWs = this.wsStreams.get(frame.streamId);
-        if (localWs) {
-          this.wsStreams.delete(frame.streamId);
-          try {
-            localWs.close(frame.code ?? 1000, frame.reason ?? '');
-          } catch {
-            /* ignore */
-          }
-        }
+        if (localWs) { this.wsStreams.delete(frame.streamId); safeCloseWs(localWs, frame.code ?? 1000, frame.reason ?? ''); }
         return;
       }
       case 'push_result': {
         const pending = this.pushPending.get(frame.requestId);
-        if (pending) {
-          clearTimeout(pending.timer);
-          this.pushPending.delete(frame.requestId);
-          pending.resolve(frame.result);
-        }
+        if (pending) { clearTimeout(pending.timer); this.pushPending.delete(frame.requestId); pending.resolve(frame.result); }
         return;
       }
-      default:
-        return;
     }
   }
 
   private openLocalHttp(frame: Extract<DecodedFrame, { type: 'req_open' }>): void {
     const headers: http.OutgoingHttpHeaders = {};
     for (const [k, v] of Object.entries(frame.headers)) {
-      const low = k.toLowerCase();
-      if (low === 'connection' || low === 'upgrade' || low === 'keep-alive' || low === 'transfer-encoding') continue;
-      headers[k] = v;
+      if (!HOP_BY_HOP_REQ.has(k.toLowerCase())) headers[k] = v;
     }
     headers['x-forwarded-proto'] = 'https';
     headers['host'] = `${this.localHost}:${this.opts.localPort}`;
@@ -659,41 +444,21 @@ export class RelayTunnelClient {
     let activeRes: http.IncomingMessage | undefined;
 
     const localReq = http.request(
-      {
-        hostname: this.localHost,
-        port: this.opts.localPort,
-        method: frame.method,
-        path: frame.path.startsWith('/') ? frame.path : `/${frame.path}`,
-        headers,
-      },
+      { hostname: this.localHost, port: this.opts.localPort, method: frame.method, path: frame.path.startsWith('/') ? frame.path : `/${frame.path}`, headers },
       (localRes) => {
         activeRes = localRes;
-        if (cancelled) {
-          localRes.destroy();
-          return;
-        }
+        if (cancelled) { localRes.destroy(); return; }
         const resHeaders: HeaderMap = {};
         for (const [k, v] of Object.entries(localRes.headers)) {
-          if (v === undefined) continue;
-          const low = k.toLowerCase();
-          if (low === 'connection' || low === 'keep-alive' || low === 'transfer-encoding') continue;
-          resHeaders[k] = v;
+          if (v !== undefined && !HOP_BY_HOP_RES.has(k.toLowerCase())) resHeaders[k] = v;
         }
         headSent = true;
-        this.sendJson({
-          type: 'res_head',
-          streamId: frame.streamId,
-          status: localRes.statusCode ?? 200,
-          headers: resHeaders,
-        });
+        this.sendJson({ type: 'res_head', streamId: frame.streamId, status: localRes.statusCode ?? 200, headers: resHeaders });
 
-        const resumeRes = () => {
-          if (!cancelled && !localRes.destroyed) localRes.resume();
-        };
+        const resumeRes = () => { if (!cancelled && !localRes.destroyed) localRes.resume(); };
         localRes.on('data', (chunk: Buffer) => {
           if (cancelled) return;
-          const ok = this.sendResChunk(frame.streamId, chunk);
-          if (!ok) {
+          if (!this.sendResChunk(frame.streamId, chunk)) {
             cancelled = true;
             this.httpStreams.delete(frame.streamId);
             localRes.destroy();
@@ -701,35 +466,21 @@ export class RelayTunnelClient {
           }
           this.pauseUntilDrained(() => localRes.pause(), resumeRes);
         });
-        localRes.on('end', () => {
+        const finish = (err?: boolean) => {
           this.pausedResumers.delete(resumeRes);
           this.httpStreams.delete(frame.streamId);
-          if (cancelled) return;
-          this.sendJson({ type: 'res_end', streamId: frame.streamId });
-        });
-        localRes.on('error', () => {
-          this.pausedResumers.delete(resumeRes);
-          this.httpStreams.delete(frame.streamId);
-          if (cancelled) return;
-          this.sendJson({ type: 'stream_cancel', streamId: frame.streamId, reason: 'local_response_error' });
-        });
+          if (!cancelled) this.sendJson(err ? { type: 'stream_cancel', streamId: frame.streamId, reason: 'local_response_error' } : { type: 'res_end', streamId: frame.streamId });
+        };
+        localRes.on('end', () => finish(false)).on('error', () => finish(true));
       },
     );
 
     localReq.on('error', () => {
       this.httpStreams.delete(frame.streamId);
       if (cancelled) return;
-      if (headSent) {
-        this.sendJson({ type: 'stream_cancel', streamId: frame.streamId, reason: 'local_request_error' });
-        return;
-      }
+      if (headSent) return this.sendJson({ type: 'stream_cancel', streamId: frame.streamId, reason: 'local_request_error' });
       headSent = true;
-      this.sendJson({
-        type: 'res_head',
-        streamId: frame.streamId,
-        status: 502,
-        headers: { 'content-type': 'application/json; charset=utf-8' },
-      });
+      this.sendJson({ type: 'res_head', streamId: frame.streamId, status: 502, headers: { 'content-type': 'application/json; charset=utf-8' } });
       this.sendResChunk(frame.streamId, Buffer.from(JSON.stringify({ ok: false, error: 'local_daemon_unreachable' })));
       this.sendJson({ type: 'res_end', streamId: frame.streamId });
     });
@@ -738,33 +489,20 @@ export class RelayTunnelClient {
       req: localReq,
       cancel: () => {
         cancelled = true;
-        try {
-          activeRes?.destroy();
-        } catch {
-          /* ignore */
-        }
-        try {
-          localReq.destroy();
-        } catch {
-          /* ignore */
-        }
+        try { activeRes?.destroy(); } catch { /* ignore */ }
+        try { localReq.destroy(); } catch { /* ignore */ }
       },
     });
   }
 
   private openLocalWs(frame: Extract<DecodedFrame, { type: 'ws_open' }>): void {
     const targetPath = frame.path.startsWith('/') ? frame.path : `/${frame.path}`;
-    const targetUrl = `ws://${this.localHost}:${this.opts.localPort}${targetPath}`;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { 'x-forwarded-proto': 'https' };
     for (const [k, v] of Object.entries(frame.headers)) {
-      const low = k.toLowerCase();
-      if (low === 'authorization' || low === 'cookie' || low === 'x-app-version' || low === 'x-app-platform') {
-        headers[k] = Array.isArray(v) ? v.join('; ') : v;
-      }
+      if (WS_FORWARD_HEADERS.has(k.toLowerCase())) headers[k] = Array.isArray(v) ? v.join('; ') : v;
     }
-    headers['x-forwarded-proto'] = 'https';
 
-    const localWs = new WebSocket(targetUrl, frame.protocols, { headers, handshakeTimeout: 10_000 });
+    const localWs = new WebSocket(`ws://${this.localHost}:${this.opts.localPort}${targetPath}`, frame.protocols, { headers, handshakeTimeout: 10_000 });
     this.wsStreams.set(frame.streamId, localWs);
 
     let closed = false;
@@ -772,86 +510,38 @@ export class RelayTunnelClient {
       if (closed) return;
       closed = true;
       this.wsStreams.delete(frame.streamId);
-      this.sendJson({
-        type: 'ws_close',
-        streamId: frame.streamId,
-        ...payload,
-      });
+      this.sendJson({ type: 'ws_close', streamId: frame.streamId, ...payload });
     };
 
     localWs.on('unexpected-response', (_req, res) => {
       res.resume();
       const code = res.statusCode ?? 502;
-      emitWsClose({
-        code: 1008,
-        reason: code === 401 ? 'unauthorized' : code === 403 ? 'forbidden' : `http_${code}`,
-        httpStatus: code,
-      });
-      try {
-        localWs.terminate();
-      } catch {
-        /* ignore */
-      }
+      emitWsClose({ code: 1008, reason: code === 401 ? 'unauthorized' : code === 403 ? 'forbidden' : `http_${code}`, httpStatus: code });
+      try { localWs.terminate(); } catch { /* ignore */ }
     });
-
     localWs.on('open', () => {
-      if (closed) return;
-      this.sendJson({
-        type: 'ws_opened',
-        streamId: frame.streamId,
-        ...(localWs.protocol ? { protocol: localWs.protocol } : {}),
-      });
+      if (!closed) this.sendJson({ type: 'ws_opened', streamId: frame.streamId, ...(localWs.protocol ? { protocol: localWs.protocol } : {}) });
     });
 
-    const rawSock = () =>
-      (localWs as unknown as { _socket?: { pause?: () => void; resume?: () => void } })._socket;
-    const resumeLocalWs = () => {
-      if (!closed) rawSock()?.resume?.();
-    };
+    const rawSock = () => (localWs as unknown as { _socket?: { pause?: () => void; resume?: () => void } })._socket;
+    const resumeLocalWs = () => { if (!closed) rawSock()?.resume?.(); };
     localWs.on('message', (data, isBinary) => {
       if (closed) return;
-      const ok = this.sendWsData(frame.streamId, rawToBuffer(data), isBinary);
-      if (!ok) {
-        emitWsClose({ code: 1011, reason: 'tunnel_write_failed' });
-        return;
+      if (!this.sendDataFrame(BINARY_FRAME_KIND.WS_DATA, 'ws_data', frame.streamId, rawToBuffer(data), isBinary ? WS_DATA_FLAG_BINARY : 0, { isBinary })) {
+        return emitWsClose({ code: 1011, reason: 'tunnel_write_failed' });
       }
       this.pauseUntilDrained(() => rawSock()?.pause?.(), resumeLocalWs);
     });
-
-    localWs.on('close', (code, reasonBuf) => {
-      this.pausedResumers.delete(resumeLocalWs);
-      emitWsClose({
-        code,
-        reason: reasonBuf?.toString('utf8') || '',
-      });
-    });
-
-    localWs.on('error', (err) => {
-      this.pausedResumers.delete(resumeLocalWs);
-      emitWsClose({
-        code: 1011,
-        reason: err.message.slice(0, 120),
-      });
-    });
+    localWs.on('close', (code, reasonBuf) => { this.pausedResumers.delete(resumeLocalWs); emitWsClose({ code, reason: reasonBuf?.toString('utf8') || '' }); });
+    localWs.on('error', (err) => { this.pausedResumers.delete(resumeLocalWs); emitWsClose({ code: 1011, reason: err.message.slice(0, 120) }); });
   }
 
   private cleanupStreams(reason: string): void {
-    for (const entry of this.httpStreams.values()) {
-      entry.cancel();
-    }
+    for (const entry of this.httpStreams.values()) entry.cancel();
     this.httpStreams.clear();
-    for (const ws of this.wsStreams.values()) {
-      try {
-        ws.close(1001, reason);
-      } catch {
-        /* ignore */
-      }
-    }
+    for (const ws of this.wsStreams.values()) safeCloseWs(ws, 1001, reason);
     this.wsStreams.clear();
-    for (const [, pending] of this.pushPending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
-    }
+    for (const pending of this.pushPending.values()) { clearTimeout(pending.timer); pending.reject(new Error(reason)); }
     this.pushPending.clear();
   }
 }

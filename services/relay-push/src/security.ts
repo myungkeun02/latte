@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import type { HeaderMap } from './protocol.js';
 
 export interface RateLimitResult {
@@ -11,28 +12,22 @@ export interface RateLimitResult {
 
 export const DEFAULT_LIMITER_MAX_KEYS = 50_000;
 
-interface TokenBucketEntry {
-  tokens: number;
-  lastRefillMs: number;
+function evictOldestIfFull<K, V>(map: Map<K, V>, maxKeys: number): void {
+  if (map.size >= maxKeys) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
 }
 
-/**
- * O(1) fixed-memory token-bucket rate limiter keyed by client IP or machineId,
- * bounded to `maxKeys` (default 50,000) to prevent unbounded memory growth under DDoS.
- */
+/** O(1) bounded token-bucket rate limiter keyed by IP or machineId. */
 export class SlidingWindowLimiter {
-  private readonly buckets = new Map<string, TokenBucketEntry>();
+  private readonly buckets = new Map<string, { tokens: number; lastRefillMs: number }>();
   private readonly maxRequests: number;
   private readonly windowMs: number;
   private readonly now: () => number;
   private readonly maxKeys: number;
 
-  constructor(
-    maxRequests: number,
-    windowMs: number,
-    now: () => number = () => Date.now(),
-    maxKeys: number = DEFAULT_LIMITER_MAX_KEYS,
-  ) {
+  constructor(maxRequests: number, windowMs: number, now = () => Date.now(), maxKeys = DEFAULT_LIMITER_MAX_KEYS) {
     this.maxRequests = Math.max(1, maxRequests);
     this.windowMs = Math.max(1, windowMs);
     this.now = now;
@@ -41,45 +36,28 @@ export class SlidingWindowLimiter {
 
   consume(key: string): RateLimitResult {
     const t = this.now();
-    const refillRatePerMs = this.maxRequests / this.windowMs;
+    const ratePerMs = this.maxRequests / this.windowMs;
     let entry = this.buckets.get(key);
 
     if (entry) {
       const elapsed = Math.max(0, t - entry.lastRefillMs);
       if (elapsed > 0) {
-        entry.tokens = Math.min(this.maxRequests, entry.tokens + elapsed * refillRatePerMs);
+        entry.tokens = Math.min(this.maxRequests, entry.tokens + elapsed * ratePerMs);
         entry.lastRefillMs = t;
       }
-      // Refresh LRU insertion order in O(1)
       this.buckets.delete(key);
-      this.buckets.set(key, entry);
     } else {
-      if (this.buckets.size >= this.maxKeys) {
-        const oldestKey = this.buckets.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.buckets.delete(oldestKey);
-        }
-      }
+      evictOldestIfFull(this.buckets, this.maxKeys);
       entry = { tokens: this.maxRequests, lastRefillMs: t };
-      this.buckets.set(key, entry);
     }
+    this.buckets.set(key, entry);
 
     if (entry.tokens < 1) {
-      const deficit = 1 - entry.tokens;
-      const retryAfterMs = Math.max(1_000, Math.ceil(deficit / refillRatePerMs));
-      return {
-        allowed: false,
-        remaining: 0,
-        retryAfterSec: Math.ceil(retryAfterMs / 1_000),
-      };
+      const retryAfterMs = Math.max(1_000, Math.ceil((1 - entry.tokens) / ratePerMs));
+      return { allowed: false, remaining: 0, retryAfterSec: Math.ceil(retryAfterMs / 1_000) };
     }
-
     entry.tokens -= 1;
-    return {
-      allowed: true,
-      remaining: Math.max(0, Math.floor(entry.tokens)),
-      retryAfterSec: 0,
-    };
+    return { allowed: true, remaining: Math.max(0, Math.floor(entry.tokens)), retryAfterSec: 0 };
   }
 
   size(): number {
@@ -89,9 +67,7 @@ export class SlidingWindowLimiter {
   prune(): void {
     const t = this.now();
     for (const [key, entry] of this.buckets) {
-      if (t - entry.lastRefillMs >= this.windowMs) {
-        this.buckets.delete(key);
-      }
+      if (t - entry.lastRefillMs >= this.windowMs) this.buckets.delete(key);
     }
   }
 }
@@ -101,85 +77,51 @@ export interface PairingLockoutState {
   retryAfterSec: number;
 }
 
-interface PairingFailureEntry {
-  consecutiveFailures: number;
-  lockedUntilMs: number;
-  lastAttemptMs: number;
-}
-
 export interface PairingGuardOptions {
-  /** Max requests per IP in the sliding window (default: 20). */
   maxRequestsPerWindow?: number;
-  /** Sliding window length in ms (default: 10 minutes). */
   windowMs?: number;
-  /** Consecutive 401/403 responses before 423 lockout (default: 10). */
   lockoutThreshold?: number;
-  /** Lockout duration in ms (default: 15 minutes). */
   lockoutDurationMs?: number;
   now?: () => number;
 }
 
 export class PairingGuard {
   private readonly limiter: SlidingWindowLimiter;
-  private readonly failures = new Map<string, PairingFailureEntry>();
+  private readonly failures = new Map<string, { consecutiveFailures: number; lockedUntilMs: number; lastAttemptMs: number }>();
   private readonly lockoutThreshold: number;
   private readonly lockoutDurationMs: number;
   private readonly now: () => number;
 
   constructor(options: PairingGuardOptions = {}) {
     this.now = options.now ?? (() => Date.now());
-    this.limiter = new SlidingWindowLimiter(
-      options.maxRequestsPerWindow ?? 20,
-      options.windowMs ?? 10 * 60_000,
-      this.now,
-    );
+    this.limiter = new SlidingWindowLimiter(options.maxRequestsPerWindow ?? 20, options.windowMs ?? 10 * 60_000, this.now);
     this.lockoutThreshold = options.lockoutThreshold ?? 10;
     this.lockoutDurationMs = options.lockoutDurationMs ?? 15 * 60_000;
   }
 
-  checkBeforeRequest(ip: string): { status: 'ok' } | { status: 'locked'; retryAfterSec: number } | { status: 'rate_limited'; retryAfterSec: number } {
+  checkBeforeRequest(ip: string):
+    | { status: 'ok' }
+    | { status: 'locked'; retryAfterSec: number }
+    | { status: 'rate_limited'; retryAfterSec: number } {
     const t = this.now();
     const entry = this.failures.get(ip);
     if (entry && entry.lockedUntilMs > t) {
-      return {
-        status: 'locked',
-        retryAfterSec: Math.ceil((entry.lockedUntilMs - t) / 1_000),
-      };
+      return { status: 'locked', retryAfterSec: Math.ceil((entry.lockedUntilMs - t) / 1_000) };
     }
-
     const rate = this.limiter.consume(ip);
-    if (!rate.allowed) {
-      return {
-        status: 'rate_limited',
-        retryAfterSec: rate.retryAfterSec,
-      };
-    }
-    return { status: 'ok' };
+    return rate.allowed ? { status: 'ok' } : { status: 'rate_limited', retryAfterSec: rate.retryAfterSec };
   }
 
   recordOutcome(ip: string, httpStatus: number): void {
     const t = this.now();
     if (httpStatus === 401 || httpStatus === 403) {
       const existing = this.failures.get(ip);
-      const consecutiveFailures = (existing && existing.lockedUntilMs <= t ? existing.consecutiveFailures : 0) + 1;
-      const lockedUntilMs =
-        consecutiveFailures >= this.lockoutThreshold ? t + this.lockoutDurationMs : 0;
-      if (!existing && this.failures.size >= DEFAULT_LIMITER_MAX_KEYS) {
-        const oldestKey = this.failures.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.failures.delete(oldestKey);
-        }
-      }
+      const count = (existing && existing.lockedUntilMs <= t ? existing.consecutiveFailures : 0) + 1;
+      const lockedUntilMs = count >= this.lockoutThreshold ? t + this.lockoutDurationMs : 0;
+      if (!existing) evictOldestIfFull(this.failures, DEFAULT_LIMITER_MAX_KEYS);
       this.failures.delete(ip);
-      this.failures.set(ip, {
-        consecutiveFailures: lockedUntilMs > 0 ? 0 : consecutiveFailures,
-        lockedUntilMs,
-        lastAttemptMs: t,
-      });
-      return;
-    }
-
-    if (httpStatus >= 200 && httpStatus < 300) {
+      this.failures.set(ip, { consecutiveFailures: lockedUntilMs > 0 ? 0 : count, lockedUntilMs, lastAttemptMs: t });
+    } else if (httpStatus >= 200 && httpStatus < 300) {
       this.failures.delete(ip);
     }
   }
@@ -189,9 +131,7 @@ export class PairingGuard {
     const t = this.now();
     const staleCutoff = t - Math.max(this.lockoutDurationMs * 2, 30 * 60_000);
     for (const [ip, entry] of this.failures) {
-      if (entry.lockedUntilMs <= t && entry.lastAttemptMs < staleCutoff) {
-        this.failures.delete(ip);
-      }
+      if (entry.lockedUntilMs <= t && entry.lastAttemptMs < staleCutoff) this.failures.delete(ip);
     }
   }
 }
@@ -223,153 +163,45 @@ export class RelaySecurityGuards {
       options.registrationWindowMs ?? 60 * 60_000,
       now,
     );
-    this.wsUpgrade = new SlidingWindowLimiter(
-      options.wsUpgradeMaxRequestsPerMinute ?? 60,
-      60_000,
-      now,
-    );
+    this.wsUpgrade = new SlidingWindowLimiter(options.wsUpgradeMaxRequestsPerMinute ?? 60, 60_000, now);
   }
 
   prune(): void {
-    this.pairing.prune();
-    this.perIp.prune();
-    this.perMachine.prune();
-    this.registration.prune();
-    this.wsUpgrade.prune();
+    for (const guard of [this.pairing, this.perIp, this.perMachine, this.registration, this.wsUpgrade]) guard.prune();
   }
 }
 
-/**
- * Constant-time string comparison using SHA-256 digests so neither content nor length leaks timing.
- */
+/** Constant-time string comparison via SHA-256 digests so neither content nor length leaks timing. */
 export function constantTimeStringEqual(a: string | undefined, b: string | undefined): boolean {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0 || b.length === 0) {
-    return false;
-  }
-  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
-  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
-  return crypto.timingSafeEqual(digestA, digestB);
+  if (!a || !b) return false;
+  const hash = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest();
+  return crypto.timingSafeEqual(hash(a), hash(b));
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
-/**
- * Copies headers while removing hop-by-hop headers (including any named in Connection).
- * Preserves Authorization, Cookie, Origin, Set-Cookie, Last-Event-ID, X-App-Version, X-App-Platform.
- */
 export function filterForwardHeaders(
   headers: http.IncomingHttpHeaders | HeaderMap,
   options: { preserveUpgrade?: boolean } = {},
 ): HeaderMap {
-  const extraHopByHop = new Set<string>();
-  const conn = headers['connection'];
-  if (typeof conn === 'string') {
-    for (const token of conn.split(',')) {
-      const cleaned = token.trim().toLowerCase();
-      if (cleaned) extraHopByHop.add(cleaned);
-    }
-  }
+  const extraHopByHop = new Set(
+    typeof headers['connection'] === 'string'
+      ? headers['connection'].split(',').map((t) => t.trim().toLowerCase()).filter(Boolean)
+      : [],
+  );
 
   const out: HeaderMap = {};
   for (const [rawKey, rawVal] of Object.entries(headers)) {
     if (rawVal === undefined) continue;
     const key = rawKey.toLowerCase();
-    if (!options.preserveUpgrade && (HOP_BY_HOP_HEADERS.has(key) || extraHopByHop.has(key))) {
-      continue;
-    }
-    if (options.preserveUpgrade && HOP_BY_HOP_HEADERS.has(key) && key !== 'upgrade' && key !== 'connection') {
-      continue;
-    }
-    if (Array.isArray(rawVal)) {
-      out[key] = rawVal.map(String);
-    } else {
-      out[key] = String(rawVal);
-    }
+    if (!options.preserveUpgrade && (HOP_BY_HOP_HEADERS.has(key) || extraHopByHop.has(key))) continue;
+    if (options.preserveUpgrade && HOP_BY_HOP_HEADERS.has(key) && key !== 'upgrade' && key !== 'connection') continue;
+    out[key] = Array.isArray(rawVal) ? rawVal.map(String) : String(rawVal);
   }
   return out;
-}
-
-interface ParsedIp {
-  family: 4 | 6;
-  value: bigint;
-  isIpv4Mapped?: boolean;
-}
-
-function parseIpv4ToBigInt(ip: string): bigint | null {
-  if (!net.isIPv4(ip)) return null;
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  let value = 0n;
-  for (const part of parts) {
-    const octet = Number.parseInt(part, 10);
-    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null;
-    value = (value << 8n) | BigInt(octet);
-  }
-  return value;
-}
-
-function formatIpv4FromBigInt(value: bigint): string {
-  return [
-    Number((value >> 24n) & 0xffn),
-    Number((value >> 16n) & 0xffn),
-    Number((value >> 8n) & 0xffn),
-    Number(value & 0xffn),
-  ].join('.');
-}
-
-function parseIpv6ToBigInt(ip: string): bigint | null {
-  if (!net.isIPv6(ip)) return null;
-  const doubleColonParts = ip.split('::');
-  if (doubleColonParts.length > 2) return null;
-
-  const parseGroups = (segment: string): number[] | null => {
-    if (!segment) return [];
-    const tokens = segment.split(':');
-    const groups: number[] = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (token.includes('.')) {
-        // Embedded IPv4 must be the final token
-        if (i !== tokens.length - 1) return null;
-        const v4 = parseIpv4ToBigInt(token);
-        if (v4 === null) return null;
-        groups.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn));
-      } else {
-        if (!/^[0-9a-fA-F]{1,4}$/.test(token)) return null;
-        groups.push(Number.parseInt(token, 16));
-      }
-    }
-    return groups;
-  };
-
-  let allGroups: number[];
-  if (doubleColonParts.length === 2) {
-    const left = parseGroups(doubleColonParts[0]!);
-    const right = parseGroups(doubleColonParts[1]!);
-    if (!left || !right) return null;
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    allGroups = [...left, ...new Array<number>(missing).fill(0), ...right];
-  } else {
-    const parsed = parseGroups(doubleColonParts[0]!);
-    if (!parsed || parsed.length !== 8) return null;
-    allGroups = parsed;
-  }
-
-  let value = 0n;
-  for (const group of allGroups) {
-    value = (value << 16n) | BigInt(group);
-  }
-  return value;
 }
 
 function cleanIpToken(raw: string): string {
@@ -377,139 +209,79 @@ function cleanIpToken(raw: string): string {
   if (!token) return '';
   if (token.startsWith('[')) {
     const closeIdx = token.indexOf(']');
-    if (closeIdx !== -1) {
-      token = token.slice(1, closeIdx);
-    }
+    if (closeIdx !== -1) token = token.slice(1, closeIdx);
   }
   const zoneIdx = token.indexOf('%');
-  if (zoneIdx !== -1) {
-    token = token.slice(0, zoneIdx);
-  }
-  // Strip optional :port on IPv4 tokens (e.g. "203.0.113.5:54321")
-  const firstColon = token.indexOf(':');
-  if (firstColon !== -1 && token.indexOf(':', firstColon + 1) === -1) {
-    const maybeV4 = token.slice(0, firstColon);
-    if (net.isIPv4(maybeV4)) {
-      token = maybeV4;
-    }
+  if (zoneIdx !== -1) token = token.slice(0, zoneIdx);
+  const colonIdx = token.indexOf(':');
+  if (colonIdx !== -1 && token.indexOf(':', colonIdx + 1) === -1) {
+    const maybeV4 = token.slice(0, colonIdx);
+    if (net.isIPv4(maybeV4)) token = maybeV4;
   }
   return token.toLowerCase();
 }
 
-function parseRawIp(raw: string): ParsedIp | null {
-  const cleaned = cleanIpToken(raw);
-  if (!cleaned) return null;
-  if (net.isIPv4(cleaned)) {
-    const v4 = parseIpv4ToBigInt(cleaned);
-    return v4 === null ? null : { family: 4, value: v4 };
-  }
-  if (net.isIPv6(cleaned)) {
-    const v6 = parseIpv6ToBigInt(cleaned);
-    if (v6 === null) return null;
-    const isIpv4Mapped = (v6 >> 32n) === 0xffffn;
-    return { family: 6, value: v6, isIpv4Mapped };
-  }
-  return null;
-}
-
-function toCanonicalParsedIp(raw: string): { family: 4 | 6; value: bigint } | null {
-  const parsed = parseRawIp(raw);
-  if (!parsed) return null;
-  if (parsed.family === 6 && parsed.isIpv4Mapped) {
-    return { family: 4, value: parsed.value & 0xffffffffn };
-  }
-  return { family: parsed.family, value: parsed.value };
-}
-
-/**
- * Normalizes an IP string (unwrapping brackets/zones and converting IPv4-mapped IPv6
- * `::ffff:x.x.x.x` to dotted IPv4). Returns empty string for invalid IPs.
- */
 export function normalizeIp(raw: string | undefined): string {
   if (!raw) return '';
   const cleaned = cleanIpToken(raw);
-  const parsed = parseRawIp(cleaned);
-  if (!parsed) return '';
-  if (parsed.family === 4) {
-    return formatIpv4FromBigInt(parsed.value);
-  }
-  if (parsed.isIpv4Mapped) {
-    return formatIpv4FromBigInt(parsed.value & 0xffffffffn);
+  if (net.isIPv4(cleaned)) return cleaned;
+  if (!net.isIPv6(cleaned)) return '';
+  try {
+    const m = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(new URL(`http://[${cleaned}]`).hostname);
+    if (m) {
+      const hi = Number.parseInt(m[1]!, 16);
+      const lo = Number.parseInt(m[2]!, 16);
+      return `${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`;
+    }
+  } catch {
+    return '';
   }
   return cleaned;
 }
 
-function matchesIpOrCidr(target: { family: 4 | 6; value: bigint }, entry: string): boolean {
-  const trimmed = entry.trim();
-  if (!trimmed) return false;
-  const slashIdx = trimmed.indexOf('/');
-  const hasPrefix = slashIdx !== -1;
-  const rawAddr = hasPrefix ? trimmed.slice(0, slashIdx) : trimmed;
-  const rawPrefix = hasPrefix ? trimmed.slice(slashIdx + 1).trim() : undefined;
+const proxyBlockListCache = new WeakMap<readonly string[], net.BlockList>();
 
-  const parsedEntry = parseRawIp(rawAddr);
-  if (!parsedEntry) return false;
+function getProxyBlockList(trustedProxies: readonly string[]): net.BlockList {
+  let list = proxyBlockListCache.get(trustedProxies);
+  if (list) return list;
 
-  let entryFamily: 4 | 6 = parsedEntry.family;
-  let entryValue = parsedEntry.value;
-  let prefixLen: number;
-
-  if (hasPrefix) {
-    if (!rawPrefix || !/^\d+$/.test(rawPrefix)) return false;
-    prefixLen = Number.parseInt(rawPrefix, 10);
-    const maxRawBits = parsedEntry.family === 4 ? 32 : 128;
-    if (prefixLen < 0 || prefixLen > maxRawBits) return false;
-    if (parsedEntry.family === 6 && parsedEntry.isIpv4Mapped && prefixLen >= 96) {
-      entryFamily = 4;
-      entryValue = parsedEntry.value & 0xffffffffn;
-      prefixLen -= 96;
+  list = new net.BlockList();
+  for (const rawEntry of trustedProxies) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const slashIdx = entry.indexOf('/');
+    const addr = cleanIpToken(slashIdx === -1 ? entry : entry.slice(0, slashIdx));
+    const type = net.isIPv4(addr) ? 'ipv4' : net.isIPv6(addr) ? 'ipv6' : null;
+    if (!type) continue;
+    try {
+      if (slashIdx === -1) {
+        list.addAddress(addr, type);
+      } else {
+        const rawPrefix = entry.slice(slashIdx + 1).trim();
+        if (!/^\d+$/.test(rawPrefix)) continue;
+        list.addSubnet(addr, Number.parseInt(rawPrefix, 10), type);
+      }
+    } catch {
+      // Ignore invalid CIDR prefix lengths
     }
-  } else if (parsedEntry.family === 6 && parsedEntry.isIpv4Mapped) {
-    entryFamily = 4;
-    entryValue = parsedEntry.value & 0xffffffffn;
-    prefixLen = 32;
-  } else {
-    prefixLen = entryFamily === 4 ? 32 : 128;
   }
-
-  if (target.family !== entryFamily) return false;
-  if (prefixLen === 0) return true;
-
-  const totalBits = entryFamily === 4 ? 32 : 128;
-  const shift = BigInt(totalBits - prefixLen);
-  return (target.value >> shift) === (entryValue >> shift);
+  proxyBlockListCache.set(trustedProxies, list);
+  return list;
 }
 
-/**
- * Checks whether `remoteIp` matches any exact IP or IPv4/IPv6 CIDR in `trustedProxies`.
- * Automatically normalizes IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`).
- */
-export function isTrustedProxy(
-  remoteIp: string | undefined,
-  trustedProxies: readonly string[],
-): boolean {
+export function isTrustedProxy(remoteIp: string | undefined, trustedProxies: readonly string[]): boolean {
   if (!remoteIp || trustedProxies.length === 0) return false;
-  const target = toCanonicalParsedIp(remoteIp);
-  if (!target) return false;
-  for (const entry of trustedProxies) {
-    if (matchesIpOrCidr(target, entry)) {
-      return true;
-    }
-  }
-  return false;
+  const cleaned = cleanIpToken(remoteIp);
+  const type = net.isIPv4(cleaned) ? 'ipv4' : net.isIPv6(cleaned) ? 'ipv6' : null;
+  return type ? getProxyBlockList(trustedProxies).check(cleaned, type) : false;
 }
 
-/**
- * Returns true iff proxy forwarding headers on `req` should be trusted.
- */
 export function isRequestFromTrustedProxy(
   req: http.IncomingMessage,
   trustProxy: boolean,
   trustedProxies: readonly string[] = [],
 ): boolean {
-  if (!trustProxy) return false;
-  if (trustedProxies.length === 0) return true;
-  return isTrustedProxy(req.socket.remoteAddress, trustedProxies);
+  return trustProxy && (trustedProxies.length === 0 || isTrustedProxy(req.socket.remoteAddress, trustedProxies));
 }
 
 export function extractClientIp(
@@ -518,65 +290,116 @@ export function extractClientIp(
   trustedProxies: readonly string[] = [],
 ): string {
   const rawSocketIp = req.socket.remoteAddress ?? '';
-  const normalizedSocketIp = normalizeIp(rawSocketIp) || rawSocketIp || 'unknown';
-
-  if (!isRequestFromTrustedProxy(req, trustProxy, trustedProxies)) {
-    return normalizedSocketIp;
-  }
+  const socketIp = normalizeIp(rawSocketIp) || rawSocketIp || 'unknown';
+  if (!isRequestFromTrustedProxy(req, trustProxy, trustedProxies)) return socketIp;
 
   const xff = req.headers['x-forwarded-for'];
   const xffRaw = Array.isArray(xff) ? xff.join(',') : xff;
   if (xffRaw) {
-    const hops = xffRaw
-      .split(',')
-      .map((part) => normalizeIp(part))
-      .filter((part) => part.length > 0 && net.isIP(part) !== 0);
-
+    const hops = xffRaw.split(',').map(normalizeIp).filter((ip) => net.isIP(ip) !== 0);
     if (hops.length > 0) {
-      // Walk right-to-left and pick the rightmost untrusted hop so client-spoofed
-      // leftmost X-Forwarded-For entries cannot bypass rate limiting or lockouts.
+      // Pick rightmost untrusted hop so client-spoofed leftmost entries cannot bypass rate limits.
       for (let i = hops.length - 1; i >= 0; i--) {
-        const hop = hops[i]!;
-        if (trustedProxies.length === 0 || !isTrustedProxy(hop, trustedProxies)) {
-          return hop;
-        }
+        if (trustedProxies.length === 0 || !isTrustedProxy(hops[i]!, trustedProxies)) return hops[i]!;
       }
       return hops[0]!;
     }
   }
 
-  const cf = req.headers['cf-connecting-ip'];
-  const cfRaw = Array.isArray(cf) ? cf[0] : cf;
-  if (cfRaw) {
-    const cfIp = normalizeIp(cfRaw);
-    if (cfIp && net.isIP(cfIp) !== 0) return cfIp;
+  for (const hdr of ['cf-connecting-ip', 'x-real-ip'] as const) {
+    const ip = normalizeIp(singleHeader(req.headers[hdr]));
+    if (net.isIP(ip) !== 0) return ip;
   }
+  return socketIp;
+}
 
-  const xri = req.headers['x-real-ip'];
-  const realRaw = Array.isArray(xri) ? xri[0] : xri;
-  if (realRaw) {
-    const realIp = normalizeIp(realRaw);
-    if (realIp && net.isIP(realIp) !== 0) return realIp;
-  }
-
-  return normalizedSocketIp;
+export function singleHeader(val: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(val) ? val[0] : val;
+  return typeof raw === 'string' && raw.length > 0 ? raw.trim() : undefined;
 }
 
 export function extractBearerToken(headerValue: string | string[] | undefined): string | undefined {
-  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
-  if (!raw) return undefined;
-  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
-  return match?.[1];
+  const raw = singleHeader(headerValue);
+  return raw ? /^Bearer\s+(\S+)$/i.exec(raw)?.[1] : undefined;
 }
 
 export function isPairingEndpoint(pathname: string): boolean {
   return /^\/m\/p\/[^/]+\/app(?:\/|\?|$)/.test(pathname);
 }
 
-/**
- * Privacy-by-design logger interface.
- * NEVER accepts or emits request/response bodies, Authorization headers, Cookie values, or push tokens.
- */
+export function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.headersSent || res.writableEnded) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(payload)),
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(payload);
+}
+
+export function writeUpgradeError(
+  socket: Duplex,
+  status: number,
+  text: string,
+  body?: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (socket.destroyed) return;
+  const isJson = body !== undefined;
+  const payload = isJson ? JSON.stringify(body) : text;
+  const extra = extraHeaders ? Object.entries(extraHeaders).map(([k, v]) => `${k}: ${v}\r\n`).join('') : '';
+  socket.write(
+    `HTTP/1.1 ${status} ${text}\r\n` +
+      `Content-Type: ${isJson ? 'application/json' : 'text/plain'}; charset=utf-8\r\n` +
+      `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
+      `${extra}Connection: close\r\n\r\n${payload}`,
+  );
+  socket.destroy();
+}
+
+export function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes: number,
+): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const finish = (result: { ok: true; data: unknown } | { ok: false; status: number; error: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      if ((total += chunk.length) > maxBytes) {
+        finish({ ok: false, status: 413, error: 'payload_too_large' });
+        req.destroy();
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on('end', () => {
+      if (settled) return;
+      try {
+        const text = Buffer.concat(chunks).toString('utf8').trim();
+        finish({ ok: true, data: text ? JSON.parse(text) : {} });
+      } catch {
+        finish({ ok: false, status: 400, error: 'invalid_json' });
+      }
+    });
+    req.on('error', () => finish({ ok: false, status: 400, error: 'body_read_error' }));
+  });
+}
+
 export interface RelayLogEvent {
   level: 'info' | 'warn' | 'error';
   event: string;
@@ -593,20 +416,15 @@ export type RelayLogger = (entry: RelayLogEvent) => void;
 
 const SENSITIVE_QUERY_KEYS = new Set(['token', 'secret', 'key', 'auth', 'authorization', 'cookie', 'code']);
 
-/**
- * Strips query parameter values for sensitive keys so logs remain privacy-safe.
- */
 export function sanitizePathForLog(rawUrl: string): string {
   const qIdx = rawUrl.indexOf('?');
   if (qIdx === -1) return rawUrl;
   const pathname = rawUrl.slice(0, qIdx);
   try {
-    const params = new URLSearchParams(rawUrl.slice(qIdx + 1));
-    const safeKeys: string[] = [];
-    for (const [k] of params) {
-      safeKeys.push(SENSITIVE_QUERY_KEYS.has(k.toLowerCase()) ? `${k}=[redacted]` : k);
-    }
-    return safeKeys.length > 0 ? `${pathname}?keys=${safeKeys.join(',')}` : pathname;
+    const keys = [...new URLSearchParams(rawUrl.slice(qIdx + 1)).keys()].map((k) =>
+      SENSITIVE_QUERY_KEYS.has(k.toLowerCase()) ? `${k}=[redacted]` : k,
+    );
+    return keys.length > 0 ? `${pathname}?keys=${keys.join(',')}` : pathname;
   } catch {
     return pathname;
   }
@@ -615,23 +433,14 @@ export function sanitizePathForLog(rawUrl: string): string {
 export function createDefaultLogger(enabled = true): RelayLogger {
   return (entry: RelayLogEvent) => {
     if (!enabled) return;
-    const record = {
-      ts: new Date().toISOString(),
-      level: entry.level,
-      event: entry.event,
-      ...(entry.machineId ? { machineId: entry.machineId } : {}),
-      ...(entry.method ? { method: entry.method } : {}),
-      ...(entry.path ? { path: sanitizePathForLog(entry.path) } : {}),
-      ...(entry.status !== undefined ? { status: entry.status } : {}),
-      ...(entry.streamId ? { streamId: entry.streamId } : {}),
-      ...(entry.reason ? { reason: entry.reason } : {}),
-      ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
-    };
-    const line = JSON.stringify(record);
-    if (entry.level === 'error') {
-      process.stderr.write(`${line}\n`);
-    } else {
-      process.stdout.write(`${line}\n`);
-    }
+    const record: Record<string, unknown> = { ts: new Date().toISOString(), level: entry.level, event: entry.event };
+    if (entry.machineId) record.machineId = entry.machineId;
+    if (entry.method) record.method = entry.method;
+    if (entry.path) record.path = sanitizePathForLog(entry.path);
+    if (entry.status !== undefined) record.status = entry.status;
+    if (entry.streamId) record.streamId = entry.streamId;
+    if (entry.reason) record.reason = entry.reason;
+    if (entry.durationMs !== undefined) record.durationMs = entry.durationMs;
+    process[entry.level === 'error' ? 'stderr' : 'stdout'].write(`${JSON.stringify(record)}\n`);
   };
 }

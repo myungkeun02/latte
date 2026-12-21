@@ -11,10 +11,14 @@ import {
   extractClientIp,
   isPairingEndpoint,
   isRequestFromTrustedProxy,
+  readJsonBody,
+  sendJson,
+  singleHeader,
+  writeUpgradeError,
   type RelayLogger,
   type RelaySecurityGuards,
 } from './security.js';
-import type { TunnelManager } from './tunnel.js';
+import type { ProxyHttpOptions, TunnelManager } from './tunnel.js';
 
 export type ResolvedRoute =
   | { kind: 'health'; path: '/healthz' | '/readyz' }
@@ -25,25 +29,8 @@ export type ResolvedRoute =
   | { kind: 'push_send' }
   | { kind: 'tunnel_connect' }
   | { kind: 'federation'; targetMachineId: string; targetPath: string }
-  | {
-      kind: 'machine_proxy';
-      mode: 'subdomain' | 'path_prefix';
-      machineId: string;
-      targetPath: string;
-      forwardedPrefix?: string;
-    }
+  | { kind: 'machine_proxy'; mode: 'subdomain' | 'path_prefix'; machineId: string; targetPath: string; forwardedPrefix?: string }
   | { kind: 'not_found' };
-
-const RegisterMachineBodySchema = z.object({
-  machineId: z.string().min(2).max(63).optional(),
-  machineSecret: z.string().min(16).max(256).optional(),
-  accountId: z.string().min(1).max(128).optional(),
-  label: z.string().min(1).max(128).optional(),
-});
-
-const RotateSecretBodySchema = z.object({
-  machineSecret: z.string().min(16).max(256).optional(),
-});
 
 export interface RouterDeps {
   config: RelayPushConfig;
@@ -56,94 +43,58 @@ export interface RouterDeps {
   isShuttingDown?: () => boolean;
 }
 
-function sendJson(
-  res: http.ServerResponse,
-  status: number,
-  body: unknown,
-  extraHeaders?: Record<string, string>,
-): void {
-  if (res.headersSent || res.writableEnded) return;
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': String(Buffer.byteLength(payload)),
-    'cache-control': 'no-store',
-    ...extraHeaders,
-  });
-  res.end(payload);
-}
+const RegisterMachineBodySchema = z.object({
+  machineId: z.string().min(2).max(63).optional(),
+  machineSecret: z.string().min(16).max(256).optional(),
+  accountId: z.string().min(1).max(128).optional(),
+  label: z.string().min(1).max(128).optional(),
+});
+const RotateSecretBodySchema = z.object({ machineSecret: z.string().min(16).max(256).optional() });
 
-function writeUpgradeError(
-  socket: Duplex,
-  status: number,
-  text: string,
-  body: unknown,
-  extraHeaders?: Record<string, string>,
-): void {
-  if (socket.destroyed) return;
-  const payload = JSON.stringify(body);
-  const extra = extraHeaders
-    ? Object.entries(extraHeaders)
-        .map(([k, v]) => `${k}: ${v}\r\n`)
-        .join('')
-    : '';
-  socket.write(
-    `HTTP/1.1 ${status} ${text}\r\n` +
-      `Content-Type: application/json; charset=utf-8\r\n` +
-      `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
-      extra +
-      `Connection: close\r\n\r\n` +
-      payload,
-  );
-  socket.destroy();
-}
+const STATIC_ROUTES: Readonly<Record<string, ResolvedRoute>> = {
+  '/healthz': { kind: 'health', path: '/healthz' },
+  '/readyz': { kind: 'health', path: '/readyz' },
+  '/v1/metrics': { kind: 'metrics' },
+  '/tunnel/connect': { kind: 'tunnel_connect' },
+  '/v1/machines/register': { kind: 'machine_register' },
+  '/v1/push/send': { kind: 'push_send' },
+};
 
-function singleHeader(val: string | string[] | undefined): string | undefined {
-  if (typeof val === 'string') return val.trim();
-  if (Array.isArray(val) && val[0]) return val[0].trim();
-  return undefined;
-}
+const ID = '([a-z0-9][a-z0-9-]{0,61}[a-z0-9])';
+const PATTERN_ROUTES: ReadonlyArray<{ re: RegExp; build: (id: string, rest: string, query: string) => ResolvedRoute }> = [
+  { re: new RegExp(`^/v1/machines/${ID}/rotate-secret$`, 'i'), build: (machineId) => ({ kind: 'machine_rotate_secret', machineId }) },
+  { re: new RegExp(`^/v1/machines/${ID}$`, 'i'), build: (machineId) => ({ kind: 'machine_delete', machineId }) },
+  { re: new RegExp(`^/v1/federation/${ID}(/.*)?$`, 'i'), build: (targetMachineId, rest, q) => ({ kind: 'federation', targetMachineId, targetPath: `${rest}${q}` }) },
+  { re: new RegExp(`^/r/${ID}(/.*)?$`, 'i'), build: (machineId, rest, q) => ({ kind: 'machine_proxy', mode: 'path_prefix', machineId, targetPath: `${rest}${q}`, forwardedPrefix: `/r/${machineId}` }) },
+];
 
 function stripPort(hostHeader: string): string {
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (trimmed.startsWith('[')) {
-    const end = trimmed.indexOf(']');
-    return end !== -1 ? trimmed.slice(1, end) : trimmed;
-  }
-  const colonIdx = trimmed.indexOf(':');
-  return colonIdx !== -1 ? trimmed.slice(0, colonIdx) : trimmed;
+  const t = hostHeader.trim().toLowerCase();
+  if (t.startsWith('[')) { const end = t.indexOf(']'); return end !== -1 ? t.slice(1, end) : t; }
+  const colonIdx = t.indexOf(':');
+  return colonIdx !== -1 ? t.slice(0, colonIdx) : t;
 }
 
 export function extractSubdomainMachineId(hostHeader: string | undefined, relayBaseDomain: string): string | undefined {
   if (!hostHeader) return undefined;
   const hostname = stripPort(hostHeader);
   const base = stripPort(relayBaseDomain);
-  if (!base || hostname === base) return undefined;
   const suffix = `.${base}`;
-  if (!hostname.endsWith(suffix)) return undefined;
+  if (!base || hostname === base || !hostname.endsWith(suffix)) return undefined;
   const label = hostname.slice(0, -suffix.length);
-  if (!label || label.includes('.')) return undefined;
-  return isValidMachineId(label) ? label : undefined;
+  return label && !label.includes('.') && isValidMachineId(label) ? label : undefined;
 }
 
 export function resolveRequestProto(req: http.IncomingMessage, config: RelayPushConfig): 'http' | 'https' {
   if (config.forceHttpsProto) return 'https';
   if (isRequestFromTrustedProxy(req, config.trustProxy, config.trustedProxies)) {
     const xfp = singleHeader(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
-    if (xfp === 'https') return 'https';
-    if (xfp === 'http') return 'http';
+    if (xfp === 'https' || xfp === 'http') return xfp;
   }
-  if ('encrypted' in req.socket && Boolean((req.socket as { encrypted?: boolean }).encrypted)) {
-    return 'https';
-  }
-  return 'http';
+  return 'encrypted' in req.socket && Boolean((req.socket as { encrypted?: boolean }).encrypted) ? 'https' : 'http';
 }
 
-export function resolveEffectiveHost(
-  req: http.IncomingMessage,
-  trustProxy: boolean,
-  trustedProxies: readonly string[] = [],
-): string | undefined {
+export function resolveEffectiveHost(req: http.IncomingMessage, trustProxy: boolean, trustedProxies: readonly string[] = []): string | undefined {
   if (isRequestFromTrustedProxy(req, trustProxy, trustedProxies)) {
     const xfh = singleHeader(req.headers['x-forwarded-host'])?.split(',')[0]?.trim();
     if (xfh) return xfh;
@@ -151,330 +102,124 @@ export function resolveEffectiveHost(
   return singleHeader(req.headers.host);
 }
 
-/**
- * Classifies an incoming HTTP or WebSocket upgrade request into control-plane routes,
- * per-machine subdomain proxy routes, `/r/<machineId>` fallback routes, or federation routes.
- */
 export function resolveRoute(req: http.IncomingMessage, config: RelayPushConfig): ResolvedRoute {
   const rawUrl = req.url ?? '/';
   const qIdx = rawUrl.indexOf('?');
   const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
   const query = qIdx === -1 ? '' : rawUrl.slice(qIdx);
 
-  const effectiveHost = resolveEffectiveHost(req, config.trustProxy, config.trustedProxies);
-  const subdomainMachineId = extractSubdomainMachineId(effectiveHost, config.relayBaseDomain);
+  const subId = extractSubdomainMachineId(resolveEffectiveHost(req, config.trustProxy, config.trustedProxies), config.relayBaseDomain);
+  if (subId) return { kind: 'machine_proxy', mode: 'subdomain', machineId: subId, targetPath: rawUrl };
+  if (STATIC_ROUTES[pathname]) return STATIC_ROUTES[pathname]!;
 
-  // Per-machine subdomain mode: https://<machineId>.<relayBaseDomain>/m/v1/app/...
-  // Preserves exact path verbatim for WKWebView cookies, <base href>, and DevWeb isolation!
-  if (subdomainMachineId) {
-    return {
-      kind: 'machine_proxy',
-      mode: 'subdomain',
-      machineId: subdomainMachineId,
-      targetPath: rawUrl,
-    };
+  for (const { re, build } of PATTERN_ROUTES) {
+    const match = re.exec(pathname);
+    const id = match?.[1]?.toLowerCase();
+    if (id && isValidMachineId(id)) return build(id, match![2] || '/', query);
   }
-
-  // Control-plane routes on the apex relay host
-  if (pathname === '/healthz' || pathname === '/readyz') {
-    return { kind: 'health', path: pathname };
-  }
-  if (pathname === '/v1/metrics') {
-    return { kind: 'metrics' };
-  }
-  if (pathname === '/tunnel/connect') {
-    return { kind: 'tunnel_connect' };
-  }
-  if (pathname === '/v1/machines/register') {
-    return { kind: 'machine_register' };
-  }
-  const rotateMatch = /^\/v1\/machines\/([a-z0-9][a-z0-9-]{0,61}[a-z0-9])\/rotate-secret$/i.exec(pathname);
-  if (rotateMatch) {
-    const machineId = rotateMatch[1]!.toLowerCase();
-    if (isValidMachineId(machineId)) {
-      return { kind: 'machine_rotate_secret', machineId };
-    }
-  }
-  const deleteMatch = /^\/v1\/machines\/([a-z0-9][a-z0-9-]{0,61}[a-z0-9])$/i.exec(pathname);
-  if (deleteMatch) {
-    const machineId = deleteMatch[1]!.toLowerCase();
-    if (isValidMachineId(machineId)) {
-      return { kind: 'machine_delete', machineId };
-    }
-  }
-  if (pathname === '/v1/push/send') {
-    return { kind: 'push_send' };
-  }
-
-  // Multi-Mac Federation relay: /v1/federation/<targetMachineId>/dev/v1/...
-  const fedMatch = /^\/v1\/federation\/([a-z0-9][a-z0-9-]{0,61}[a-z0-9])(\/.*)?$/i.exec(pathname);
-  if (fedMatch) {
-    const targetMachineId = fedMatch[1]!.toLowerCase();
-    if (isValidMachineId(targetMachineId)) {
-      const restPath = fedMatch[2] && fedMatch[2].length > 0 ? fedMatch[2] : '/';
-      return {
-        kind: 'federation',
-        targetMachineId,
-        targetPath: `${restPath}${query}`,
-      };
-    }
-  }
-
-  // Local-dev / IP fallback mode: /r/<machineId>/m/...
-  const fallbackMatch = /^\/r\/([a-z0-9][a-z0-9-]{0,61}[a-z0-9])(\/.*)?$/i.exec(pathname);
-  if (fallbackMatch) {
-    const machineId = fallbackMatch[1]!.toLowerCase();
-    if (isValidMachineId(machineId)) {
-      const restPath = fallbackMatch[2] && fallbackMatch[2].length > 0 ? fallbackMatch[2] : '/';
-      return {
-        kind: 'machine_proxy',
-        mode: 'path_prefix',
-        machineId,
-        targetPath: `${restPath}${query}`,
-        forwardedPrefix: `/r/${machineId}`,
-      };
-    }
-  }
-
   return { kind: 'not_found' };
 }
 
-async function readSmallJsonBody(req: http.IncomingMessage, maxBytes = 16 * 1024): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let done = false;
-    req.on('data', (chunk: Buffer) => {
-      if (done) return;
-      total += chunk.length;
-      if (total > maxBytes) {
-        done = true;
-        resolve({ ok: false, status: 413, error: 'payload_too_large' });
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (done) return;
-      done = true;
-      try {
-        const text = Buffer.concat(chunks).toString('utf8').trim();
-        resolve({ ok: true, data: text ? JSON.parse(text) : {} });
-      } catch {
-        resolve({ ok: false, status: 400, error: 'invalid_json' });
-      }
-    });
-    req.on('error', () => {
-      if (done) return;
-      done = true;
-      resolve({ ok: false, status: 400, error: 'body_read_error' });
-    });
+const sendRateLimited = (res: http.ServerResponse, error: string, retryAfterSec: number, status = 429) =>
+  sendJson(res, status, { ok: false, error, retryAfterSec }, { 'retry-after': String(retryAfterSec) });
+
+const upgradeRateLimited = (socket: Duplex, error: string, retryAfterSec: number) =>
+  writeUpgradeError(socket, 429, 'Too Many Requests', { ok: false, error, retryAfterSec }, { 'Retry-After': String(retryAfterSec) });
+
+const requireMethod = (req: http.IncomingMessage, res: http.ServerResponse, method: string): boolean => {
+  if (req.method === method) return true;
+  sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+  return false;
+};
+
+const buildProxyOptions = (
+  req: http.IncomingMessage,
+  clientIp: string,
+  targetPath: string,
+  deps: RouterDeps,
+  extra?: Partial<ProxyHttpOptions>,
+): ProxyHttpOptions => ({
+  targetPath,
+  forwardedProto: resolveRequestProto(req, deps.config),
+  forwardedHost: resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies),
+  forwardedFor: clientIp,
+  ...extra,
+});
+
+async function parseValidatedBody<T>(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  schema: z.ZodType<T>,
+  errorCode: string,
+): Promise<T | null> {
+  const body = await readJsonBody(req, 16 * 1024);
+  if (!body.ok) { sendJson(res, body.status, { ok: false, error: body.error }); return null; }
+  const parsed = schema.safeParse(body.data);
+  if (!parsed.success) {
+    sendJson(res, 400, { ok: false, error: errorCode, issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) });
+    return null;
+  }
+  return parsed.data;
+}
+
+function authorizeMachineManagement(req: http.IncomingMessage, machineId: string, deps: RouterDeps): boolean {
+  const regToken = deps.config.registrationToken;
+  const bearer = extractBearerToken(req.headers.authorization);
+  const providedReg = singleHeader(req.headers['x-registration-token']) ?? bearer;
+  return Boolean((regToken && constantTimeStringEqual(providedReg, regToken)) || (bearer && deps.registry.verify(machineId, bearer)));
+}
+
+function authorizeFederation(
+  req: http.IncomingMessage,
+  targetMachineId: string,
+  deps: RouterDeps,
+  isWs: boolean,
+): { ok: true } | { ok: false; status: number; text: string; error: string; retryAfterSec?: number } {
+  const sourceId = singleHeader(req.headers['x-relay-machine-id']) ?? singleHeader(req.headers['x-machine-id']);
+  const explicit = singleHeader(req.headers['x-relay-machine-secret']);
+  const secret = explicit ? (extractBearerToken(explicit) ?? explicit) : extractBearerToken(req.headers.authorization);
+
+  if (!sourceId || !secret || !deps.registry.verify(sourceId, secret)) {
+    deps.log({ level: 'warn', event: isWs ? 'federation_ws_auth_failed' : 'federation_auth_failed', machineId: targetMachineId });
+    return { ok: false, status: 401, text: 'Unauthorized', error: 'invalid_federation_credentials' };
+  }
+  if (!deps.registry.canFederate(sourceId, targetMachineId)) {
+    deps.log({ level: 'warn', event: isWs ? 'federation_ws_forbidden' : 'federation_forbidden', machineId: targetMachineId, reason: 'account_mismatch' });
+    return { ok: false, status: 403, text: 'Forbidden', error: 'federation_forbidden' };
+  }
+  const rate = deps.security.perMachine.consume(`fed:${targetMachineId}`);
+  if (!rate.allowed) {
+    return { ok: false, status: 429, text: 'Too Many Requests', error: 'rate_limited', retryAfterSec: rate.retryAfterSec };
+  }
+  delete req.headers['x-relay-machine-secret'];
+  return { ok: true };
+}
+
+function handleHealth(path: '/healthz' | '/readyz', res: http.ServerResponse, deps: RouterDeps): void {
+  if (path === '/healthz') { sendJson(res, 200, { ok: true, status: 'ok' }); return; }
+  const shuttingDown = deps.isShuttingDown?.() ?? false;
+  const storageError = deps.registry.getStorageError();
+  if (shuttingDown || storageError) {
+    sendJson(res, 503, { ok: false, status: 'not_ready', shuttingDown, ...(storageError ? { storageError } : {}) });
+    return;
+  }
+  sendJson(res, 200, {
+    ok: true,
+    status: 'ready',
+    service: '@ax-devstudio/relay-push',
+    uptimeSec: Math.floor((Date.now() - deps.startedAt) / 1_000),
+    apnsMode: deps.apns.mode,
   });
 }
 
-async function handleMachineRegister(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  clientIp: string,
-  deps: RouterDeps,
-): Promise<void> {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-    return;
-  }
+function handleMetrics(req: http.IncomingMessage, res: http.ServerResponse, deps: RouterDeps): void {
+  if (!requireMethod(req, res, 'GET')) return;
+  const expected = deps.config.metricsToken ?? deps.config.registrationToken;
+  if (!expected) { sendJson(res, 403, { ok: false, error: 'metrics_disabled' }); return; }
+  const provided = singleHeader(req.headers['x-metrics-token']) ?? extractBearerToken(req.headers.authorization);
+  if (!constantTimeStringEqual(provided, expected)) { sendJson(res, 401, { ok: false, error: 'invalid_metrics_token' }); return; }
 
-  if (!deps.config.allowOpenRegistration && !deps.config.registrationToken) {
-    sendJson(res, 403, { ok: false, error: 'registration_disabled' });
-    return;
-  }
-
-  const regRate = deps.security.registration.consume(clientIp);
-  if (!regRate.allowed) {
-    deps.log({
-      level: 'warn',
-      event: 'machine_register_rate_limited',
-      status: 429,
-    });
-    sendJson(
-      res,
-      429,
-      { ok: false, error: 'registration_rate_limited', retryAfterSec: regRate.retryAfterSec },
-      { 'retry-after': String(regRate.retryAfterSec) },
-    );
-    return;
-  }
-
-  if (deps.config.registrationToken) {
-    const provided =
-      singleHeader(req.headers['x-registration-token']) ??
-      extractBearerToken(req.headers.authorization);
-    if (!constantTimeStringEqual(provided, deps.config.registrationToken)) {
-      sendJson(res, 401, { ok: false, error: 'invalid_registration_token' });
-      return;
-    }
-  }
-
-  const body = await readSmallJsonBody(req);
-  if (!body.ok) {
-    sendJson(res, body.status, { ok: false, error: body.error });
-    return;
-  }
-
-  const parsed = RegisterMachineBodySchema.safeParse(body.data);
-  if (!parsed.success) {
-    sendJson(res, 400, {
-      ok: false,
-      error: 'invalid_registration_payload',
-      issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
-    });
-    return;
-  }
-
-  try {
-    const registered = deps.registry.register(parsed.data);
-    const scheme = deps.config.publicScheme;
-    const wsScheme = scheme === 'https' ? 'wss' : 'ws';
-    const base = deps.config.relayBaseDomain;
-    deps.log({ level: 'info', event: 'machine_registered', machineId: registered.machineId });
-    sendJson(res, 201, {
-      ok: true,
-      ...registered,
-      relayUrl: `${scheme}://${registered.machineId}.${base}`,
-      fallbackUrl: `${scheme}://${base}/r/${registered.machineId}`,
-      tunnelUrl: `${wsScheme}://${base}/tunnel/connect?machineId=${encodeURIComponent(registered.machineId)}`,
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'registration_failed';
-    const status = message.includes('already registered')
-      ? 409
-      : message.includes('capacity reached')
-        ? 503
-        : 400;
-    sendJson(res, status, { ok: false, error: message });
-  }
-}
-
-function authorizeMachineManagement(
-  req: http.IncomingMessage,
-  machineId: string,
-  deps: RouterDeps,
-): { authorized: boolean; isAdmin: boolean } {
-  const regToken = deps.config.registrationToken;
-  const providedRegToken =
-    singleHeader(req.headers['x-registration-token']) ?? extractBearerToken(req.headers.authorization);
-  if (regToken && constantTimeStringEqual(providedRegToken, regToken)) {
-    return { authorized: true, isAdmin: true };
-  }
-  const bearer = extractBearerToken(req.headers.authorization);
-  if (bearer && deps.registry.verify(machineId, bearer)) {
-    return { authorized: true, isAdmin: false };
-  }
-  return { authorized: false, isAdmin: false };
-}
-
-function handleMachineDelete(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  machineId: string,
-  deps: RouterDeps,
-): void {
-  if (req.method !== 'DELETE') {
-    sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-    return;
-  }
-
-  const auth = authorizeMachineManagement(req, machineId, deps);
-  if (!auth.authorized) {
-    deps.log({ level: 'warn', event: 'machine_delete_auth_failed', machineId, status: 401 });
-    sendJson(res, 401, { ok: false, error: 'invalid_credentials' });
-    return;
-  }
-
-  const deleted = deps.registry.delete(machineId);
-  if (!deleted) {
-    sendJson(res, 404, { ok: false, error: 'machine_not_found' });
-    return;
-  }
-
-  deps.tunnelManager.disconnectMachine(machineId, 'machine_deleted', 4003);
-  deps.log({ level: 'info', event: 'machine_deleted', machineId });
-  sendJson(res, 200, { ok: true, machineId, deleted: true });
-}
-
-async function handleMachineRotateSecret(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  machineId: string,
-  deps: RouterDeps,
-): Promise<void> {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-    return;
-  }
-
-  const auth = authorizeMachineManagement(req, machineId, deps);
-  if (!auth.authorized) {
-    deps.log({ level: 'warn', event: 'machine_rotate_secret_auth_failed', machineId, status: 401 });
-    sendJson(res, 401, { ok: false, error: 'invalid_credentials' });
-    return;
-  }
-
-  const body = await readSmallJsonBody(req);
-  if (!body.ok) {
-    sendJson(res, body.status, { ok: false, error: body.error });
-    return;
-  }
-  const parsed = RotateSecretBodySchema.safeParse(body.data);
-  if (!parsed.success) {
-    sendJson(res, 400, {
-      ok: false,
-      error: 'invalid_rotate_payload',
-      issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
-    });
-    return;
-  }
-
-  try {
-    const rotated = deps.registry.rotateSecret(machineId, parsed.data.machineSecret);
-    if (!rotated) {
-      sendJson(res, 404, { ok: false, error: 'machine_not_found' });
-      return;
-    }
-    deps.tunnelManager.disconnectMachine(machineId, 'secret_rotated', 4002);
-    deps.log({ level: 'info', event: 'machine_secret_rotated', machineId });
-    sendJson(res, 200, { ok: true, ...rotated });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'rotate_failed';
-    sendJson(res, 400, { ok: false, error: message });
-  }
-}
-
-function handleMetricsRequest(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  deps: RouterDeps,
-): void {
-  if (req.method !== 'GET') {
-    sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
-    return;
-  }
-
-  const expectedToken = deps.config.metricsToken ?? deps.config.registrationToken;
-  if (!expectedToken) {
-    sendJson(res, 403, { ok: false, error: 'metrics_disabled' });
-    return;
-  }
-
-  const provided =
-    singleHeader(req.headers['x-metrics-token']) ??
-    extractBearerToken(req.headers.authorization);
-  if (!constantTimeStringEqual(provided, expectedToken)) {
-    sendJson(res, 401, { ok: false, error: 'invalid_metrics_token' });
-    return;
-  }
-
-  const streams = deps.tunnelManager.activeStreamCounts();
+  const { httpStreams, wsStreams } = deps.tunnelManager.activeStreamCounts();
   const storageError = deps.registry.getStorageError();
   sendJson(res, 200, {
     ok: true,
@@ -485,404 +230,182 @@ function handleMetricsRequest(
     ...(storageError ? { storageError } : {}),
     connectedMachines: deps.tunnelManager.connectedMachineCount(),
     registeredMachines: deps.registry.size(),
-    activeHttpStreams: streams.httpStreams,
-    activeWsStreams: streams.wsStreams,
+    activeHttpStreams: httpStreams,
+    activeWsStreams: wsStreams,
     apnsMode: deps.apns.mode,
     memoryRssBytes: process.memoryUsage().rss,
   });
 }
 
-function handleFederationRequest(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  targetMachineId: string,
-  targetPath: string,
-  clientIp: string,
-  deps: RouterDeps,
-): void {
-  const sourceMachineId =
-    singleHeader(req.headers['x-relay-machine-id']) ?? singleHeader(req.headers['x-machine-id']);
-  const explicitRelaySecret = singleHeader(req.headers['x-relay-machine-secret']);
-  const sourceSecret = explicitRelaySecret
-    ? extractBearerToken(explicitRelaySecret) ?? explicitRelaySecret
-    : extractBearerToken(req.headers.authorization);
-
-  if (!sourceMachineId || !sourceSecret || !deps.registry.verify(sourceMachineId, sourceSecret)) {
-    deps.log({ level: 'warn', event: 'federation_auth_failed', machineId: targetMachineId });
-    sendJson(res, 401, { ok: false, error: 'invalid_federation_credentials' });
+async function handleMachineRegister(req: http.IncomingMessage, res: http.ServerResponse, clientIp: string, deps: RouterDeps): Promise<void> {
+  if (!requireMethod(req, res, 'POST')) return;
+  if (!deps.config.allowOpenRegistration && !deps.config.registrationToken) {
+    sendJson(res, 403, { ok: false, error: 'registration_disabled' });
     return;
   }
+  const regRate = deps.security.registration.consume(clientIp);
+  if (!regRate.allowed) {
+    deps.log({ level: 'warn', event: 'machine_register_rate_limited', status: 429 });
+    sendRateLimited(res, 'registration_rate_limited', regRate.retryAfterSec);
+    return;
+  }
+  if (deps.config.registrationToken) {
+    const provided = singleHeader(req.headers['x-registration-token']) ?? extractBearerToken(req.headers.authorization);
+    if (!constantTimeStringEqual(provided, deps.config.registrationToken)) {
+      sendJson(res, 401, { ok: false, error: 'invalid_registration_token' });
+      return;
+    }
+  }
+  const data = await parseValidatedBody(req, res, RegisterMachineBodySchema, 'invalid_registration_payload');
+  if (!data) return;
 
-  if (!deps.registry.canFederate(sourceMachineId, targetMachineId)) {
-    deps.log({
-      level: 'warn',
-      event: 'federation_forbidden',
-      machineId: targetMachineId,
-      reason: 'account_mismatch',
+  try {
+    const registered = deps.registry.register(data);
+    const { publicScheme: scheme, relayBaseDomain: base } = deps.config;
+    deps.log({ level: 'info', event: 'machine_registered', machineId: registered.machineId });
+    sendJson(res, 201, {
+      ok: true,
+      ...registered,
+      relayUrl: `${scheme}://${registered.machineId}.${base}`,
+      fallbackUrl: `${scheme}://${base}/r/${registered.machineId}`,
+      tunnelUrl: `${scheme === 'https' ? 'wss' : 'ws'}://${base}/tunnel/connect?machineId=${encodeURIComponent(registered.machineId)}`,
     });
-    sendJson(res, 403, { ok: false, error: 'federation_forbidden' });
-    return;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'registration_failed';
+    sendJson(res, msg.includes('already registered') ? 409 : msg.includes('capacity reached') ? 503 : 400, { ok: false, error: msg });
   }
-
-  const machineRate = deps.security.perMachine.consume(`fed:${targetMachineId}`);
-  if (!machineRate.allowed) {
-    sendJson(
-      res,
-      429,
-      { ok: false, error: 'rate_limited', retryAfterSec: machineRate.retryAfterSec },
-      { 'retry-after': String(machineRate.retryAfterSec) },
-    );
-    return;
-  }
-
-  // Strip relay-only federation auth header so it never leaks to the target DevNode
-  delete req.headers['x-relay-machine-secret'];
-
-  const forwardedProto = resolveRequestProto(req, deps.config);
-  const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
-
-  deps.log({
-    level: 'info',
-    event: 'federation_proxy',
-    machineId: targetMachineId,
-    method: req.method,
-    path: targetPath,
-  });
-
-  deps.tunnelManager.proxyHttpRequest(targetMachineId, req, res, {
-    targetPath,
-    forwardedProto,
-    forwardedHost,
-    forwardedFor: clientIp,
-  });
 }
 
-export async function routeHttpRequest(
+async function handleMachineManage(
+  action: 'delete' | 'rotate',
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  machineId: string,
   deps: RouterDeps,
 ): Promise<void> {
-  const clientIp = extractClientIp(req, deps.config.trustProxy, deps.config.trustedProxies);
-  const route = resolveRoute(req, deps.config);
-
-  if (route.kind === 'health') {
-    if (route.path === '/healthz') {
-      sendJson(res, 200, { ok: true, status: 'ok' });
-      return;
-    }
-    const shuttingDown = deps.isShuttingDown?.() ?? false;
-    const storageError = deps.registry.getStorageError();
-    if (shuttingDown || storageError) {
-      sendJson(res, 503, {
-        ok: false,
-        status: 'not_ready',
-        shuttingDown,
-        ...(storageError ? { storageError } : {}),
-      });
-      return;
-    }
-    sendJson(res, 200, {
-      ok: true,
-      status: 'ready',
-      service: '@ax-devstudio/relay-push',
-      uptimeSec: Math.floor((Date.now() - deps.startedAt) / 1_000),
-      apnsMode: deps.apns.mode,
-    });
+  if (!requireMethod(req, res, action === 'delete' ? 'DELETE' : 'POST')) return;
+  if (!authorizeMachineManagement(req, machineId, deps)) {
+    deps.log({ level: 'warn', event: action === 'delete' ? 'machine_delete_auth_failed' : 'machine_rotate_secret_auth_failed', machineId, status: 401 });
+    sendJson(res, 401, { ok: false, error: 'invalid_credentials' });
     return;
   }
 
-  // General per-IP rate limit across non-health routes
-  const ipRate = deps.security.perIp.consume(clientIp);
-  if (!ipRate.allowed) {
-    sendJson(
-      res,
-      429,
-      { ok: false, error: 'rate_limited', retryAfterSec: ipRate.retryAfterSec },
-      { 'retry-after': String(ipRate.retryAfterSec) },
-    );
+  if (action === 'delete') {
+    if (!deps.registry.delete(machineId)) { sendJson(res, 404, { ok: false, error: 'machine_not_found' }); return; }
+    deps.tunnelManager.disconnectMachine(machineId, 'machine_deleted', 4003);
+    deps.log({ level: 'info', event: 'machine_deleted', machineId });
+    sendJson(res, 200, { ok: true, machineId, deleted: true });
     return;
   }
 
-  switch (route.kind) {
-    case 'metrics':
-      handleMetricsRequest(req, res, deps);
-      return;
-
-    case 'machine_register':
-      await handleMachineRegister(req, res, clientIp, deps);
-      return;
-
-    case 'machine_delete':
-      handleMachineDelete(req, res, route.machineId, deps);
-      return;
-
-    case 'machine_rotate_secret':
-      await handleMachineRotateSecret(req, res, route.machineId, deps);
-      return;
-
-    case 'push_send':
-      await handlePushSendHttp(req, res, {
-        apns: deps.apns,
-        registry: deps.registry,
-        security: deps.security,
-        log: deps.log,
-      });
-      return;
-
-    case 'tunnel_connect':
-      sendJson(res, 426, { ok: false, error: 'websocket_upgrade_required' });
-      return;
-
-    case 'federation':
-      handleFederationRequest(req, res, route.targetMachineId, route.targetPath, clientIp, deps);
-      return;
-
-    case 'machine_proxy': {
-      const machineRate = deps.security.perMachine.consume(route.machineId);
-      if (!machineRate.allowed) {
-        sendJson(
-          res,
-          429,
-          { ok: false, error: 'machine_rate_limited', retryAfterSec: machineRate.retryAfterSec },
-          { 'retry-after': String(machineRate.retryAfterSec) },
-        );
-        return;
-      }
-
-      const isPairing = req.method === 'POST' && isPairingEndpoint(route.targetPath);
-      if (isPairing) {
-        const pairingCheck = deps.security.pairing.checkBeforeRequest(clientIp);
-        if (pairingCheck.status === 'locked') {
-          deps.log({
-            level: 'warn',
-            event: 'pairing_locked',
-            machineId: route.machineId,
-            status: 423,
-          });
-          sendJson(
-            res,
-            423,
-            {
-              ok: false,
-              error: 'pairing_locked',
-              retryAfterSec: pairingCheck.retryAfterSec,
-            },
-            { 'retry-after': String(pairingCheck.retryAfterSec) },
-          );
-          return;
-        }
-        if (pairingCheck.status === 'rate_limited') {
-          deps.log({
-            level: 'warn',
-            event: 'pairing_rate_limited',
-            machineId: route.machineId,
-            status: 429,
-          });
-          sendJson(
-            res,
-            429,
-            {
-              ok: false,
-              error: 'pairing_rate_limited',
-              retryAfterSec: pairingCheck.retryAfterSec,
-            },
-            { 'retry-after': String(pairingCheck.retryAfterSec) },
-          );
-          return;
-        }
-      }
-
-      const forwardedProto = resolveRequestProto(req, deps.config);
-      const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
-
-      deps.log({
-        level: 'info',
-        event: 'proxy_http',
-        machineId: route.machineId,
-        method: req.method,
-        path: route.targetPath,
-      });
-
-      deps.tunnelManager.proxyHttpRequest(route.machineId, req, res, {
-        targetPath: route.targetPath,
-        forwardedProto,
-        forwardedHost,
-        forwardedFor: clientIp,
-        ...(route.forwardedPrefix ? { forwardedPrefix: route.forwardedPrefix } : {}),
-        ...(isPairing
-          ? {
-              onResponseStatus: (status: number) => {
-                deps.security.pairing.recordOutcome(clientIp, status);
-              },
-            }
-          : {}),
-      });
-      return;
-    }
-
-    case 'not_found':
-    default:
-      sendJson(res, 404, { ok: false, error: 'not_found' });
-      return;
+  const data = await parseValidatedBody(req, res, RotateSecretBodySchema, 'invalid_rotate_payload');
+  if (!data) return;
+  try {
+    const rotated = deps.registry.rotateSecret(machineId, data.machineSecret);
+    if (!rotated) { sendJson(res, 404, { ok: false, error: 'machine_not_found' }); return; }
+    deps.tunnelManager.disconnectMachine(machineId, 'secret_rotated', 4002);
+    deps.log({ level: 'info', event: 'machine_secret_rotated', machineId });
+    sendJson(res, 200, { ok: true, ...rotated });
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'rotate_failed' });
   }
 }
 
-export function routeUpgradeRequest(
-  req: http.IncomingMessage,
-  socket: Duplex,
-  head: Buffer,
-  deps: RouterDeps,
-): void {
-  const route = resolveRoute(req, deps.config);
+export async function routeHttpRequest(req: http.IncomingMessage, res: http.ServerResponse, deps: RouterDeps): Promise<void> {
   const clientIp = extractClientIp(req, deps.config.trustProxy, deps.config.trustedProxies);
-
-  // Per-IP rate limiting across all WebSocket upgrade routes (/tunnel/connect and proxied WS)
-  const wsRate = deps.security.wsUpgrade.consume(clientIp);
-  if (!wsRate.allowed) {
-    deps.log({
-      level: 'warn',
-      event: 'ws_upgrade_rate_limited',
-      status: 429,
-      path: req.url,
-    });
-    writeUpgradeError(
-      socket,
-      429,
-      'Too Many Requests',
-      {
-        ok: false,
-        error: 'ws_upgrade_rate_limited',
-        retryAfterSec: wsRate.retryAfterSec,
-      },
-      { 'Retry-After': String(wsRate.retryAfterSec) },
-    );
-    return;
-  }
+  const route = resolveRoute(req, deps.config);
+  if (route.kind === 'health') { handleHealth(route.path, res, deps); return; }
 
   const ipRate = deps.security.perIp.consume(clientIp);
-  if (!ipRate.allowed) {
-    writeUpgradeError(
-      socket,
-      429,
-      'Too Many Requests',
-      {
-        ok: false,
-        error: 'rate_limited',
-        retryAfterSec: ipRate.retryAfterSec,
-      },
-      { 'Retry-After': String(ipRate.retryAfterSec) },
-    );
-    return;
-  }
+  if (!ipRate.allowed) { sendRateLimited(res, 'rate_limited', ipRate.retryAfterSec); return; }
 
-  if (route.kind === 'tunnel_connect') {
-    deps.tunnelManager.handleDaemonUpgrade(req, socket, head);
-    return;
-  }
-
-  if (route.kind === 'federation') {
-    const sourceMachineId =
-      singleHeader(req.headers['x-relay-machine-id']) ?? singleHeader(req.headers['x-machine-id']);
-    const explicitRelaySecret = singleHeader(req.headers['x-relay-machine-secret']);
-    const sourceSecret = explicitRelaySecret
-      ? extractBearerToken(explicitRelaySecret) ?? explicitRelaySecret
-      : extractBearerToken(req.headers.authorization);
-
-    if (!sourceMachineId || !sourceSecret || !deps.registry.verify(sourceMachineId, sourceSecret)) {
-      deps.log({ level: 'warn', event: 'federation_ws_auth_failed', machineId: route.targetMachineId });
-      writeUpgradeError(socket, 401, 'Unauthorized', {
-        ok: false,
-        error: 'invalid_federation_credentials',
-      });
+  switch (route.kind) {
+    case 'metrics': handleMetrics(req, res, deps); return;
+    case 'machine_register': await handleMachineRegister(req, res, clientIp, deps); return;
+    case 'machine_delete': await handleMachineManage('delete', req, res, route.machineId, deps); return;
+    case 'machine_rotate_secret': await handleMachineManage('rotate', req, res, route.machineId, deps); return;
+    case 'push_send': await handlePushSendHttp(req, res, deps); return;
+    case 'tunnel_connect': sendJson(res, 426, { ok: false, error: 'websocket_upgrade_required' }); return;
+    case 'federation': {
+      const auth = authorizeFederation(req, route.targetMachineId, deps, false);
+      if (!auth.ok) {
+        if (auth.retryAfterSec !== undefined) sendRateLimited(res, auth.error, auth.retryAfterSec);
+        else sendJson(res, auth.status, { ok: false, error: auth.error });
+        return;
+      }
+      deps.log({ level: 'info', event: 'federation_proxy', machineId: route.targetMachineId, method: req.method, path: route.targetPath });
+      deps.tunnelManager.proxyHttpRequest(route.targetMachineId, req, res, buildProxyOptions(req, clientIp, route.targetPath, deps));
       return;
     }
-
-    if (!deps.registry.canFederate(sourceMachineId, route.targetMachineId)) {
-      deps.log({
-        level: 'warn',
-        event: 'federation_ws_forbidden',
-        machineId: route.targetMachineId,
-        reason: 'account_mismatch',
-      });
-      writeUpgradeError(socket, 403, 'Forbidden', {
-        ok: false,
-        error: 'federation_forbidden',
-      });
-      return;
-    }
-
-    const machineRate = deps.security.perMachine.consume(`fed:${route.targetMachineId}`);
-    if (!machineRate.allowed) {
-      writeUpgradeError(
-        socket,
-        429,
-        'Too Many Requests',
-        {
-          ok: false,
-          error: 'rate_limited',
-          retryAfterSec: machineRate.retryAfterSec,
-        },
-        { 'Retry-After': String(machineRate.retryAfterSec) },
+    case 'machine_proxy': {
+      const machineRate = deps.security.perMachine.consume(route.machineId);
+      if (!machineRate.allowed) { sendRateLimited(res, 'machine_rate_limited', machineRate.retryAfterSec); return; }
+      const isPairing = req.method === 'POST' && isPairingEndpoint(route.targetPath);
+      if (isPairing) {
+        const check = deps.security.pairing.checkBeforeRequest(clientIp);
+        if (check.status !== 'ok') {
+          const status = check.status === 'locked' ? 423 : 429;
+          const event = check.status === 'locked' ? 'pairing_locked' : 'pairing_rate_limited';
+          deps.log({ level: 'warn', event, machineId: route.machineId, status });
+          sendRateLimited(res, event, check.retryAfterSec, status);
+          return;
+        }
+      }
+      deps.log({ level: 'info', event: 'proxy_http', machineId: route.machineId, method: req.method, path: route.targetPath });
+      deps.tunnelManager.proxyHttpRequest(
+        route.machineId,
+        req,
+        res,
+        buildProxyOptions(req, clientIp, route.targetPath, deps, {
+          ...(route.forwardedPrefix ? { forwardedPrefix: route.forwardedPrefix } : {}),
+          ...(isPairing ? { onResponseStatus: (s) => deps.security.pairing.recordOutcome(clientIp, s) } : {}),
+        }),
       );
       return;
     }
+    default:
+      sendJson(res, 404, { ok: false, error: 'not_found' });
+  }
+}
 
-    // Strip relay-only federation secret header before forwarding to target DevNode
-    delete req.headers['x-relay-machine-secret'];
+export function routeUpgradeRequest(req: http.IncomingMessage, socket: Duplex, head: Buffer, deps: RouterDeps): void {
+  const route = resolveRoute(req, deps.config);
+  const clientIp = extractClientIp(req, deps.config.trustProxy, deps.config.trustedProxies);
 
-    const forwardedProto = resolveRequestProto(req, deps.config);
-    const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
+  const wsRate = deps.security.wsUpgrade.consume(clientIp);
+  if (!wsRate.allowed) {
+    deps.log({ level: 'warn', event: 'ws_upgrade_rate_limited', status: 429, path: req.url });
+    upgradeRateLimited(socket, 'ws_upgrade_rate_limited', wsRate.retryAfterSec);
+    return;
+  }
+  const ipRate = deps.security.perIp.consume(clientIp);
+  if (!ipRate.allowed) { upgradeRateLimited(socket, 'rate_limited', ipRate.retryAfterSec); return; }
 
-    deps.log({
-      level: 'info',
-      event: 'federation_ws',
-      machineId: route.targetMachineId,
-      path: route.targetPath,
-    });
+  if (route.kind === 'tunnel_connect') { deps.tunnelManager.handleDaemonUpgrade(req, socket, head); return; }
 
-    deps.tunnelManager.proxyWebSocketUpgrade(route.targetMachineId, req, socket, head, {
-      targetPath: route.targetPath,
-      forwardedProto,
-      forwardedHost,
-      forwardedFor: clientIp,
-    });
+  if (route.kind === 'federation') {
+    const auth = authorizeFederation(req, route.targetMachineId, deps, true);
+    if (!auth.ok) {
+      if (auth.retryAfterSec !== undefined) upgradeRateLimited(socket, auth.error, auth.retryAfterSec);
+      else writeUpgradeError(socket, auth.status, auth.text, { ok: false, error: auth.error });
+      return;
+    }
+    deps.log({ level: 'info', event: 'federation_ws', machineId: route.targetMachineId, path: route.targetPath });
+    deps.tunnelManager.proxyWebSocketUpgrade(route.targetMachineId, req, socket, head, buildProxyOptions(req, clientIp, route.targetPath, deps));
     return;
   }
 
   if (route.kind === 'machine_proxy') {
     const machineRate = deps.security.perMachine.consume(route.machineId);
-    if (!machineRate.allowed) {
-      writeUpgradeError(
-        socket,
-        429,
-        'Too Many Requests',
-        {
-          ok: false,
-          error: 'machine_rate_limited',
-          retryAfterSec: machineRate.retryAfterSec,
-        },
-        { 'Retry-After': String(machineRate.retryAfterSec) },
-      );
-      return;
-    }
-
-    const forwardedProto = resolveRequestProto(req, deps.config);
-    const forwardedHost = resolveEffectiveHost(req, deps.config.trustProxy, deps.config.trustedProxies);
-
-    deps.log({
-      level: 'info',
-      event: 'proxy_ws',
-      machineId: route.machineId,
-      path: route.targetPath,
-    });
-
-    deps.tunnelManager.proxyWebSocketUpgrade(route.machineId, req, socket, head, {
-      targetPath: route.targetPath,
-      forwardedProto,
-      forwardedHost,
-      forwardedFor: clientIp,
-      ...(route.forwardedPrefix ? { forwardedPrefix: route.forwardedPrefix } : {}),
-    });
+    if (!machineRate.allowed) { upgradeRateLimited(socket, 'machine_rate_limited', machineRate.retryAfterSec); return; }
+    deps.log({ level: 'info', event: 'proxy_ws', machineId: route.machineId, path: route.targetPath });
+    deps.tunnelManager.proxyWebSocketUpgrade(
+      route.machineId,
+      req,
+      socket,
+      head,
+      buildProxyOptions(req, clientIp, route.targetPath, deps, route.forwardedPrefix ? { forwardedPrefix: route.forwardedPrefix } : undefined),
+    );
     return;
   }
 
