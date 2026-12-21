@@ -63,7 +63,7 @@ EXTRA_NODE_FLAGS=()
 if [ "\$NODE_MAJOR" -eq 22 ] && [ "\$NODE_MINOR" -ge 5 ] && [ "\$NODE_MINOR" -lt 13 ]; then
   EXTRA_NODE_FLAGS+=(--experimental-sqlite)
 fi
-exec "\$NODE_BIN" "\${EXTRA_NODE_FLAGS[@]}" "${DAEMON_CLI}" "\$@"
+exec "\$NODE_BIN" \${EXTRA_NODE_FLAGS[@]+"\${EXTRA_NODE_FLAGS[@]}"} "${DAEMON_CLI}" "\$@"
 EOF
   chmod +x "$APP/Contents/Resources/bin/ax-devstudio"
 fi

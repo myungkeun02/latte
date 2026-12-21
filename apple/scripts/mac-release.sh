@@ -109,7 +109,7 @@ elif [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 13 ]; then
   EXTRA_NODE_FLAGS+=(--experimental-sqlite)
 fi
 
-exec "$NODE_BIN" "${EXTRA_NODE_FLAGS[@]}" "$RES_DIR/daemon/cli.mjs" "$@"
+exec "$NODE_BIN" ${EXTRA_NODE_FLAGS[@]+"${EXTRA_NODE_FLAGS[@]}"} "$RES_DIR/daemon/cli.mjs" "$@"
 EOF
 chmod +x "$BIN_RES/ax-devstudio"
 
