@@ -1,6 +1,6 @@
 cask "latte" do
-  version "0.1.0"
-  sha256 :no_check
+  version "0.2.0"
+  sha256 "ffd021a907e0bfa4a2d2a5f0596f44bfb0b218f5b886f217c984af7f02cc77bd"
 
   url "https://github.com/myungkeun02/latte/releases/download/v#{version}/Latte-v#{version}-macOS-arm64.zip"
   name "Latte"
