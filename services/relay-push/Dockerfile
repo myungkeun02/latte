@@ -24,7 +24,17 @@ ENV NODE_ENV=production
 ENV RELAY_HOST=0.0.0.0
 ENV RELAY_PORT=8787
 
-RUN addgroup -S relay && adduser -S -G relay relay \
+RUN apk upgrade --no-cache \
+  && rm -rf /usr/local/lib/node_modules \
+            /usr/local/bin/npm \
+            /usr/local/bin/npx \
+            /usr/local/bin/corepack \
+            /usr/local/bin/yarn \
+            /usr/local/bin/yarnpkg \
+            /usr/local/bin/pnpm \
+            /usr/local/bin/pnpx \
+            /opt/yarn* \
+  && addgroup -S relay && adduser -S -G relay relay \
   && mkdir -p /data /secrets \
   && chown -R relay:relay /data /secrets
 

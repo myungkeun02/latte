@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { RelayLogger } from './security.js';
 
 export const DEFAULT_REGISTRY_MAX_MACHINES = 5_000;
+export const DEFAULT_SECRET_ROTATION_GRACE_MS = 24 * 60 * 60_000;
 const DEFAULT_PERSIST_DEBOUNCE_MS = 500;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
@@ -17,6 +18,8 @@ export const RESERVED_MACHINE_IDS: ReadonlySet<string> = new Set([
 export interface MachineRecord {
   machineId: string;
   secretHash: string;
+  previousSecretHash?: string;
+  previousSecretExpiresAt?: string;
   accountId?: string;
   label?: string;
   createdAt: string;
@@ -42,6 +45,12 @@ export interface RotatedMachineSecretResult {
   machineId: string;
   machineSecret: string;
   rotatedAt: string;
+  previousSecretExpiresAt?: string;
+}
+
+export interface RotateSecretOptions {
+  /** Grace window in ms during which the previous secret remains accepted. Defaults to 24h; pass 0 for immediate revocation. */
+  graceWindowMs?: number;
 }
 
 export interface SeedMachineConfig extends RegisterMachineInput {
@@ -143,20 +152,52 @@ export class RelayMachineRegistry {
     return true;
   }
 
-  rotateSecret(machineId: string, nextSecret?: string): RotatedMachineSecretResult | null {
+  rotateSecret(
+    machineId: string,
+    nextSecret?: string,
+    options?: RotateSecretOptions,
+  ): RotatedMachineSecretResult | null {
     const normalized = machineId.toLowerCase();
     const record = this.records.get(normalized);
     if (!record) return null;
     const machineSecret = nextSecret ?? generateMachineSecret();
     if (machineSecret.length < 16) throw new Error('machineSecret must be at least 16 characters');
+
+    const nowDate = this.now();
+    const graceWindowMs = Math.max(0, options?.graceWindowMs ?? DEFAULT_SECRET_ROTATION_GRACE_MS);
+    const oldHash = record.secretHash;
     record.secretHash = hashMachineSecret(machineSecret);
+
+    if (graceWindowMs > 0) {
+      record.previousSecretHash = oldHash;
+      record.previousSecretExpiresAt = new Date(nowDate.getTime() + graceWindowMs).toISOString();
+    } else {
+      delete record.previousSecretHash;
+      delete record.previousSecretExpiresAt;
+    }
+
     this.persistToDiskSync();
-    return { machineId: normalized, machineSecret, rotatedAt: this.now().toISOString() };
+    return {
+      machineId: normalized,
+      machineSecret,
+      rotatedAt: nowDate.toISOString(),
+      ...(record.previousSecretExpiresAt ? { previousSecretExpiresAt: record.previousSecretExpiresAt } : {}),
+    };
   }
 
   verify(machineId: string, secret: string): boolean {
     const record = machineId && secret ? this.records.get(machineId.toLowerCase()) : undefined;
-    return record ? constantTimeHexEqual(record.secretHash, hashMachineSecret(secret)) : false;
+    if (!record) return false;
+    const candidateHash = hashMachineSecret(secret);
+    const matchesCurrent = constantTimeHexEqual(record.secretHash, candidateHash);
+    let matchesPrevious = false;
+    if (record.previousSecretHash && record.previousSecretExpiresAt) {
+      const expiresMs = Date.parse(record.previousSecretExpiresAt);
+      if (Number.isFinite(expiresMs) && this.now().getTime() < expiresMs) {
+        matchesPrevious = constantTimeHexEqual(record.previousSecretHash, candidateHash);
+      }
+    }
+    return matchesCurrent || matchesPrevious;
   }
 
   touchLastSeen(machineId: string): void {
@@ -240,7 +281,20 @@ export class RelayMachineRegistry {
       }
       for (const m of parsed.machines) {
         if (m && isValidMachineId(m.machineId) && typeof m.secretHash === 'string' && SHA256_HEX_RE.test(m.secretHash)) {
-          this.records.set(m.machineId, m);
+          const hasValidPrev =
+            typeof m.previousSecretHash === 'string' &&
+            SHA256_HEX_RE.test(m.previousSecretHash) &&
+            typeof m.previousSecretExpiresAt === 'string' &&
+            Number.isFinite(Date.parse(m.previousSecretExpiresAt));
+          this.records.set(m.machineId, {
+            machineId: m.machineId,
+            secretHash: m.secretHash,
+            ...(hasValidPrev ? { previousSecretHash: m.previousSecretHash, previousSecretExpiresAt: m.previousSecretExpiresAt } : {}),
+            ...(m.accountId ? { accountId: m.accountId } : {}),
+            ...(m.label ? { label: m.label } : {}),
+            createdAt: m.createdAt,
+            ...(m.lastSeenAt ? { lastSeenAt: m.lastSeenAt } : {}),
+          });
         }
       }
       this.storageError = undefined;

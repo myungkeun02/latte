@@ -2,15 +2,15 @@
  * Discovers local git repositories and real desktop coding sessions (Dev Studio, Claude Code, Codex, Antigravity).
  * Incremental tail-reading cache persisted to `dev-studio/scan-cache.json`. Strictly read-only on agents' folders.
  */
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { DesktopLinks, desktopSessionsDir } from './desktop-links.js';
 import { defaultGitRunner, readGitBranchStatus } from './git-loop.js';
+import { registerRepoDiffCache, SettledDiffCache } from './internal/diff-cache.js';
+import { execGitReadOnly } from './internal/git-exec.js';
 import { isSessionResumable } from './live-journal.js';
 import { emptyState, feedLines, titleOf, TurnBuilder, type ScanState, type TranscriptKind } from './parsers.js';
 import {
@@ -25,9 +25,12 @@ import { isNewerIso, publicCollab } from './types.js';
 
 export { HEADLESS_PROMPT_PREFIXES, isHeadlessSummary, isScratchDir, isTempDir };
 
-const execFileAsync = promisify(execFile);
 const MAX_DIFF_CHARS = 24_000;
 const MAX_PATCH_BYTES = 400 * 1024;
+const settledSnapshotCache = registerRepoDiffCache(
+  new SettledDiffCache<{ branch: string; dirtyCount: number; status: string; diffStat: string; diff: string }>(),
+);
+const settledDiffCache = registerRepoDiffCache(new SettledDiffCache<DevDiff>());
 const READ_CHUNK = 4 * 1024 * 1024;
 const FIRST_CHUNK = 64 * 1024;
 const REPO_CACHE_MS = 30_000;
@@ -82,20 +85,21 @@ export function isAllowedRepoPath(candidate: string, userHome = os.homedir(), ex
 }
 
 export async function gitCmd(cwd: string, args: string[], timeoutMs = 4000, maxBuffer = 2 * 1024 * 1024): Promise<string> {
-  try { return (await execFileAsync('git', args, { cwd, timeout: timeoutMs, maxBuffer })).stdout; }
-  catch (e) { const partial = (e as { stdout?: unknown }).stdout; return typeof partial === 'string' ? partial : ''; }
+  return (await execGitReadOnly(cwd, args, { timeoutMs, maxBuffer, priority: 'background' })).stdout;
 }
 
 export async function gitSnapshot(repoPath: string): Promise<{ branch: string; dirtyCount: number; status: string; diffStat: string; diff: string }> {
   if (!repoPath || !fsSync.existsSync(repoPath)) return { branch: '', dirtyCount: 0, status: '', diffStat: '', diff: '' };
-  const [branchRaw, statusRaw, diffStatRaw, diffRaw] = await Promise.all([
-    gitCmd(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    gitCmd(repoPath, ['status', '--short']),
-    gitCmd(repoPath, ['diff', '--stat']),
-    gitCmd(repoPath, ['diff']),
-  ]);
-  const status = statusRaw.trim();
-  return { branch: branchRaw.trim(), dirtyCount: status ? status.split('\n').filter(Boolean).length : 0, status: status.slice(0, 4000), diffStat: diffStatRaw.trim().slice(0, 4000), diff: diffRaw.slice(0, MAX_DIFF_CHARS) };
+  return settledSnapshotCache.getOrCompute(repoPath, async () => {
+    const [branchRaw, statusRaw, diffStatRaw, diffRaw] = await Promise.all([
+      gitCmd(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']),
+      gitCmd(repoPath, ['status', '--short']),
+      gitCmd(repoPath, ['diff', '--stat']),
+      gitCmd(repoPath, ['diff']),
+    ]);
+    const status = statusRaw.trim();
+    return { branch: branchRaw.trim(), dirtyCount: status ? status.split('\n').filter(Boolean).length : 0, status: status.slice(0, 4000), diffStat: diffStatRaw.trim().slice(0, 4000), diff: diffRaw.slice(0, MAX_DIFF_CHARS) };
+  });
 }
 
 const repoFilesCache = new Map<string, { at: number; files: string[] }>();
@@ -150,23 +154,25 @@ export function parseDiffFiles(numstat: string, nameStatus: string, porcelain: s
 
 export async function computeDiff(repoPath: string): Promise<DevDiff> {
   if (!repoPath || !fsSync.existsSync(repoPath)) return { stat: '', files: [], patch: '', truncated: false };
-  const base = (await gitCmd(repoPath, ['rev-parse', '--verify', '-q', 'HEAD'])).trim() ? ['HEAD'] : [];
-  const [numstat, nameStatus, porcelainRes, stat, patch] = await Promise.all([
-    gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--numstat', '-M']),
-    gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--name-status', '-M']),
-    defaultGitRunner(['-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=all'], repoPath, 15_000),
-    gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--stat']),
-    gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '-M'], 10_000, MAX_PATCH_BYTES + 64 * 1024),
-  ]);
-  const git = await readGitBranchStatus(repoPath, undefined, { precomputedPorcelain: { stdout: porcelainRes.stdout, code: porcelainRes.code } }).catch(() => undefined);
-  const buf = Buffer.from(patch, 'utf8');
-  const truncated = buf.length > MAX_PATCH_BYTES;
-  return {
-    stat: stat.trim().slice(0, 8000),
-    files: parseDiffFiles(numstat, nameStatus, porcelainRes.code === 0 ? porcelainRes.stdout : ''),
-    patch: truncated ? buf.subarray(0, MAX_PATCH_BYTES).toString('utf8') : patch,
-    truncated, ...(git ? { git } : {}),
-  };
+  return settledDiffCache.getOrCompute(repoPath, async () => {
+    const base = (await gitCmd(repoPath, ['rev-parse', '--verify', '-q', 'HEAD'])).trim() ? ['HEAD'] : [];
+    const [numstat, nameStatus, porcelainRes, stat, patch] = await Promise.all([
+      gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--numstat', '-M']),
+      gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--name-status', '-M']),
+      defaultGitRunner(['-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=all'], repoPath, 15_000),
+      gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '--stat']),
+      gitCmd(repoPath, ['-c', 'core.quotePath=false', 'diff', ...base, '-M'], 10_000, MAX_PATCH_BYTES + 64 * 1024),
+    ]);
+    const git = await readGitBranchStatus(repoPath, undefined, { precomputedPorcelain: { stdout: porcelainRes.stdout, code: porcelainRes.code } }).catch(() => undefined);
+    const buf = Buffer.from(patch, 'utf8');
+    const truncated = buf.length > MAX_PATCH_BYTES;
+    return {
+      stat: stat.trim().slice(0, 8000),
+      files: parseDiffFiles(numstat, nameStatus, porcelainRes.code === 0 ? porcelainRes.stdout : ''),
+      patch: truncated ? buf.subarray(0, MAX_PATCH_BYTES).toString('utf8') : patch,
+      truncated, ...(git ? { git } : {}),
+    };
+  });
 }
 
 const isPrimaryGitRepo = async (dir: string): Promise<boolean> =>

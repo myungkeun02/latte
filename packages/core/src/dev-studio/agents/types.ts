@@ -40,6 +40,8 @@ export interface PermissionAsk {
 
 export type PermissionDecision = 'allow' | 'allow_session' | 'deny';
 
+export type SteerResult = 'injected' | 'promptRequired' | 'unsupported';
+
 export type AgentEvent = RunEvent | { kind: 'permission'; ask: PermissionAsk };
 
 export interface AgentTurnInput {
@@ -128,6 +130,8 @@ export interface AgentConnection {
   start(): Promise<void>;
   /** Runs one turn. Only one at a time per connection. */
   prompt(input: AgentTurnInput): Promise<AgentTurnResult>;
+  /** Optional mid-turn steering for protocols that support live input injection. */
+  steer?(input: AgentTurnInput): Promise<SteerResult>;
   /** Stops the running turn (the owner's or the agent's own); the process stays up for the next one. */
   cancel(): void;
   /** Ends the process. */

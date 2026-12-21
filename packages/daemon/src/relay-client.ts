@@ -10,6 +10,11 @@ const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
 const LOW_WS_BUFFERED_BYTES = 256 * 1024;
 const DEFAULT_PING_INTERVAL_MS = 25_000;
 const DEFAULT_PONG_TIMEOUT_MS = 10_000;
+export const TUNNEL_CONN_EPOCH_HEADER = 'x-latte-conn-epoch';
+export const TUNNEL_CLOSE_AUTH_FAILED = 4401;
+export const TUNNEL_CLOSE_REPLACED = 4409;
+export const TUNNEL_CLOSE_RATE_LIMITED = 4429;
+export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 15_000;
 const BINARY_FRAME_KIND = { REQ_CHUNK: 0x01, RES_CHUNK: 0x02, WS_DATA: 0x03 } as const;
 const WS_DATA_FLAG_BINARY = 0x01;
 const HOP_BY_HOP_REQ = new Set(['connection', 'upgrade', 'keep-alive', 'transfer-encoding']);
@@ -25,6 +30,29 @@ export interface RelayPushResult {
   shouldClearToken: boolean;
   apnsId?: string;
   dryRun?: boolean;
+  retryAfterSec?: number;
+}
+
+export type TunnelCloseRecoveryAction =
+  | { action: 'stop_auth_failed'; code: number }
+  | { action: 'resync_epoch_backoff'; code: number }
+  | { action: 'cooldown'; code: number; delayMs: number }
+  | { action: 'backoff'; code: number };
+
+export function classifyTunnelCloseCode(
+  code: number,
+  rateLimitCooldownMs = DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+): TunnelCloseRecoveryAction {
+  if (code === TUNNEL_CLOSE_AUTH_FAILED) {
+    return { action: 'stop_auth_failed', code };
+  }
+  if (code === TUNNEL_CLOSE_REPLACED) {
+    return { action: 'resync_epoch_backoff', code };
+  }
+  if (code === TUNNEL_CLOSE_RATE_LIMITED) {
+    return { action: 'cooldown', code, delayMs: rateLimitCooldownMs };
+  }
+  return { action: 'backoff', code };
 }
 
 type DecodedFrame =
@@ -107,6 +135,7 @@ function decodeFrame(raw: Buffer, isBinary: boolean): DecodedFrame | null {
           ...(typeof res.reason === 'string' ? { reason: res.reason } : {}),
           ...(typeof res.apnsId === 'string' ? { apnsId: res.apnsId } : {}),
           ...(typeof res.dryRun === 'boolean' ? { dryRun: res.dryRun } : {}),
+          ...(typeof res.retryAfterSec === 'number' ? { retryAfterSec: res.retryAfterSec } : {}),
         },
       };
     }
@@ -181,10 +210,13 @@ export interface RelayTunnelClientOptions {
   preferBinary?: boolean;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  rateLimitCooldownMs?: number;
+  initialEpoch?: number;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   onStateChange?: (connected: boolean) => void;
   onAuthError?: (statusCode: number) => void;
+  onCloseAction?: (action: TunnelCloseRecoveryAction, reason: string) => void;
   onLog?: (line: string) => void;
 }
 
@@ -198,10 +230,14 @@ export class RelayTunnelClient {
   private pongTimer?: NodeJS.Timeout;
   private drainTimer?: NodeJS.Timeout;
   private reconnectAttempt = 0;
+  private connEpoch = 0;
+  private useCustomEpoch = false;
+  private firstConnectPending = false;
   private readonly localHost: string;
   private readonly preferBinary: boolean;
   private readonly pingIntervalMs: number;
   private readonly pongTimeoutMs: number;
+  private readonly rateLimitCooldownMs: number;
   private readonly httpStreams = new Map<string, { req: http.ClientRequest; cancel: () => void }>();
   private readonly wsStreams = new Map<string, WebSocket>();
   private readonly pausedResumers = new Set<() => void>();
@@ -212,10 +248,17 @@ export class RelayTunnelClient {
     this.preferBinary = opts.preferBinary ?? true;
     this.pingIntervalMs = opts.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS;
     this.pongTimeoutMs = opts.pongTimeoutMs ?? DEFAULT_PONG_TIMEOUT_MS;
+    this.rateLimitCooldownMs = opts.rateLimitCooldownMs ?? DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+    if (opts.initialEpoch !== undefined && Number.isSafeInteger(opts.initialEpoch) && opts.initialEpoch >= 0) {
+      this.connEpoch = opts.initialEpoch;
+      this.useCustomEpoch = true;
+      this.firstConnectPending = true;
+    }
   }
 
   get isConnected(): boolean { return this.connected && Boolean(this.ws?.readyState === WebSocket.OPEN); }
   get authRejected(): boolean { return this.authRejectedCode !== undefined; }
+  get connectionEpoch(): number { return this.connEpoch; }
 
   start(): void {
     this.stopped = false;
@@ -251,10 +294,31 @@ export class RelayTunnelClient {
     });
   }
 
+  private nextConnectionEpoch(): number {
+    if (this.useCustomEpoch && this.firstConnectPending) {
+      this.firstConnectPending = false;
+      return this.connEpoch;
+    }
+    this.connEpoch = this.useCustomEpoch
+      ? this.connEpoch + 1
+      : Math.max(this.connEpoch + 1, Date.now());
+    return this.connEpoch;
+  }
+
+  private resyncConnectionEpoch(): void {
+    this.useCustomEpoch = false;
+    this.firstConnectPending = false;
+    this.connEpoch = Math.max(this.connEpoch + 1, Date.now());
+  }
+
   private connect(): void {
     if (this.stopped) return;
+    const epoch = this.nextConnectionEpoch();
     const ws = new WebSocket(buildRelayWsUrl(this.opts.relayUrl, this.opts.machineId, this.preferBinary), {
-      headers: { Authorization: `Bearer ${this.opts.machineSecret}` },
+      headers: {
+        Authorization: `Bearer ${this.opts.machineSecret}`,
+        [TUNNEL_CONN_EPOCH_HEADER]: String(epoch),
+      },
       handshakeTimeout: 15_000,
     });
     this.ws = ws;
@@ -264,7 +328,7 @@ export class RelayTunnelClient {
       this.authRejectedCode = undefined;
       this.reconnectAttempt = 0;
       this.startHeartbeat(ws);
-      this.opts.onLog?.(`[relay] connected to ${this.opts.relayUrl} as ${this.opts.machineId}`);
+      this.opts.onLog?.(`[relay] connected to ${this.opts.relayUrl} as ${this.opts.machineId} (epoch=${epoch})`);
       this.opts.onStateChange?.(true);
     });
 
@@ -275,7 +339,10 @@ export class RelayTunnelClient {
       this.connected = false;
       this.opts.onStateChange?.(false);
       if (code === 401 || code === 403) this.handleAuthRejection(code);
-      else {
+      else if (code === 429) {
+        this.opts.onLog?.(`[relay] rate-limited (HTTP 429) during tunnel handshake; cooling down ${this.rateLimitCooldownMs}ms`);
+        if (!this.stopped) this.scheduleReconnect(this.rateLimitCooldownMs);
+      } else {
         this.opts.onLog?.(`[relay] unexpected HTTP response ${code} during tunnel handshake`);
         if (!this.stopped) this.scheduleReconnect();
       }
@@ -295,7 +362,27 @@ export class RelayTunnelClient {
       this.opts.onStateChange?.(false);
       const reason = reasonBuf?.toString('utf8') || '';
       this.opts.onLog?.(`[relay] disconnected (code=${code}${reason ? ` reason=${reason}` : ''})`);
-      if (!this.stopped) this.scheduleReconnect();
+      if (this.stopped) return;
+
+      const recovery = classifyTunnelCloseCode(code, this.rateLimitCooldownMs);
+      this.opts.onCloseAction?.(recovery, reason);
+      switch (recovery.action) {
+        case 'stop_auth_failed':
+          this.handleAuthRejection(recovery.code);
+          return;
+        case 'resync_epoch_backoff':
+          this.resyncConnectionEpoch();
+          this.opts.onLog?.(`[relay] connection replaced (4409); resynced epoch=${this.connEpoch} and backing off`);
+          this.scheduleReconnect();
+          return;
+        case 'cooldown':
+          this.opts.onLog?.(`[relay] rate-limited (4429); cooling down ${recovery.delayMs}ms before reconnect`);
+          this.scheduleReconnect(recovery.delayMs);
+          return;
+        case 'backoff':
+          this.scheduleReconnect();
+          return;
+      }
     });
 
     ws.on('error', (err) => {
@@ -366,11 +453,16 @@ export class RelayTunnelClient {
     this.opts.onAuthError?.(statusCode);
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(fixedDelayMs?: number): void {
     if (this.stopped || this.reconnectTimer) return;
-    const exp = Math.min(this.opts.reconnectMaxMs ?? 30_000, (this.opts.reconnectBaseMs ?? 1000) * 2 ** Math.min(this.reconnectAttempt++, 6));
-    const jitter = Math.round(exp * (0.8 + Math.random() * 0.4));
-    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connect(); }, jitter);
+    const delayMs =
+      fixedDelayMs !== undefined
+        ? Math.max(0, Math.round(fixedDelayMs))
+        : Math.round(
+            Math.min(this.opts.reconnectMaxMs ?? 30_000, (this.opts.reconnectBaseMs ?? 1000) * 2 ** Math.min(this.reconnectAttempt++, 6)) *
+              (0.8 + Math.random() * 0.4),
+          );
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = undefined; this.connect(); }, delayMs);
     this.reconnectTimer.unref?.();
   }
 

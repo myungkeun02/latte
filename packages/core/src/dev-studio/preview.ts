@@ -16,9 +16,11 @@ export const OWN_PORTS = new Set([47617, 47618, 47619]);
 const MAX_PROXY_BODY = 20 * 1024 * 1024;
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'authorization', 'cookie', 'content-length', 'accept-encoding', 'origin', 'referer']);
 const LOOPBACK_PORT_RE = /^(\*|127\.0\.0\.1|localhost|\[::1\]|\[::\]|0\.0\.0\.0|::1?):(\d+)$/;
+const NETSTAT_LOCAL_RE = /^(?:\*|127\.0\.0\.1|0\.0\.0\.0|::1?|\[::1?\]|\[::\])[.:](\d+)$/;
+export const LSOF_LISTEN_ARGS = ['-O', '-b', '-w', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcnd'] as const;
 
 export type Exec = (bin: string, args: string[], timeoutMs: number) => Promise<string>;
-export interface LsofListener { port: number; pid?: number; command?: string }
+export interface LsofListener { port: number; pid?: number; command?: string; socketId?: string }
 export interface ProxyRequest { method: string; port: number; path: string; headers: http.IncomingHttpHeaders; body: Buffer; timeoutMs?: number; ownPorts?: ReadonlySet<number> }
 export interface ProxyResponse { status: number; headers: Record<string, string>; body: Buffer }
 
@@ -44,17 +46,36 @@ export function parseSimctlBooted(json: string, host: HostId): DevSimulator[] {
 
 export function parseLsofListeners(out: string, exclude: Set<number> = OWN_PORTS): LsofListener[] {
   const byPort = new Map<number, LsofListener>();
-  let pid: number | undefined, cmd: string | undefined;
+  let pid: number | undefined, cmd: string | undefined, socketId: string | undefined;
   scanLsof(out, (tag, val) => {
-    if (tag === 'p') { pid = posInt(val); cmd = undefined; }
+    if (tag === 'p') { pid = posInt(val); cmd = undefined; socketId = undefined; }
     else if (tag === 'c') cmd = val || undefined;
+    else if (tag === 'f') socketId = undefined;
+    else if (tag === 'd') socketId = val || undefined;
     else if (tag === 'n') {
       const port = Number(LOOPBACK_PORT_RE.exec(val)?.[2] ?? 0);
       if (port >= 3000 && port <= 9999 && !exclude.has(port) && !byPort.has(port)) {
-        byPort.set(port, { port, ...(pid !== undefined ? { pid } : {}), ...(cmd ? { command: cmd } : {}) });
+        byPort.set(port, {
+          port,
+          ...(pid !== undefined ? { pid } : {}),
+          ...(cmd ? { command: cmd } : {}),
+          ...(socketId ? { socketId } : {}),
+        });
       }
     }
   });
+  return [...byPort.values()].sort((a, b) => a.port - b.port);
+}
+
+/** Parses `netstat -aln -p tcp` LISTEN rows as a non-blocking fallback when `lsof` fails or returns empty. */
+export function parseNetstatListeners(out: string, exclude: Set<number> = OWN_PORTS): LsofListener[] {
+  const byPort = new Map<number, LsofListener>();
+  for (const raw of out.split('\n')) {
+    const cols = raw.trim().split(/\s+/);
+    if (cols.length < 6 || !cols[0]!.toLowerCase().startsWith('tcp') || cols.at(-1)?.toUpperCase() !== 'LISTEN') continue;
+    const port = Number(NETSTAT_LOCAL_RE.exec(cols[3] ?? '')?.[1] ?? 0);
+    if (port >= 3000 && port <= 9999 && !exclude.has(port) && !byPort.has(port)) byPort.set(port, { port });
+  }
   return [...byPort.values()].sort((a, b) => a.port - b.port);
 }
 
@@ -95,12 +116,15 @@ export class PreviewService {
     const tNow = this.now();
     if (this.webCache && tNow - this.webCache.at < 3000) return this.webCache.value;
     const value = (async () => {
-      const listeners = parseLsofListeners(await this.execOut('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn'], 5000), this.ownPorts).slice(0, 20);
-      const keyOf = (l: LsofListener) => `${l.pid}:${l.command ?? ''}`;
+      let listeners = parseLsofListeners(await this.execOut('lsof', [...LSOF_LISTEN_ARGS], 5000), this.ownPorts).slice(0, 20);
+      if (!listeners.length) {
+        listeners = parseNetstatListeners(await this.execOut('netstat', ['-aln', '-p', 'tcp'], 3000), this.ownPorts).slice(0, 20);
+      }
+      const keyOf = (l: LsofListener) => (l.socketId ? `${l.pid}:${l.socketId}` : `${l.pid}:${l.command ?? ''}`);
       const active = new Set(listeners.filter((l) => l.pid !== undefined).map(keyOf));
       for (const [k, e] of this.pidCwdCache) if (!active.has(k) || tNow - e.at >= PreviewService.PID_CWD_TTL_MS) this.pidCwdCache.delete(k);
       const missing = [...new Set(listeners.filter((l) => l.pid !== undefined && !this.pidCwdCache.has(keyOf(l))).map((l) => l.pid!))];
-      const fetched = missing.length ? parseLsofCwds(await this.execOut('lsof', ['-nP', '-w', '-a', '-p', missing.join(','), '-d', 'cwd', '-Fpn'], 3000)) : new Map<number, string>();
+      const fetched = missing.length ? parseLsofCwds(await this.execOut('lsof', ['-O', '-b', '-w', '-nP', '-a', '-p', missing.join(','), '-d', 'cwd', '-Fpn'], 3000)) : new Map<number, string>();
       if (missing.length) for (const l of listeners) if (l.pid !== undefined && !this.pidCwdCache.has(keyOf(l))) lruSet(this.pidCwdCache, keyOf(l), { cwd: fetched.get(l.pid), at: tNow }, PreviewService.MAX_PID_CWD_CACHE);
       const cwds = listeners.map((l) => { const raw = l.pid !== undefined ? (fetched.get(l.pid) ?? this.pidCwdCache.get(keyOf(l))?.cwd) : undefined; return raw && (!this.isAllowedCwd || this.isAllowedCwd(raw)) ? raw : undefined; });
       return Promise.all(listeners.map(async (l, i) => {

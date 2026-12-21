@@ -36,6 +36,15 @@ export interface LiveActivityPushInput {
   alert?: { title: string; body: string; sound?: string };
 }
 
+export interface BackgroundPushInput {
+  token: string;
+  environment: 'development' | 'production';
+  topic: string;
+  collapseId?: string;
+  priority?: 5 | 10;
+  data?: Record<string, unknown>;
+}
+
 export interface NotificationPreferences {
   notifyChat: boolean;
   notifyApprovals: boolean;
@@ -114,6 +123,21 @@ export class RelayPushClient {
     });
   }
 
+  async sendBackground(input: BackgroundPushInput, deviceId?: string): Promise<RelayPushResult> {
+    const { collapseId, priority, data, ...base } = input;
+    return this.dispatch(
+      {
+        kind: 'background',
+        ...base,
+        ...(collapseId ? { collapseId } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(data ? { data } : {}),
+      },
+      deviceId,
+      input.token,
+    );
+  }
+
   private async dispatch(payload: Record<string, unknown>, deviceId?: string, token?: string): Promise<RelayPushResult> {
     let result: RelayPushResult;
     if (this.tunnel?.isConnected) {
@@ -175,6 +199,7 @@ interface SeenSession {
   perms: Set<string>;
   asks: Set<string>;
   lastDoneAt?: number;
+  activeWaitingCollapseId?: string;
 }
 
 export interface DevAlertMonitorOptions {
@@ -228,19 +253,30 @@ export class DevAlertMonitor {
           : s.waiting.kind === 'proposal'
             ? { set: entry.perms, category: 'AX_OPEN' as const, ck: 'wait', prefix: '제안 확인', idKey: 'proposalId', kind: 'dev_proposal' }
             : { set: entry.perms, category: 'DEV_PERM' as const, ck: 'wait', prefix: '승인 대기중', idKey: 'permId', kind: 'dev_perm' };
+      const collapseId = `dev-${spec.ck}:${sha1Short(s.id)}`;
+      if (entry.activeWaitingCollapseId && entry.activeWaitingCollapseId !== collapseId) {
+        const staleCollapseId = entry.activeWaitingCollapseId;
+        entry.activeWaitingCollapseId = undefined;
+        await this.broadcastDismiss(staleCollapseId, s.id);
+      }
       if (!spec.set.has(wid)) {
         spec.set.add(wid);
         if (allowApprovals) {
-          await this.broadcastAlert({
+          const sent = await this.broadcastAlert({
             category: spec.category,
-            collapseId: `dev-${spec.ck}:${sha1Short(s.id)}`,
+            collapseId,
             interruptionLevel: 'time-sensitive',
             threadId: s.id,
             alert: { title: `${spec.prefix} · ${shortTitle(s)}`, body: waitingLineOf(s.waiting) },
             data: { devSession: s.id, [spec.idKey]: wid, kind: spec.kind },
           });
+          if (sent) entry.activeWaitingCollapseId = collapseId;
         }
       }
+    } else if (entry.activeWaitingCollapseId) {
+      const collapseId = entry.activeWaitingCollapseId;
+      entry.activeWaitingCollapseId = undefined;
+      await this.broadcastDismiss(collapseId, s.id);
     }
 
     if (wasRunning && !running) {
@@ -285,11 +321,33 @@ export class DevAlertMonitor {
     }
   }
 
-  private async broadcastAlert(input: Omit<AlertPushInput, 'token' | 'environment' | 'topic'>): Promise<void> {
-    if (!this.opts.push.enabled) return;
+  private async broadcastAlert(input: Omit<AlertPushInput, 'token' | 'environment' | 'topic'>): Promise<boolean> {
+    if (!this.opts.push.enabled) return false;
+    let sentAny = false;
     for (const d of await this.opts.devices.listActive()) {
       if (!d.push || this.opts.hasActiveStream(d.id)) continue;
+      sentAny = true;
       await this.opts.push.sendAlert({ ...input, token: d.push.token, environment: d.push.environment, topic: d.push.topic }, d.id).catch(() => undefined);
+    }
+    return sentAny;
+  }
+
+  private async broadcastDismiss(collapseId: string, devSession: string): Promise<void> {
+    if (!this.opts.push.enabled) return;
+    for (const d of await this.opts.devices.listActive()) {
+      if (!d.push) continue;
+      await this.opts.push
+        .sendBackground(
+          {
+            token: d.push.token,
+            environment: d.push.environment,
+            topic: d.push.topic,
+            collapseId,
+            data: { action: 'dismiss', collapseId, devSession },
+          },
+          d.id,
+        )
+        .catch(() => undefined);
     }
   }
 }

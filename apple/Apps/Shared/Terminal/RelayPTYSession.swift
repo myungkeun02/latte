@@ -107,6 +107,8 @@ final class RelayPTYSession: Identifiable {
     @ObservationIgnored private var urlSession: URLSession?
     @ObservationIgnored private var receiveTask: Task<Void, Never>?
     @ObservationIgnored private var pingTask: Task<Void, Never>?
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var probeID: UUID?
     @ObservationIgnored private var commandTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var client: APIClient?
@@ -114,10 +116,15 @@ final class RelayPTYSession: Identifiable {
     @ObservationIgnored private var resumeCommand: String?
     @ObservationIgnored private var sentInitialCommand = false
     @ObservationIgnored private var sawShellReadyOrOutput = false
+    @ObservationIgnored private var lastInboundAt: Date = .distantPast
+    @ObservationIgnored private var writeCoalescer: PTYWriteCoalescer!
 
     init(sessionId: String, mode: RelayPTYMode) {
         self.sessionId = sessionId
         self.mode = mode
+        self.writeCoalescer = PTYWriteCoalescer { [weak self] bytes in
+            self?.terminalView?.feed(byteArray: bytes[...])
+        }
     }
 
     // MARK: Connect
@@ -178,13 +185,63 @@ final class RelayPTYSession: Identifiable {
     }
 
     private func tearDownSocket() {
+        writeCoalescer.flushNow()
         receiveTask?.cancel(); receiveTask = nil
         pingTask?.cancel(); pingTask = nil
+        probeTask?.cancel(); probeTask = nil; probeID = nil
         commandTask?.cancel(); commandTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
+    }
+
+    /// Decisive foreground probe: sends an immediate WebSocket ping with a 1.5s timeout on LAN/localhost
+    /// or 4.0s on Relay, skipping if inbound data arrived within the last 1.5s. Eliminates frozen half-open
+    /// iOS sockets after app resume without waiting for the 25s keepalive interval.
+    func notifyForeground() {
+        guard state == .connected, let task = socket else { return }
+        if Date.now.timeIntervalSince(lastInboundAt) < 1.5 { return }
+        probeTask?.cancel()
+        let gen = generation
+        let pid = UUID()
+        probeID = pid
+        let timeout: Duration = Self.isLocalOrLAN(client?.config.baseURL) ? .milliseconds(1500) : .milliseconds(4000)
+        probeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled, let self, self.generation == gen, self.probeID == pid, self.state == .connected else { return }
+            self.probeID = nil
+            self.probeTask = nil
+            self.reconnect()
+        }
+        task.sendPing { [weak self] err in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == gen, self.probeID == pid else { return }
+                self.probeID = nil
+                self.probeTask?.cancel()
+                self.probeTask = nil
+                guard self.state == .connected else { return }
+                if err != nil {
+                    self.reconnect()
+                } else {
+                    self.lastInboundAt = .now
+                }
+            }
+        }
+    }
+
+    static func isLocalOrLAN(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return false }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") || host.hasPrefix("127.") || host.hasPrefix("10.") || host.hasPrefix("192.168.") {
+            return true
+        }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
     }
 
     static func socketURL(base: URL, sessionId: String, mode: RelayPTYMode, cols: Int, rows: Int, cwd: String?) -> URL? {
@@ -245,7 +302,9 @@ final class RelayPTYSession: Identifiable {
     private func didOpen(generation gen: Int) {
         guard gen == generation else { return }
         state = .connected
-        lastActivity = .now
+        let now = Date.now
+        lastActivity = now
+        lastInboundAt = now
         sendResize()
         if let task = socket { startPingLoop(task: task, generation: gen) }
         // Fallback timer: if a quiet login shell produces neither `ready` nor initial prompt within 1.8s, dispatch resumeCommand.
@@ -339,7 +398,14 @@ final class RelayPTYSession: Identifiable {
     }
 
     private func handle(_ message: URLSessionWebSocketTask.Message, generation gen: Int) {
-        lastActivity = .now
+        let now = Date.now
+        lastActivity = now
+        lastInboundAt = now
+        if probeID != nil {
+            probeID = nil
+            probeTask?.cancel()
+            probeTask = nil
+        }
         if state == .connecting { state = .connected }
         switch message {
         case .data(let data):
@@ -394,11 +460,14 @@ final class RelayPTYSession: Identifiable {
             if let nl = history[cut...].prefix(4096).firstIndex(of: 0x0A) { cut = nl + 1 }
             history.removeFirst(cut)
         }
-        terminalView?.feed(byteArray: bytes[...])
+        if terminalView != nil {
+            writeCoalescer.enqueue(bytes)
+        }
     }
 
     func attach(_ view: SwiftTerm.TerminalView) {
         guard terminalView !== view else { return }
+        writeCoalescer.reset()
         terminalView = view
         if !history.isEmpty { view.feed(byteArray: history[...]) }
         let t = view.getTerminal()
@@ -406,13 +475,17 @@ final class RelayPTYSession: Identifiable {
     }
 
     func detach(_ view: SwiftTerm.TerminalView) {
-        if terminalView === view { terminalView = nil }
+        if terminalView === view {
+            writeCoalescer.reset()
+            terminalView = nil
+        }
     }
 
     // MARK: Input (with send-error auto-reconnect)
 
     func sendInput(_ data: Data) {
         guard let socket, state.isLive, !data.isEmpty else { return }
+        writeCoalescer.markInteractive()
         let gen = generation
         lastActivity = .now
         socket.send(.data(data)) { [weak self] err in
@@ -447,8 +520,85 @@ final class RelayPTYSession: Identifiable {
     }
 
     func clearScrollback() {
+        writeCoalescer.reset()
         history.removeAll()
         terminalView?.feed(text: "\u{1B}[2J\u{1B}[3J\u{1B}[H")
+    }
+}
+
+/// Adaptive PTY output write coalescer:
+/// - Flushes the first chunk after idle immediately for instant interactive response.
+/// - Coalesces continuous bulk output at 48ms (flushing immediately above 512 KB).
+/// - Drops the flush window to 16ms (60fps) for 180ms after user input (`markInteractive()`).
+@MainActor
+private final class PTYWriteCoalescer {
+    static let bulkWindowMs = 48
+    static let interactiveWindowMs = 16
+    static let interactiveHoldSeconds: TimeInterval = 0.180
+    static let maxBufferBytes = 512 * 1024
+
+    private let onFlush: ([UInt8]) -> Void
+    private var buffer: [UInt8] = []
+    private var flushTask: Task<Void, Never>?
+    private var scheduledWindowMs = 0
+    private var lastFlushAt: Date = .distantPast
+    private var interactiveUntil: Date = .distantPast
+
+    init(onFlush: @escaping ([UInt8]) -> Void) {
+        self.onFlush = onFlush
+    }
+
+    func markInteractive(now: Date = .now) {
+        interactiveUntil = now.addingTimeInterval(Self.interactiveHoldSeconds)
+        if !buffer.isEmpty && scheduledWindowMs > Self.interactiveWindowMs {
+            scheduleFlush(windowMs: Self.interactiveWindowMs)
+        }
+    }
+
+    func enqueue(_ bytes: [UInt8], now: Date = .now) {
+        guard !bytes.isEmpty else { return }
+        let windowMs = now < interactiveUntil ? Self.interactiveWindowMs : Self.bulkWindowMs
+        if buffer.isEmpty && flushTask == nil && now.timeIntervalSince(lastFlushAt) >= Double(windowMs) / 1000.0 {
+            lastFlushAt = now
+            onFlush(bytes)
+            return
+        }
+        buffer.append(contentsOf: bytes)
+        if buffer.count >= Self.maxBufferBytes {
+            flushNow(now: now)
+            return
+        }
+        if flushTask == nil || windowMs < scheduledWindowMs {
+            scheduleFlush(windowMs: windowMs)
+        }
+    }
+
+    func flushNow(now: Date = .now) {
+        flushTask?.cancel()
+        flushTask = nil
+        scheduledWindowMs = 0
+        guard !buffer.isEmpty else { return }
+        let chunk = buffer
+        buffer.removeAll(keepingCapacity: true)
+        lastFlushAt = now
+        onFlush(chunk)
+    }
+
+    func reset() {
+        flushTask?.cancel()
+        flushTask = nil
+        scheduledWindowMs = 0
+        buffer.removeAll()
+    }
+
+    private func scheduleFlush(windowMs: Int) {
+        flushTask?.cancel()
+        scheduledWindowMs = windowMs
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(windowMs))
+            guard !Task.isCancelled, let self else { return }
+            self.flushNow()
+        }
     }
 }
 
@@ -524,6 +674,10 @@ final class RelayPTYStore {
         for s in sessions.values { s.disconnect() }
         sessions.removeAll()
         order.removeAll()
+    }
+
+    func notifyAllForeground() {
+        for s in sessions.values { s.notifyForeground() }
     }
 
     func touch(_ sessionId: String) {

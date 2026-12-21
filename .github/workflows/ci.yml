@@ -41,6 +41,10 @@ jobs:
       - name: Run tests
         run: pnpm test
 
+      - name: Security audit (high+)
+        continue-on-error: true
+        run: pnpm audit --audit-level=high
+
   relay-docker:
     name: Relay Push Docker Build Check
     runs-on: ubuntu-latest
@@ -56,10 +60,22 @@ jobs:
         with:
           context: .
           file: services/relay-push/Dockerfile
+          load: true
           push: false
           tags: ax-devstudio/relay-push:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test hardened runtime container
+        run: |
+          docker run --rm --entrypoint /bin/sh ax-devstudio/relay-push:ci -c '
+            set -eu
+            [ "$(id -u)" -ne 0 ] || { echo "FAIL: container must run as non-root"; exit 1; }
+            [ "$(id -un)" = "relay" ] || { echo "FAIL: expected user relay, got $(id -un)"; exit 1; }
+            ! command -v npm && ! command -v npx && ! command -v corepack && ! command -v yarn && ! command -v pnpm
+            [ ! -d /usr/local/lib/node_modules ]
+            node --version
+          '
 
   apple-studiocore:
     name: Apple StudioCore Tests

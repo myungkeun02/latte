@@ -12,6 +12,7 @@ export * from './choreography.js';
 export * from './dev-work.js';
 export * from './tools.js';
 export * from './proactive.js';
+export * from './pr-watch.js';
 export * from './chief.js';
 export * from './latte-ask.js';
 export * from './service.js';

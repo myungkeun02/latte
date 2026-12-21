@@ -21,6 +21,31 @@ struct AnnotatablePatchView: View {
     @State private var latteQuestion: LatteQuestion?
     @State private var softWrap = false
     @State private var containerWidth: CGFloat = 0
+    @State private var previousFile: ParsedDiffFile?
+    @State private var gutterRects: [Int: [String: GutterLineRect]] = [:]
+    @State private var dragOrigin: GutterDragOrigin?
+    @State private var recoveredDrafts: [RecoveredDraft] = []
+    @State private var recoveryTimerTask: Task<Void, Never>?
+
+    private struct GutterLineRect: Equatable {
+        var line: Int
+        var side: DiffLineSide
+        var minY: CGFloat
+        var maxY: CGFloat
+    }
+
+    private struct GutterDragOrigin: Equatable {
+        var hunkId: Int
+        var line: Int
+        var side: DiffLineSide
+    }
+
+    private struct RecoveredDraft: Identifiable, Equatable {
+        let id = UUID()
+        let range: DiffLineRange
+        let comment: String
+        let reason: String
+    }
 
     private var filePath: String { parsedFile.displayPath }
     private var fileAnnotations: [DiffAnnotation] {
@@ -30,6 +55,9 @@ struct AnnotatablePatchView: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 8) {
             latteAskHeader
+            if let recovery = recoveredDrafts.first {
+                draftRecoveryBanner(recovery)
+            }
             if parsedFile.hunks.isEmpty {
                 Text("표시할 변경 블록이 없어요.").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -41,7 +69,115 @@ struct AnnotatablePatchView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, w in
             if w > 0, abs(w - containerWidth) > 1 { containerWidth = w }
         }
+        .onAppear { previousFile = parsedFile }
+        .onDisappear { recoveryTimerTask?.cancel(); recoveryTimerTask = nil }
+        .onChange(of: parsedFile.hunks) { _, _ in
+            remapActiveDraftIfNeeded()
+        }
         .latteAsk($latteQuestion)
+    }
+
+    private func remapActiveDraftIfNeeded() {
+        defer { previousFile = parsedFile }
+        guard let oldFile = previousFile, let currentRange = activeRange else { return }
+        if let remapped = DiffDraftRemapper.remapRange(oldFile: oldFile, newFile: parsedFile, range: currentRange) {
+            activeRange = remapped.range
+            anchorHunk = remapped.hunkId
+            anchorLine = remapped.range.startLine
+            anchorSide = remapped.range.side
+        } else {
+            let trimmed = draftComment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                enqueueDraftRecovery(range: currentRange, comment: draftComment, reason: "선택한 줄이 변경되어 작성 중이던 메모를 보관했어요.")
+            }
+            clearSelection()
+        }
+    }
+
+    private func enqueueDraftRecovery(range: DiffLineRange, comment: String, reason: String) {
+        let entry = RecoveredDraft(range: range, comment: comment, reason: reason)
+        recoveredDrafts.insert(entry, at: 0)
+        scheduleDraftRecoveryDismiss(for: entry.id)
+    }
+
+    private func scheduleDraftRecoveryDismiss(for id: UUID) {
+        recoveryTimerTask?.cancel()
+        recoveryTimerTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy) {
+                recoveredDrafts.removeAll { $0.id == id }
+            }
+            if let next = recoveredDrafts.first {
+                scheduleDraftRecoveryDismiss(for: next.id)
+            }
+        }
+    }
+
+    private func draftRecoveryBanner(_ recovery: RecoveredDraft) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .foregroundStyle(.orange)
+            Text(recovery.reason)
+                .font(.caption2)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("복원") {
+                Haptics.tap()
+                restoreDraftRecovery(recovery)
+            }
+            .buttonStyle(.glassProminent)
+            .tint(.orange)
+            .controlSize(.mini)
+            Button("닫기") {
+                dismissDraftRecovery(recovery.id)
+            }
+            .buttonStyle(.glass)
+            .controlSize(.mini)
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func restoreDraftRecovery(_ recovery: RecoveredDraft) {
+        dismissDraftRecovery(recovery.id)
+        if let hunk = parsedFile.hunks.first(where: { h in
+            let lines = recovery.range.side == .new ? h.commentableNewLines : h.commentableOldLines
+            return lines.contains(recovery.range.startLine)
+        }) ?? parsedFile.hunks.first,
+           let firstCommentable = hunk.lines.first(where: { $0.isCommentable && $0.side == recovery.range.side }) ?? hunk.lines.first(where: \.isCommentable),
+           let fallbackLine = firstCommentable.displayLineNumber {
+            let validLines = recovery.range.side == .new ? hunk.commentableNewLines : hunk.commentableOldLines
+            let targetRange = validLines.contains(recovery.range.startLine)
+                ? recovery.range
+                : DiffLineRange(startLine: fallbackLine, endLine: fallbackLine, side: firstCommentable.side)
+            anchorHunk = hunk.id
+            anchorLine = targetRange.startLine
+            anchorSide = targetRange.side
+            activeRange = targetRange
+            draftComment = recovery.comment
+        } else {
+            let note = DiffAnnotation(
+                filePath: filePath,
+                side: recovery.range.side,
+                startLine: recovery.range.startLine,
+                endLine: recovery.range.endLine,
+                codeExcerpt: "",
+                comment: recovery.comment.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            dev.addAnnotation(note, to: sessionId)
+        }
+    }
+
+    private func dismissDraftRecovery(_ id: UUID) {
+        recoveryTimerTask?.cancel()
+        recoveryTimerTask = nil
+        withAnimation(.snappy) {
+            recoveredDrafts.removeAll { $0.id == id }
+        }
+        if let next = recoveredDrafts.first {
+            scheduleDraftRecoveryDismiss(for: next.id)
+        }
     }
 
     // MARK: Latte inline ask
@@ -167,6 +303,7 @@ struct AnnotatablePatchView: View {
                 }
             }
         }
+        .coordinateSpace(name: "diffHunk-\(hunk.id)")
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.04)))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
@@ -249,8 +386,19 @@ struct AnnotatablePatchView: View {
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("diffHunk-\(hunk.id)"))
+                } action: { _, rect in
+                    guard rect.height > 0 else { return }
+                    let key = "\(line.side.rawValue):\(num)"
+                    let next = GutterLineRect(line: num, side: line.side, minY: rect.minY, maxY: rect.maxY)
+                    if gutterRects[hunk.id]?[key] != next {
+                        gutterRects[hunk.id, default: [:]][key] = next
+                    }
+                }
+                .gesture(gutterDragGesture(line: num, side: line.side, hunk: hunk))
                 .accessibilityLabel("줄 \(num)에 인라인 코멘트 달기")
-                .help("클릭해 줄 \(num)에 인라인 코멘트 달기")
+                .help("클릭하거나 드래그해 줄 \(num)에 인라인 코멘트 달기")
             } else {
                 Spacer().frame(width: 72)
             }
@@ -287,7 +435,7 @@ struct AnnotatablePatchView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text("다른 줄 선택 시 범위 확장")
+                Text("줄 번호 드래그·탭으로 범위 확장")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -395,6 +543,43 @@ struct AnnotatablePatchView: View {
         .overlay(Rectangle().frame(width: 3).foregroundStyle(note.resolved ? Color.green : Color.orange), alignment: .leading)
     }
 
+    private func gutterDragGesture(line: Int, side: DiffLineSide, hunk: ParsedDiffHunk) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("diffHunk-\(hunk.id)"))
+            .onChanged { value in
+                if dragOrigin == nil {
+                    dragOrigin = GutterDragOrigin(hunkId: hunk.id, line: line, side: side)
+                    anchorLine = line
+                    anchorHunk = hunk.id
+                    anchorSide = side
+                    activeRange = DiffLineRange(startLine: line, endLine: line, side: side)
+                }
+                guard let origin = dragOrigin, origin.hunkId == hunk.id else { return }
+                let targetLine = hitTestGutterLine(y: value.location.y, hunkId: hunk.id, side: origin.side) ?? origin.line
+                let commentable = origin.side == .new ? hunk.commentableNewLines : hunk.commentableOldLines
+                let clamped = DiffLineRange.clampFocus(anchor: origin.line, focus: targetLine, commentable: commentable)
+                let nextRange = DiffLineRange.ordered(origin.line, clamped, side: origin.side)
+                if activeRange != nextRange {
+                    activeRange = nextRange
+                }
+            }
+            .onEnded { _ in
+                dragOrigin = nil
+                Haptics.tap()
+            }
+    }
+
+    private func hitTestGutterLine(y: CGFloat, hunkId: Int, side: DiffLineSide) -> Int? {
+        guard let map = gutterRects[hunkId] else { return nil }
+        let candidates = map.values.filter { $0.side == side }.sorted { $0.minY < $1.minY }
+        guard !candidates.isEmpty else { return nil }
+        if let exact = candidates.first(where: { y >= $0.minY && y <= $0.maxY }) {
+            return exact.line
+        }
+        if let first = candidates.first, y < first.minY { return first.line }
+        if let last = candidates.last, y > last.maxY { return last.line }
+        return candidates.min(by: { abs(($0.minY + $0.maxY) * 0.5 - y) < abs(($1.minY + $1.maxY) * 0.5 - y) })?.line
+    }
+
     private func tapLine(_ lineNumber: Int, side: DiffLineSide, hunk: ParsedDiffHunk) {
         if let a = anchorLine, anchorHunk == hunk.id, anchorSide == side {
             if a == lineNumber && activeRange?.startLine == lineNumber && activeRange?.endLine == lineNumber {
@@ -479,27 +664,69 @@ struct DiffAnnotationBatchBar: View {
     @State private var confirmClearAll = false
     @State private var toastMessage: String?
     @State private var toastError = false
+    @State private var recoveryQueue: [FailedSubmitRecovery] = []
+    @State private var recoveryDismissTask: Task<Void, Never>?
+
+    private struct FailedSubmitRecovery: Identifiable, Equatable {
+        let id = UUID()
+        let annotations: [DiffAnnotation]
+        let targetModel: String
+        let includeSent: Bool
+        let reason: String
+    }
 
     var body: some View {
         let all = dev.annotations(for: sessionId)
         let unsent = all.filter { !$0.resolved && !$0.sent }
         let sentOpen = all.filter { !$0.resolved && $0.sent }
-        if !all.isEmpty {
+        if !all.isEmpty || !recoveryQueue.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "text.bubble.fill").foregroundStyle(unsent.isEmpty ? .green : .indigo)
-                    Text(statusTitle(total: all.count, unsent: unsent.count, sentOpen: sentOpen.count))
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        withAnimation(.snappy) { showList.toggle() }
-                    } label: {
-                        Label(showList ? "접기" : "목록 (\(all.count))", systemImage: showList ? "chevron.down" : "chevron.up")
-                            .font(.caption2.weight(.semibold))
+                if let failed = recoveryQueue.first {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("코멘트 \(failed.annotations.count)건 전송 실패")
+                                .font(.caption2.weight(.semibold))
+                            Text(failed.reason)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Button("복원") {
+                            Haptics.tap()
+                            restoreFailedSubmit(failed)
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                        Button("닫기") {
+                            dismissRecovery(failed.id)
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.mini)
                     }
-                    .buttonStyle(.glass)
-                    .controlSize(.mini)
+                    .padding(8)
+                    .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                if !all.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.bubble.fill").foregroundStyle(unsent.isEmpty ? .green : .indigo)
+                        Text(statusTitle(total: all.count, unsent: unsent.count, sentOpen: sentOpen.count))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            withAnimation(.snappy) { showList.toggle() }
+                        } label: {
+                            Label(showList ? "접기" : "목록 (\(all.count))", systemImage: showList ? "chevron.down" : "chevron.up")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.glass)
+                        .controlSize(.mini)
+                    }
                 }
 
                 if let toastMessage {
@@ -602,6 +829,7 @@ struct DiffAnnotationBatchBar: View {
             }
             .padding(10)
             .card(cornerRadius: 12, tint: unsent.isEmpty ? .green : .indigo)
+            .onDisappear { recoveryDismissTask?.cancel(); recoveryDismissTask = nil }
             .confirmationDialog("인라인 코멘트 모두 비우기", isPresented: $confirmClearAll, titleVisibility: .visible) {
                 Button("모두 삭제 (\(all.count)건)", role: .destructive) {
                     dev.clearAnnotations(for: sessionId)
@@ -622,6 +850,8 @@ struct DiffAnnotationBatchBar: View {
 
     private func submitBatch(includeSent: Bool) async {
         sending = true
+        let all = dev.annotations(for: sessionId)
+        let attempted = includeSent ? all.filter { !$0.resolved } : all.filter { !$0.resolved && !$0.sent }
         let participants = dev.session(sessionId)?.participants ?? []
         let validTarget = !targetModel.isEmpty && participants.contains(targetModel) ? targetModel : ""
         let targets = validTarget.isEmpty ? [] : [validTarget]
@@ -636,8 +866,66 @@ struct DiffAnnotationBatchBar: View {
                 if toastMessage == "에이전트에게 보냈어요." { toastMessage = nil }
             }
         } else {
-            toastMessage = dev.error ?? "코멘트를 보내지 못했어요. 연결을 확인해 주세요."
-            toastError = true
+            let reason = dev.error ?? "연결을 확인해 주세요."
+            toastMessage = nil
+            toastError = false
+            if !attempted.isEmpty {
+                let entry = FailedSubmitRecovery(
+                    annotations: attempted,
+                    targetModel: validTarget,
+                    includeSent: includeSent,
+                    reason: reason
+                )
+                recoveryQueue.insert(entry, at: 0)
+                scheduleRecoveryDismiss(for: entry.id)
+            } else {
+                toastMessage = reason
+                toastError = true
+            }
+        }
+    }
+
+    private func scheduleRecoveryDismiss(for id: UUID) {
+        recoveryDismissTask?.cancel()
+        recoveryDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy) {
+                recoveryQueue.removeAll { $0.id == id }
+            }
+            if let next = recoveryQueue.first {
+                scheduleRecoveryDismiss(for: next.id)
+            }
+        }
+    }
+
+    private func restoreFailedSubmit(_ entry: FailedSubmitRecovery) {
+        dismissRecovery(entry.id)
+        let existingIds = Set(dev.annotations(for: sessionId).map(\.id))
+        for note in entry.annotations where !existingIds.contains(note.id) {
+            var restored = note
+            restored.sent = false
+            restored.resolved = false
+            dev.addAnnotation(restored, to: sessionId)
+        }
+        targetModel = entry.targetModel
+        withAnimation(.snappy) { showList = true }
+        toastMessage = "코멘트 \(entry.annotations.count)건을 복원했어요."
+        toastError = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            if toastMessage == "코멘트 \(entry.annotations.count)건을 복원했어요." { toastMessage = nil }
+        }
+    }
+
+    private func dismissRecovery(_ id: UUID) {
+        recoveryDismissTask?.cancel()
+        recoveryDismissTask = nil
+        withAnimation(.snappy) {
+            recoveryQueue.removeAll { $0.id == id }
+        }
+        if let next = recoveryQueue.first {
+            scheduleRecoveryDismiss(for: next.id)
         }
     }
 }

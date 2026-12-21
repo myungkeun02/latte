@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   createApnsService,
+  parseRetryAfterSec,
   shouldClearApnsToken,
   type ApnsRawRequest,
+  type ApnsRawResult,
 } from '../src/apns.js';
 
 describe('ApnsService', () => {
@@ -310,5 +312,135 @@ describe('ApnsService', () => {
     expect(retryTransport).toMatchObject({ ok: true, status: 200, apnsId: 'retried-transport' });
 
     apns.close();
+  });
+
+  it('serializes pushes per device FIFO, retries 429 respecting Retry-After (up to 3 attempts), and cancels queued alerts on dismiss', async () => {
+    // 1. parseRetryAfterSec parsing
+    expect(parseRetryAfterSec('4')).toBe(4);
+    expect(parseRetryAfterSec(2.1)).toBe(3);
+    const futureDate = new Date(1_750_000_010_000).toUTCString();
+    expect(parseRetryAfterSec(futureDate, 1_750_000_005_000)).toBe(5);
+    expect(parseRetryAfterSec('not-a-date')).toBeUndefined();
+
+    // 2. 429 Retry-After backoff (up to 3 attempts) + exponential fallback when header absent
+    const sleeps: number[] = [];
+    let attemptCount = 0;
+    const responses429: ApnsRawResult[] = [
+      { status: 429, reason: 'TooManyRequests', retryAfterSec: 3 },
+      { status: 429, reason: 'TooManyRequests' },
+      { status: 200, apnsId: 'ok-on-attempt-3' },
+      // Second push fails all 3 attempts -> returns 429 with retryAfterSec
+      { status: 429, reason: 'TooManyRequests', retryAfterSec: 2 },
+      { status: 429, reason: 'TooManyRequests', retryAfterSec: 4 },
+      { status: 429, reason: 'TooManyRequests', retryAfterSec: 7 },
+    ];
+
+    const apns429 = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      dryRun: true,
+      retryBaseDelayMs: 500,
+      sleep: async (ms) => { sleeps.push(ms); },
+      mockHandler: () => {
+        attemptCount++;
+        return responses429.shift() ?? { status: 200 };
+      },
+    });
+
+    const recovered = await apns429.sendPush({
+      kind: 'alert',
+      token: 'dev-429-token-12345678',
+      environment: 'production',
+      alert: { title: 'Hi', body: 'Retry 429' },
+    });
+    expect(recovered).toMatchObject({ ok: true, status: 200, apnsId: 'ok-on-attempt-3' });
+    expect(attemptCount).toBe(3);
+    expect(sleeps).toEqual([3_000, 1_000]); // attempt 1 -> retryAfterSec=3s; attempt 2 -> 500ms * 2^(2-1) = 1s
+
+    const exhausted = await apns429.sendPush({
+      kind: 'alert',
+      token: 'dev-429-token-12345678',
+      environment: 'production',
+      alert: { title: 'Hi', body: 'Exhaust 429' },
+    });
+    expect(exhausted).toMatchObject({ ok: false, status: 429, reason: 'TooManyRequests', retryAfterSec: 7 });
+    expect(attemptCount).toBe(6);
+    expect(sleeps).toEqual([3_000, 1_000, 2_000, 4_000]);
+    apns429.close();
+
+    // 3. Per-device FIFO serialization + queued alert cancellation by dismiss
+    const delivered: Array<{ kind: string; collapseId?: string; body: string }> = [];
+    let activeSameDevice = 0;
+    let maxSameDevice = 0;
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((r) => { releaseFirst = r; });
+    let firstStarted!: () => void;
+    const onFirstStarted = new Promise<void>((r) => { firstStarted = r; });
+
+    const apnsQueue = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      dryRun: true,
+      mockHandler: async (raw, push) => {
+        if (push.token === 'same-device-token-12345678') {
+          activeSameDevice++;
+          maxSameDevice = Math.max(maxSameDevice, activeSameDevice);
+          if (delivered.length === 0) {
+            firstStarted();
+            await firstBlocked;
+          }
+          delivered.push({ kind: push.kind, collapseId: push.collapseId, body: raw.body });
+          activeSameDevice--;
+        }
+        return { status: 200, apnsId: `id-${delivered.length}` };
+      },
+    });
+
+    const p1 = apnsQueue.sendPush({
+      kind: 'alert',
+      token: 'same-device-token-12345678',
+      environment: 'production',
+      collapseId: 'other-id',
+      alert: { title: 'First', body: 'In flight' },
+    });
+    await onFirstStarted;
+
+    // Queue alert #2 (target of dismiss) and alert #3 (different collapseId) behind p1
+    const p2Cancelled = apnsQueue.sendPush({
+      kind: 'alert',
+      token: 'same-device-token-12345678',
+      environment: 'production',
+      collapseId: 'dev-wait:abc123',
+      alert: { title: 'Approval', body: 'Run tests?' },
+    });
+    const p3Kept = apnsQueue.sendPush({
+      kind: 'alert',
+      token: 'same-device-token-12345678',
+      environment: 'production',
+      collapseId: 'dev-ask:xyz999',
+      alert: { title: 'Question', body: 'Pick option' },
+    });
+
+    // Dismiss arrives while p2 is still queued -> p2 is cancelled immediately and never sent
+    const p4Dismiss = apnsQueue.sendPush({
+      kind: 'background',
+      token: 'same-device-token-12345678',
+      environment: 'production',
+      collapseId: 'dev-wait:abc123',
+      data: { action: 'dismiss', collapseId: 'dev-wait:abc123', devSession: 'sess-1' },
+    });
+
+    expect(await p2Cancelled).toMatchObject({ ok: true, status: 204, reason: 'CancelledByDismiss' });
+
+    releaseFirst();
+    const [r1, r3, r4] = await Promise.all([p1, p3Kept, p4Dismiss]);
+    expect(r1.ok).toBe(true);
+    expect(r3.ok).toBe(true);
+    expect(r4.ok).toBe(true);
+    expect(maxSameDevice).toBe(1); // Strictly FIFO serialized per device
+    expect(delivered.map((d) => `${d.kind}:${d.collapseId}`)).toEqual([
+      'alert:other-id',
+      'alert:dev-ask:xyz999',
+      'background:dev-wait:abc123',
+    ]);
+    apnsQueue.close();
   });
 });

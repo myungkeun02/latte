@@ -1,0 +1,139 @@
+name: Homebrew Cask Bump
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version (e.g. v0.2.0 or 0.2.0)"
+        required: true
+        type: string
+      sha256:
+        description: "SHA-256 hex digest of Latte-v<version>-macOS-arm64.zip"
+        required: true
+        type: string
+      allow_downgrade:
+        description: "Allow updating Casks/latte.rb to a lower semver version"
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v0.2.0 or 0.2.0)"
+        required: true
+        type: string
+      sha256:
+        description: "SHA-256 hex digest of Latte-v<version>-macOS-arm64.zip"
+        required: true
+        type: string
+      allow_downgrade:
+        description: "Allow updating Casks/latte.rb to a lower semver version"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  bump:
+    name: Update Casks/latte.rb
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Parse semver, guard downgrade, and update Casks/latte.rb
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SHA256: ${{ inputs.sha256 }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
+        run: |
+          ruby -e '
+            SEMVER_RE = /\Av?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?\z/
+
+            def parse_semver(raw)
+              m = SEMVER_RE.match(raw.to_s.strip)
+              raise "Invalid semver: #{raw.inspect}" unless m
+              {
+                raw: "#{m[1]}.#{m[2]}.#{m[3]}#{m[4] ? "-#{m[4]}" : ""}",
+                core: [m[1].to_i, m[2].to_i, m[3].to_i],
+                pre: m[4] ? m[4].split(".") : nil,
+              }
+            end
+
+            def compare_semver(a, b)
+              cmp = a[:core] <=> b[:core]
+              return cmp unless cmp == 0
+              return 0 if a[:pre].nil? && b[:pre].nil?
+              return 1 if a[:pre].nil?
+              return -1 if b[:pre].nil?
+
+              max_len = [a[:pre].length, b[:pre].length].max
+              max_len.times do |i|
+                x = a[:pre][i]
+                y = b[:pre][i]
+                return -1 if x.nil?
+                return 1 if y.nil?
+                x_num = /\A\d+\z/.match?(x)
+                y_num = /\A\d+\z/.match?(y)
+                if x_num && y_num
+                  c = x.to_i <=> y.to_i
+                elsif x_num
+                  c = -1
+                elsif y_num
+                  c = 1
+                else
+                  c = x <=> y
+                end
+                return c unless c == 0
+              end
+              0
+            end
+
+            target = parse_semver(ENV.fetch("INPUT_VERSION"))
+            sha256 = ENV.fetch("INPUT_SHA256").strip.downcase
+            raise "Invalid sha256: #{sha256.inspect}" unless /\A[0-9a-f]{64}\z/.match?(sha256)
+
+            cask_path = "Casks/latte.rb"
+            content = File.read(cask_path)
+            cur_match = /^\s*version\s+"([^"]+)"/.match(content)
+            raise "Could not find version in #{cask_path}" unless cur_match
+
+            current = parse_semver(cur_match[1])
+            allow_downgrade = ENV["ALLOW_DOWNGRADE"].to_s.downcase == "true"
+            cmp = compare_semver(target, current)
+            if cmp < 0 && !allow_downgrade
+              abort "Refusing to downgrade #{cask_path} from #{current[:raw]} to #{target[:raw]} (set allow_downgrade=true to override)"
+            end
+
+            updated = content.sub(/^(\s*version\s+)"[^"]+"/, "\\1\"#{target[:raw]}\"")
+            raise "Failed to update version line in #{cask_path}" if updated == content && target[:raw] != current[:raw]
+
+            updated_sha = updated.sub(/^(\s*sha256\s+)(?:"[^"]+"|:no_check)/, "\\1\"#{sha256}\"")
+            raise "Failed to update sha256 line in #{cask_path}" unless updated_sha.include?("sha256 \"#{sha256}\"")
+
+            File.write(cask_path, updated_sha)
+            puts "Updated #{cask_path}: #{current[:raw]} -> #{target[:raw]} (sha256=#{sha256})"
+          '
+
+      - name: Validate Ruby syntax of Casks/latte.rb
+        run: ruby -c Casks/latte.rb
+
+      - name: Commit and push Homebrew Cask update
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if git diff --quiet Casks/latte.rb; then
+            echo "Casks/latte.rb already up to date."
+            exit 0
+          fi
+          CLEAN_VERSION="${INPUT_VERSION#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/latte.rb
+          git commit -m "chore(cask): bump latte to v${CLEAN_VERSION}"
+          git push origin HEAD:main

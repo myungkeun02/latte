@@ -68,5 +68,9 @@ export async function handlePushSendHttp(
     reason: result.reason,
     durationMs: Date.now() - startedAt,
   });
-  sendJson(res, result.status === 403 && result.reason === 'InvalidTopic' ? 403 : 200, result);
+  const extraHeaders =
+    result.status === 429 && result.retryAfterSec !== undefined
+      ? { 'retry-after': String(result.retryAfterSec) }
+      : undefined;
+  sendJson(res, result.status === 403 && result.reason === 'InvalidTopic' ? 403 : 200, result, extraHeaders);
 }

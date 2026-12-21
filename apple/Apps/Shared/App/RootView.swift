@@ -24,6 +24,10 @@ struct RootView: View {
     #endif
     @State private var pairLink: PairLink?
     @State private var restartingDaemon = false
+    @State private var calmMachine = CalmConnectionStateMachine()
+    @State private var calmDisplay: CalmConnectionStateMachine.DisplayState = .hidden
+    @State private var calmTimerTask: Task<Void, Never>?
+    @State private var reconnectingNow = false
     #if DEBUG
     @State private var debugPreview: FileViewerPresentation? = RootView.initialDebugPreview
     private let debugDark: Bool = ProcessInfo.processInfo.arguments.contains("--preview-dark")
@@ -87,6 +91,7 @@ struct RootView: View {
         #endif
         .fileViewerPresenter()
         .environment(\.usageSceneId, sceneId)
+        .environment(\.calmConnectionDisplay, calmDisplay)
         .onOpenURL { handleURL($0) }
         .onContinueUserActivity(Router.roomActivity) { router.handoff($0) }
         .onContinueUserActivity(Router.devActivity) { router.handoff($0) }
@@ -115,12 +120,22 @@ struct RootView: View {
         #endif
         .onChange(of: router.showUsage) { _, requested in if requested { consumeUsageSheetIfEligible() } }
         .onChange(of: router.usageRequestNonce) { _, _ in consumeUsageSheetIfEligible() }
-        .onChange(of: scenePhase) { _, _ in consumeUsageSheetIfEligible() }
+        .onChange(of: scenePhase) { _, phase in
+            consumeUsageSheetIfEligible()
+            syncCalmForeground(phase == .active)
+        }
+        .onChange(of: store.connection) { _, _ in syncCalmConnection() }
         #if os(macOS)
         .onChange(of: controlActiveState) { _, _ in consumeUsageSheetIfEligible() }
         #endif
-        .onAppear { consumeUsageSheetIfEligible() }
+        .onAppear {
+            consumeUsageSheetIfEligible()
+            syncCalmForeground(scenePhase == .active)
+            syncCalmConnection()
+        }
         .onDisappear {
+            calmTimerTask?.cancel()
+            calmTimerTask = nil
             if router.usageTargetSceneId == sceneId { router.usageTargetSceneId = nil }
             if router.openUsageSheetIds.remove(sceneId) != nil {
                 router.usageOverlays.consumePendingOverlayAfterDismiss(dismissed: .usage)
@@ -129,8 +144,12 @@ struct RootView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if store.status?.stopped == true {
                 emergencyStopBanner
+            } else if showTopCalmBanner {
+                calmConnectionBanner
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .animation(.snappy(duration: 0.22), value: calmDisplay)
         .overlay(alignment: .bottom) {
             if let t = store.toast {
                 Button {
@@ -177,6 +196,90 @@ struct RootView: View {
                 _ = await (a, o, u, c)
             }
         }
+    }
+
+    private var showTopCalmBanner: Bool {
+        guard store.config != nil, store.status?.stopped != true, calmDisplay.isVisible else { return false }
+        #if os(iOS)
+        let isCompactTabs = DesktopLayoutMetrics.shellMode(isMac: false, isCompactWidth: sizeClass == .compact) == .compactTabs
+        if isCompactTabs && router.devSession == nil { return false }
+        #endif
+        return true
+    }
+
+    private func syncCalmConnection() {
+        let now = Date.now
+        calmDisplay = calmMachine.update(.from(store.connection), at: now)
+        scheduleCalmTimer(after: now)
+    }
+
+    private func syncCalmForeground(_ active: Bool) {
+        let now = Date.now
+        calmDisplay = calmMachine.setForeground(active, at: now)
+        scheduleCalmTimer(after: now)
+    }
+
+    private func scheduleCalmTimer(after now: Date) {
+        calmTimerTask?.cancel()
+        calmTimerTask = nil
+        guard let next = calmMachine.nextTransitionDate(after: now) else { return }
+        let waitSeconds = max(0.05, next.timeIntervalSince(now))
+        calmTimerTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int((waitSeconds * 1000).rounded(.up))))
+            guard !Task.isCancelled else { return }
+            let t = Date.now
+            calmDisplay = calmMachine.evaluate(at: t)
+            scheduleCalmTimer(after: t)
+        }
+    }
+
+    private var calmConnectionBanner: some View {
+        let isAction = calmDisplay.requiresAction
+        let tint: Color = isAction ? .red : .orange
+        return HStack(spacing: 10) {
+            Image(systemName: isAction ? "exclamationmark.triangle.fill" : "wifi.exclamationmark")
+                .font(.subheadline.weight(.semibold))
+            Text(calmDisplay.message ?? store.connection.label)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            if isAction {
+                Button("연결 설정") {
+                    Haptics.tap()
+                    router.openFleet(.connection)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.white.opacity(0.24))
+                .controlSize(.small)
+            } else {
+                Button {
+                    Haptics.tap()
+                    Task {
+                        reconnectingNow = true
+                        await store.resume(forceReconnect: true)
+                        await dev.reconnectOnForeground()
+                        reconnectingNow = false
+                    }
+                } label: {
+                    if reconnectingNow {
+                        ProgressView().controlSize(.mini).tint(.white)
+                    } else {
+                        Text("다시 연결")
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.white.opacity(0.24))
+                .controlSize(.small)
+                .disabled(reconnectingNow)
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(tint)
     }
 
     private var emergencyStopBanner: some View {
@@ -303,6 +406,7 @@ struct TabRoot: View {
     @Environment(\.verticalSizeClass) private var vSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.usageSceneId) private var usageSceneId
+    @Environment(\.calmConnectionDisplay) private var calmConnectionDisplay
     @State private var loaded: Set<AppSection> = [.dev]
     @State private var keyboardUp = false
     @State private var showQuickOpenLocal = false
@@ -498,7 +602,7 @@ struct TabRoot: View {
         !dev.running.isEmpty
             || dev.effectiveAttention.counts.urgent > 0
             || store.approvalCount > 0
-            || !store.connection.isLive
+            || calmConnectionDisplay.isVisible
     }
     var barHeight: CGFloat { showAccessory ? 116 : 64 }
 
@@ -593,6 +697,8 @@ struct LiveAccessory: View {
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
     @Environment(Router.self) private var router
+    @Environment(\.calmConnectionDisplay) private var calmConnectionDisplay
+    @State private var reconnecting = false
 
     var body: some View {
         let totalNeeds = dev.attentionCount + store.approvalCount
@@ -639,11 +745,48 @@ struct LiveAccessory: View {
                 .padding(.horizontal, 14)
             }
             .buttonStyle(.plain)
-        } else if !store.connection.isLive {
-            Button { router.openFleet(.connection) } label: {
-                Label(store.connection.label, systemImage: "wifi.exclamationmark").font(.footnote).foregroundStyle(.orange)
+        } else if calmConnectionDisplay.isVisible {
+            let isAction = calmConnectionDisplay.requiresAction
+            HStack(spacing: 10) {
+                Image(systemName: isAction ? "exclamationmark.triangle.fill" : "wifi.exclamationmark")
+                    .foregroundStyle(isAction ? .red : .orange)
+                    .font(.subheadline.weight(.semibold))
+                Text(calmConnectionDisplay.message ?? store.connection.label)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isAction {
+                    Button("연결 설정") {
+                        Haptics.tap()
+                        router.openFleet(.connection)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glass)
+                    .controlSize(.mini)
+                } else {
+                    Button {
+                        Haptics.tap()
+                        Task {
+                            reconnecting = true
+                            await store.resume(forceReconnect: true)
+                            await dev.reconnectOnForeground()
+                            reconnecting = false
+                        }
+                    } label: {
+                        if reconnecting {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("다시 연결")
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.glassProminent)
+                    .tint(.orange)
+                    .controlSize(.mini)
+                    .disabled(reconnecting)
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
         }
     }
 }
@@ -654,6 +797,7 @@ extension EnvironmentValues {
     @Entry var isActiveTab = true
     @Entry var openMacPairingSheet: (() -> Void)? = nil
     @Entry var isDesktopSplitShell = false
+    @Entry var calmConnectionDisplay: CalmConnectionStateMachine.DisplayState = .hidden
 }
 
 private struct TabBarMargins: ViewModifier {

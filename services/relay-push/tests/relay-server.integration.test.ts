@@ -1395,7 +1395,7 @@ describe('RelayPushServer end-to-end integration', () => {
     });
     expect(reg2.status).toBe(503);
 
-    // Connect daemon then rotate secret -> old secret fails, new secret works
+    // Connect daemon then rotate secret -> default 24h grace window keeps tunnel online & both secrets valid
     const daemon1 = await startMockMacDaemon({
       relayPort: addr.port,
       machineId: 'mac-mgmt01',
@@ -1411,11 +1411,32 @@ describe('RelayPushServer end-to-end integration', () => {
       headers: { authorization: `Bearer ${m1.machineSecret}` },
     });
     expect(rotRes.status).toBe(200);
-    const rotated = JSON.parse(rotRes.body.toString('utf8')) as { ok: boolean; machineSecret: string };
+    const rotated = JSON.parse(rotRes.body.toString('utf8')) as {
+      ok: boolean;
+      machineSecret: string;
+      previousSecretExpiresAt?: string;
+    };
     expect(rotated.ok).toBe(true);
     expect(rotated.machineSecret).not.toBe(m1.machineSecret);
-    expect(relay.registry.verify('mac-mgmt01', m1.machineSecret)).toBe(false);
+    expect(rotated.previousSecretExpiresAt).toBeTruthy();
+    expect(relay.registry.verify('mac-mgmt01', m1.machineSecret)).toBe(true);
     expect(relay.registry.verify('mac-mgmt01', rotated.machineSecret)).toBe(true);
+    expect(relay.tunnelManager.isMachineOnline('mac-mgmt01')).toBe(true);
+
+    // Explicit graceWindowMs: 0 immediately revokes previous secret and disconnects tunnel
+    const revokeRes = await httpRequest({
+      port: addr.port,
+      method: 'POST',
+      path: '/v1/machines/mac-mgmt01/rotate-secret',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${rotated.machineSecret}` },
+      body: JSON.stringify({ graceWindowMs: 0 }),
+    });
+    expect(revokeRes.status).toBe(200);
+    const revoked = JSON.parse(revokeRes.body.toString('utf8')) as { ok: boolean; machineSecret: string };
+    expect(revoked.ok).toBe(true);
+    expect(relay.registry.verify('mac-mgmt01', m1.machineSecret)).toBe(false);
+    expect(relay.registry.verify('mac-mgmt01', rotated.machineSecret)).toBe(false);
+    expect(relay.registry.verify('mac-mgmt01', revoked.machineSecret)).toBe(true);
     expect(relay.tunnelManager.isMachineOnline('mac-mgmt01')).toBe(false);
 
     // Delete machine with rotated secret
@@ -1431,7 +1452,7 @@ describe('RelayPushServer end-to-end integration', () => {
       port: addr.port,
       method: 'DELETE',
       path: '/v1/machines/mac-mgmt01',
-      headers: { authorization: `Bearer ${rotated.machineSecret}` },
+      headers: { authorization: `Bearer ${revoked.machineSecret}` },
     });
     expect(delOk.status).toBe(200);
     expect(relay.registry.size()).toBe(0);
@@ -1567,5 +1588,58 @@ describe('RelayPushServer end-to-end integration', () => {
     expect(p1.ok).toBe(true);
     expect(p2.ok).toBe(true);
     expect(p3).toMatchObject({ ok: false, status: 429, reason: 'RateLimited' });
+  });
+
+  it('enforces monotonic x-latte-conn-epoch and rejects stale lower-epoch reconnects with close code 4409 (replaced)', async () => {
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        enableLogs: false,
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+    const reg = relay.registry.register({ machineId: 'mac-epoch01' });
+
+    const connectWithEpoch = (epoch: number) =>
+      new Promise<{ ws: WebSocket; closed: Promise<{ code: number; reason: string }> }>((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${addr.port}/tunnel/connect?machineId=${encodeURIComponent(reg.machineId)}`,
+          {
+            headers: {
+              authorization: `Bearer ${reg.machineSecret}`,
+              'x-latte-conn-epoch': String(epoch),
+            },
+          },
+        );
+        const closed = new Promise<{ code: number; reason: string }>((resClose) => {
+          ws.once('close', (code, reasonBuf) => resClose({ code, reason: reasonBuf.toString('utf8') }));
+        });
+        ws.once('open', () => resolve({ ws, closed }));
+        ws.once('error', reject);
+      });
+
+    // 1. Epoch 10 connects and becomes active
+    const conn10 = await connectWithEpoch(10);
+    expect(relay.tunnelManager.isMachineOnline('mac-epoch01')).toBe(true);
+    expect(relay.tunnelManager.getConnectionEpoch('mac-epoch01')).toBe(10);
+
+    // 2. Stale lower epoch 5 is rejected with close code 4409 ('replaced') without killing epoch 10
+    const stale5 = await connectWithEpoch(5);
+    const staleClose = await stale5.closed;
+    expect(staleClose).toEqual({ code: 4409, reason: 'replaced' });
+    expect(relay.tunnelManager.isMachineOnline('mac-epoch01')).toBe(true);
+    expect(relay.tunnelManager.getConnectionEpoch('mac-epoch01')).toBe(10);
+    expect(conn10.ws.readyState).toBe(WebSocket.OPEN);
+
+    // 3. Higher epoch 11 replaces epoch 10 cleanly (epoch 10 receives 4409 'replaced')
+    const conn11 = await connectWithEpoch(11);
+    const replacedClose = await conn10.closed;
+    expect(replacedClose).toEqual({ code: 4409, reason: 'replaced' });
+    expect(relay.tunnelManager.isMachineOnline('mac-epoch01')).toBe(true);
+    expect(relay.tunnelManager.getConnectionEpoch('mac-epoch01')).toBe(11);
+
+    conn11.ws.close();
+    await conn11.closed;
   });
 });

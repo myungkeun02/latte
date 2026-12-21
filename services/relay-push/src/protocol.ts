@@ -78,6 +78,7 @@ export interface PushSendResponse {
   shouldClearToken: boolean;
   apnsId?: string;
   dryRun?: boolean;
+  retryAfterSec?: number;
 }
 
 export interface ReqOpenFrame { type: 'req_open'; streamId: string; method: string; path: string; headers: HeaderMap }
@@ -210,6 +211,7 @@ export function decodeTunnelFrame(raw: Buffer | string, isBinary: boolean): Deco
         ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
         ...(typeof r.apnsId === 'string' ? { apnsId: r.apnsId } : {}),
         ...(typeof r.dryRun === 'boolean' ? { dryRun: r.dryRun } : {}),
+        ...(typeof r.retryAfterSec === 'number' ? { retryAfterSec: r.retryAfterSec } : {}),
       },
     };
   }

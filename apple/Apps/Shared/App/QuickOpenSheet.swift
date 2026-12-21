@@ -1,5 +1,8 @@
 import SwiftUI
 import StudioCore
+#if os(macOS)
+import AppKit
+#endif
 
 /// ⌘K Command Palette for Mac & iPad: jump to any screen, session, settings category, host filter, or session action.
 struct QuickOpenSheet: View {
@@ -23,7 +26,16 @@ struct QuickOpenSheet: View {
     @State private var query = ""
     @State private var selectedIndex = 0
     @State private var results: [PaletteEntry] = []
+    @State private var didActivate = false
     @FocusState private var queryFocused: Bool
+    #if os(macOS)
+    @State private var previousFocus = PreviousFocusHolder()
+
+    private final class PreviousFocusHolder {
+        weak var window: NSWindow?
+        weak var responder: NSResponder?
+    }
+    #endif
 
     private enum PaletteAction: Hashable {
         case core(QuickOpenItem.Destination)
@@ -45,11 +57,14 @@ struct QuickOpenSheet: View {
         var badge: String?
         var shortcutHint: String?
         var urgent: Bool = false
+        var sessionId: String? = nil
         var action: PaletteAction
     }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Only structural fields trigger list recomputation; volatile busy/waiting ticks stay isolated inside
+    /// `QuickOpenLiveStatusDot` so streaming agents never stutter the palette.
     private var refreshSignature: Int {
         var h = Hasher()
         h.combine(query)
@@ -64,13 +79,46 @@ struct QuickOpenSheet: View {
         h.combine(dev.hosts.count)
         h.combine(dev.sessions.count)
         for s in dev.sessions {
-            h.combine(s.id); h.combine(s.title); h.combine(s.updatedAt); h.combine(s.waiting?.id)
+            h.combine(s.id); h.combine(s.title); h.combine(s.repoName); h.combine(s.branch)
         }
         return h.finalize()
     }
 
     private func refreshResults() {
         let q = trimmedQuery.lowercased()
+        var entries: [PaletteEntry] = []
+        var prioritizedSessionIds: Set<String> = []
+
+        // On empty query, prioritize recent active sessions at top with ⌘1…9 direct jump badges.
+        if q.isEmpty {
+            let now = Date()
+            let recent = dev.sessions
+                .map { s -> (DevSession, Int) in
+                    let p = s.phase(now: now)
+                    return (s, p == .needsYou ? 2 : (p.isLive ? 1 : 0))
+                }
+                .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.updatedAt > $1.0.updatedAt }
+                .prefix(9)
+            for (idx, pair) in recent.enumerated() {
+                let s = pair.0
+                prioritizedSessionIds.insert(s.id)
+                let sub = [s.repoName.isEmpty ? nil : s.repoName, s.branch, s.host]
+                    .compactMap { $0 }.joined(separator: " · ")
+                entries.append(PaletteEntry(
+                    id: "recent-dev-\(s.id)",
+                    group: "최근 활성 세션",
+                    title: s.title,
+                    subtitle: sub.isEmpty ? nil : sub,
+                    symbol: "terminal",
+                    badge: nil,
+                    shortcutHint: "⌘\(idx + 1)",
+                    urgent: false,
+                    sessionId: s.id,
+                    action: .core(.devSession(s.id))
+                ))
+            }
+        }
+
         let core = QuickOpenEngine.items(
             query: query,
             capabilities: store.capabilities,
@@ -85,18 +133,38 @@ struct QuickOpenSheet: View {
             canRefresh: canRefresh,
             sidebarShortcutHint: DeviceIdiom.isMac ? "⌃⌘S" : "⌥⌘S"
         )
-        var entries: [PaletteEntry] = core.map { item in
-            PaletteEntry(
-                id: item.id,
-                group: item.category.rawValue,
-                title: item.title,
-                subtitle: item.subtitle,
-                symbol: item.symbol,
-                badge: item.badge,
-                shortcutHint: item.shortcutHint,
-                urgent: item.urgent,
-                action: .core(item.destination)
-            )
+        let reservedDigits: Set<String> = (q.isEmpty && !prioritizedSessionIds.isEmpty)
+            ? Set((1...min(9, prioritizedSessionIds.count)).map { "⌘\($0)" })
+            : []
+        for item in core {
+            if case .devSession(let sid) = item.destination {
+                if prioritizedSessionIds.contains(sid) { continue }
+                entries.append(PaletteEntry(
+                    id: item.id,
+                    group: item.category.rawValue,
+                    title: item.title,
+                    subtitle: item.subtitle,
+                    symbol: "terminal",
+                    badge: nil,
+                    shortcutHint: item.shortcutHint,
+                    urgent: false,
+                    sessionId: sid,
+                    action: .core(item.destination)
+                ))
+            } else {
+                let hint = item.shortcutHint.flatMap { reservedDigits.contains($0) ? nil : $0 }
+                entries.append(PaletteEntry(
+                    id: item.id,
+                    group: item.category.rawValue,
+                    title: item.title,
+                    subtitle: item.subtitle,
+                    symbol: item.symbol,
+                    badge: item.badge,
+                    shortcutHint: hint,
+                    urgent: item.urgent,
+                    action: .core(item.destination)
+                ))
+            }
         }
 
         // Session-context commands when a dev session is active
@@ -223,6 +291,7 @@ struct QuickOpenSheet: View {
                     #endif
                     .onSubmit { activateSelected(in: items) }
                     .onKeyPress(.return, phases: .down) { handleOptionReturn($0, in: items) }
+                    .onKeyPress(phases: .down) { handleCommandDigit($0, in: items) }
                 if !query.isEmpty {
                     Button { query = "" } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -290,6 +359,7 @@ struct QuickOpenSheet: View {
             HStack(spacing: 14) {
                 keyHint("↑↓", "이동")
                 keyHint("↩", "열기")
+                if !items.isEmpty { keyHint("⌘1…9", "바로 열기") }
                 if supportsMultiWindow && onOpenNewWindow != nil { keyHint("⌥↩", "새 창") }
                 Spacer()
                 Text("\(items.count)개").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
@@ -304,8 +374,19 @@ struct QuickOpenSheet: View {
         .presentationSizing(.form)
         #endif
         .onAppear {
+            #if os(macOS)
+            if let hostWindow = NSApp.keyWindow?.sheetParent ?? NSApp.mainWindow ?? NSApp.keyWindow {
+                previousFocus.window = hostWindow
+                previousFocus.responder = hostWindow.firstResponder
+            }
+            #endif
             refreshResults()
             queryFocused = true
+        }
+        .onDisappear {
+            #if os(macOS)
+            restoreFocusIfCancelled()
+            #endif
         }
         .onChange(of: query) { _, _ in selectedIndex = 0 }
         .onChange(of: refreshSignature) { _, _ in refreshResults() }
@@ -324,6 +405,7 @@ struct QuickOpenSheet: View {
             return .handled
         }
         .onKeyPress(.return, phases: .down) { handleOptionReturn($0, in: items) }
+        .onKeyPress(phases: .down) { handleCommandDigit($0, in: items) }
     }
 
     private func row(_ item: PaletteEntry, selected: Bool) -> some View {
@@ -344,7 +426,9 @@ struct QuickOpenSheet: View {
                 }
             }
             Spacer(minLength: 8)
-            if let badge = item.badge {
+            if let sid = item.sessionId {
+                QuickOpenLiveStatusDot(sessionId: sid)
+            } else if let badge = item.badge {
                 StudioBadge(text: badge, tint: item.urgent ? .orange : .accentColor)
             }
             if let hint = item.shortcutHint {
@@ -378,12 +462,37 @@ struct QuickOpenSheet: View {
         activate(items[selectedIndex])
     }
 
+    private func handleCommandDigit(_ press: KeyPress, in items: [PaletteEntry]) -> KeyPress.Result {
+        guard press.modifiers.contains(.command),
+              !press.modifiers.contains(.shift),
+              !press.modifiers.contains(.option),
+              !press.modifiers.contains(.control),
+              let digit = Int(press.characters),
+              (1...9).contains(digit) else { return .ignored }
+        let idx = digit - 1
+        guard items.indices.contains(idx) else { return .ignored }
+        activate(items[idx])
+        return .handled
+    }
+
+    #if os(macOS)
+    private func restoreFocusIfCancelled() {
+        guard !didActivate, let window = previousFocus.window, let responder = previousFocus.responder else { return }
+        DispatchQueue.main.async {
+            if window.isVisible {
+                window.makeFirstResponder(responder)
+            }
+        }
+    }
+    #endif
+
     private func handleOptionReturn(_ press: KeyPress, in items: [PaletteEntry]) -> KeyPress.Result {
         guard press.modifiers.contains(.option),
               items.indices.contains(selectedIndex),
               let openNew = onOpenNewWindow,
               case .core(let dest) = items[selectedIndex].action,
               let target = detachedTarget(for: dest) else { return .ignored }
+        didActivate = true
         openNew(target)
         dismiss()
         return .handled
@@ -399,6 +508,7 @@ struct QuickOpenSheet: View {
     }
 
     private func activate(_ item: PaletteEntry) {
+        didActivate = true
         switch item.action {
         case .core(let dest):
             if let onNavigate, onNavigate(dest) {
@@ -476,6 +586,48 @@ struct QuickOpenSheet: View {
             case .openCurrentInNewWindow:
                 onOpenNewWindow?(router.currentDetachedTarget)
             }
+        }
+    }
+}
+
+/// Isolated live status dot & badge for a session row so fast streaming/busy ticks only re-render this tiny view.
+private struct QuickOpenLiveStatusDot: View {
+    @Environment(DevStore.self) private var dev
+    let sessionId: String
+
+    var body: some View {
+        if let session = dev.session(sessionId) {
+            let phase = session.phase()
+            if phase != .idle {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(tint(for: phase))
+                        .frame(width: 7, height: 7)
+                    if let text = badge(for: phase) {
+                        StudioBadge(text: text, tint: tint(for: phase))
+                    }
+                }
+            }
+        }
+    }
+
+    private func tint(for phase: DevPhase) -> Color {
+        switch phase {
+        case .needsYou: .orange
+        case .working, .waitingOnWork: .green
+        case .rateLimited: .yellow
+        case .failed: .red
+        case .idle: .secondary
+        }
+    }
+
+    private func badge(for phase: DevPhase) -> String? {
+        switch phase {
+        case .needsYou: "확인 필요"
+        case .working: "작업 중"
+        case .rateLimited: "한도 대기"
+        case .failed: "오류"
+        case .waitingOnWork, .idle: nil
         }
     }
 }

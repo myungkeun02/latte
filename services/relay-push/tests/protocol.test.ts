@@ -10,6 +10,7 @@ import {
   RelayTunnelProtocol,
 } from '../src/protocol.js';
 import {
+  DEFAULT_SECRET_ROTATION_GRACE_MS,
   hashMachineSecret,
   isReservedMachineId,
   isValidMachineId,
@@ -19,6 +20,7 @@ import {
 import {
   constantTimeStringEqual,
   extractClientIp,
+  ipRateLimitKey,
   isTrustedProxy,
   PairingGuard,
   sanitizePathForLog,
@@ -202,20 +204,38 @@ describe('RelayMachineRegistry', () => {
       const m2 = reg.register({ machineId: 'mac-cap02' });
       expect(() => reg.register({ machineId: 'mac-cap03' })).toThrow(/capacity reached/);
 
-      // Rotate secret invalidates old secret
+      // Rotate secret keeps previous secret valid for 24h grace window, then expires cleanly
       const rotated = reg.rotateSecret('mac-cap01');
       expect(rotated).not.toBeNull();
+      expect(rotated!.previousSecretExpiresAt).toBe(new Date(clockMs + DEFAULT_SECRET_ROTATION_GRACE_MS).toISOString());
+      expect(reg.verify('mac-cap01', m1.machineSecret)).toBe(true);
+      expect(reg.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+
+      // Persisted grace window survives disk reload
+      const reloadedDuringGrace = new RelayMachineRegistry({ statePath, now: () => new Date(clockMs) });
+      expect(reloadedDuringGrace.verify('mac-cap01', m1.machineSecret)).toBe(true);
+      expect(reloadedDuringGrace.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+
+      // After 24h grace window elapses, previous secret is rejected while new secret remains valid
+      clockMs += DEFAULT_SECRET_ROTATION_GRACE_MS + 1;
       expect(reg.verify('mac-cap01', m1.machineSecret)).toBe(false);
       expect(reg.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+
+      // Explicit graceWindowMs: 0 immediately revokes the prior secret
+      const revoked = reg.rotateSecret('mac-cap01', undefined, { graceWindowMs: 0 });
+      expect(revoked).not.toBeNull();
+      expect(revoked!.previousSecretExpiresAt).toBeUndefined();
+      expect(reg.verify('mac-cap01', rotated!.machineSecret)).toBe(false);
+      expect(reg.verify('mac-cap01', revoked!.machineSecret)).toBe(true);
 
       // Debounced async persistence of lastSeenAt
       clockMs += 5_000;
       reg.touchLastSeen('mac-cap01');
       await reg.flush();
 
-      const reloaded = new RelayMachineRegistry({ statePath });
+      const reloaded = new RelayMachineRegistry({ statePath, now: () => new Date(clockMs) });
       expect(reloaded.get('mac-cap01')?.lastSeenAt).toBe(new Date(clockMs).toISOString());
-      expect(reloaded.verify('mac-cap01', rotated!.machineSecret)).toBe(true);
+      expect(reloaded.verify('mac-cap01', revoked!.machineSecret)).toBe(true);
 
       // Delete frees capacity and persists
       expect(reg.delete('mac-cap02')).toBe(true);
@@ -374,5 +394,46 @@ describe('Security guards', () => {
     expect(sanitizePathForLog('/m/v1/app/dev/stream?token=secret123&tab=1')).toBe(
       '/m/v1/app/dev/stream?keys=token=[redacted],tab',
     );
+  });
+
+  it('buckets IPv6 addresses by /64 prefix and strips ::ffff: in rate limiters and PairingGuard', () => {
+    // Direct ipRateLimitKey normalization checks
+    expect(ipRateLimitKey('198.51.100.10')).toBe('198.51.100.10');
+    expect(ipRateLimitKey('::ffff:198.51.100.10')).toBe('198.51.100.10');
+    expect(ipRateLimitKey('::ffff:c633:640a')).toBe('198.51.100.10');
+    expect(ipRateLimitKey('2001:db8:abcd:12::1')).toBe('2001:0db8:abcd:0012::/64');
+    expect(ipRateLimitKey('2001:db8:abcd:0012:cafe:babe:1234:5678')).toBe('2001:0db8:abcd:0012::/64');
+    expect(ipRateLimitKey('[2001:db8:abcd:12::99]:54321')).toBe('2001:0db8:abcd:0012::/64');
+    expect(ipRateLimitKey('2001:db8:abcd:13::1')).toBe('2001:0db8:abcd:0013::/64');
+    expect(ipRateLimitKey('push:mac-alpha1')).toBe('push:mac-alpha1');
+
+    // SlidingWindowLimiter shares bucket across IPv6 host rotation in same /64 and ::ffff: IPv4
+    let clock = 2_000_000;
+    const limiter = new SlidingWindowLimiter(2, 60_000, () => clock);
+    expect(limiter.consume('2001:db8:abcd:12::1').allowed).toBe(true);
+    expect(limiter.consume('2001:db8:abcd:12::dead:beef').allowed).toBe(true);
+    expect(limiter.consume('2001:db8:abcd:12:ffff::9999').allowed).toBe(false);
+    // Distinct /64 is unaffected
+    expect(limiter.consume('2001:db8:abcd:13::1').allowed).toBe(true);
+    // IPv4 and ::ffff: mapped IPv4 share a single bucket
+    expect(limiter.consume('198.51.100.25').allowed).toBe(true);
+    expect(limiter.consume('::ffff:198.51.100.25').allowed).toBe(true);
+    expect(limiter.consume('198.51.100.25').allowed).toBe(false);
+
+    // PairingGuard locks out entire /64 even when attacker rotates host addresses
+    const guard = new PairingGuard({
+      maxRequestsPerWindow: 20,
+      windowMs: 10 * 60_000,
+      lockoutThreshold: 3,
+      lockoutDurationMs: 15 * 60_000,
+      now: () => clock,
+    });
+    for (let i = 1; i <= 3; i++) {
+      const addr = `2001:db8:beef:42::${i}`;
+      expect(guard.checkBeforeRequest(addr)).toEqual({ status: 'ok' });
+      guard.recordOutcome(addr, 401);
+    }
+    expect(guard.checkBeforeRequest('2001:db8:beef:42:9999::abcd').status).toBe('locked');
+    expect(guard.checkBeforeRequest('2001:db8:beef:43::1')).toEqual({ status: 'ok' });
   });
 });

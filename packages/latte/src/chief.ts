@@ -13,7 +13,7 @@ import { detectModelDirective, formatDirectivePrompt, type ModelDirective } from
 import { compactHistory } from './proactive.js';
 import { redactSecrets } from './redact.js';
 import type { LatteStore } from './store.js';
-import { executeDevTool, formatToolCatalogPrompt, type ToolExecutionContext, type ToolResult } from './tools.js';
+import { DEV_TOOL_MAP, executeDevTool, formatToolCatalogPrompt, type SessionSearchLike, type ToolExecutionContext, type ToolResult } from './tools.js';
 import type { AppEvent, CardAnswerBody, CardState, MessageAttachment, MessageEvent, ReplyRef } from './types.js';
 
 const PlannerOutputSchema = z.object({
@@ -103,6 +103,9 @@ export interface ChiefEngineOptions {
   maxToolRounds?: number;
   disabledVendors?: Partial<Record<LlmVendor, string>>;
   resolveAttachment?: (att: MessageAttachment) => Promise<ResolvedAttachmentData | undefined>;
+  sessionSearch?: SessionSearchLike;
+  handoffOutDir?: string;
+  onResolveGate?: (cardId: string, answer: string) => void | Promise<void>;
 }
 
 const MAX_SCRATCHPAD_ENTRY_CHARS = 10_240;
@@ -260,6 +263,9 @@ export class ChiefEngine {
   private readonly maxToolRounds: number;
   private readonly disabledVendors?: ChiefEngineOptions['disabledVendors'];
   private readonly resolveAttachment?: ChiefEngineOptions['resolveAttachment'];
+  private readonly sessionSearch?: SessionSearchLike;
+  private readonly handoffOutDir?: string;
+  private readonly onResolveGate?: ChiefEngineOptions['onResolveGate'];
   private readonly channelQueues = new Map<string, Promise<unknown>>();
   private readonly activeAborts = new Map<string, AbortController>();
 
@@ -272,6 +278,9 @@ export class ChiefEngine {
     this.maxToolRounds = opts.maxToolRounds ?? 4;
     this.disabledVendors = opts.disabledVendors;
     this.resolveAttachment = opts.resolveAttachment;
+    this.sessionSearch = opts.sessionSearch;
+    this.handoffOutDir = opts.handoffOutDir;
+    this.onResolveGate = opts.onResolveGate;
   }
 
   abortChannel(channel = ''): void { this.activeAborts.get(channel)?.abort(); }
@@ -336,7 +345,16 @@ export class ChiefEngine {
     const { context: attCtx, images: imageRefs } = await this.resolveAttachments(attachments);
     const effectiveInput = redactSecrets([safeRawText || 'Attached file(s) for review.', attCtx ? `\n[Attached files]\n${attCtx}` : ''].filter(Boolean).join('\n'));
     const directive = detectModelDirective(rawText, { disabledVendors: this.disabledVendors });
-    const toolCtx: ToolExecutionContext = { bridge: this.bridge, store: this.store, works: this.works, now: this.nowFn, emittedCards: [], emittedChoices: [] };
+    const toolCtx: ToolExecutionContext = {
+      bridge: this.bridge,
+      store: this.store,
+      works: this.works,
+      now: this.nowFn,
+      emittedCards: [],
+      emittedChoices: [],
+      ...(this.sessionSearch ? { sessionSearch: this.sessionSearch } : {}),
+      ...(this.handoffOutDir ? { handoffOutDir: this.handoffOutDir } : {}),
+    };
 
     const allToolResults: ToolResult[] = [];
     const scratchpad: string[] = [];
@@ -370,12 +388,13 @@ export class ChiefEngine {
 
         const plan = parsePlannerResponse(llmRes.text, llmRes.json);
         if (plan.tool_calls.length > 0 && round < this.maxToolRounds) {
+          const isReadOnlyTool = (tool: string) => READ_ONLY_DEV_TOOLS.has(tool) || DEV_TOOL_MAP.get(tool)?.readOnly === true;
           let i = 0;
           while (i < plan.tool_calls.length) {
             const cur = plan.tool_calls[i]!;
-            if (READ_ONLY_DEV_TOOLS.has(cur.tool)) {
+            if (isReadOnlyTool(cur.tool)) {
               const batch: typeof plan.tool_calls = [];
-              while (i < plan.tool_calls.length && READ_ONLY_DEV_TOOLS.has(plan.tool_calls[i]!.tool)) batch.push(plan.tool_calls[i++]!);
+              while (i < plan.tool_calls.length && isReadOnlyTool(plan.tool_calls[i]!.tool)) batch.push(plan.tool_calls[i++]!);
               const results = await Promise.all(batch.map((c) => executeDevTool(c.tool, c.args ?? {}, toolCtx)));
               batch.forEach((c, idx) => recordTool(`[Tool ${c.tool}] args=${serializeForScratchpad(c.args ?? {}, 2048)}`, results[idx]!, true));
             } else {
@@ -469,6 +488,9 @@ export class ChiefEngine {
     }
 
     this.store.closeCard(cardId, state, { answer: answerLabel, remembered });
+    if (this.onResolveGate) {
+      await this.onResolveGate(cardId, answerLabel || state);
+    }
     if (reply) {
       this.store.appendEvent({
         type: 'message', role: 'assistant', text: redactSecrets(reply),

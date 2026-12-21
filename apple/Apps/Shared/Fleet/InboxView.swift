@@ -2,8 +2,54 @@ import SwiftUI
 import StudioCore
 
 /// 확인 필요: unified inbox for permissions, agent questions, Latte decision cards, and attention alerts.
+/// Freezes row order during an inbox visit and retains handled items dimmed in place so rows never jump under the cursor.
 struct InboxView: View {
     private enum Filter: String, Hashable { case all, permissions, asks, cards, others }
+
+    private enum TriageRow: Identifiable {
+        case permission(DevAttentionItem)
+        case ask(DevOwnerAsk)
+        case card(AppEvent)
+        case other(DevAttentionItem)
+
+        var id: String {
+            switch self {
+            case .permission(let item): "perm:\(item.id)"
+            case .ask(let ask): "ask:\(ask.id)"
+            case .card(let card): "card:\(card.id)"
+            case .other(let item): "other:\(item.id)"
+            }
+        }
+
+        var bucket: Filter {
+            switch self {
+            case .permission: .permissions
+            case .ask: .asks
+            case .card: .cards
+            case .other: .others
+            }
+        }
+
+        var isNews: Bool {
+            if case .other = self { return true }
+            return false
+        }
+
+        var sessionId: String? {
+            switch self {
+            case .permission(let i), .other(let i): i.sessionId
+            case .ask(let a): a.sessionId
+            case .card(let c): c.devSession ?? c.botChannel
+            }
+        }
+
+        var attentionItem: DevAttentionItem? {
+            switch self {
+            case .permission(let i), .other(let i): i
+            default: nil
+            }
+        }
+    }
 
     @Environment(AppStore.self) private var store
     @Environment(DevStore.self) private var dev
@@ -11,106 +57,384 @@ struct InboxView: View {
     @State private var loaded = false
     @State private var refreshing = false
     @State private var filter: Filter = .all
+    @State private var visitRanks: [String: Int] = [:]
+    @State private var keptHandledIDs: Set<String> = []
+    @State private var cachedRows: [String: TriageRow] = [:]
+    @State private var cursorID: String?
+    @FocusState private var listFocused: Bool
 
     var body: some View {
         let items = dev.effectiveAttention.items
         let asks = dev.effectiveOpenAsks
         let askIds = Set(asks.map(\.id))
-        let permissions = items.filter { $0.kind == .permission }
-        let others = items.filter { item in
+        let livePermissions = items.filter { $0.kind == .permission }.map(TriageRow.permission)
+        let liveAsks = asks.map(TriageRow.ask)
+        let liveCards = store.approvals.map(TriageRow.card)
+        let liveOthers = items.filter { item in
             if item.kind == .permission { return false }
             if item.kind == .ownerAsk, let ref = item.refId, askIds.contains(ref) { return false }
             return true
-        }
-        let cards = store.approvals
-        let total = permissions.count + asks.count + cards.count + others.count
+        }.map(TriageRow.other)
+
+        let liveAll = livePermissions + liveAsks + liveCards + liveOthers
+        let liveIDs = liveAll.map(\.id)
+
+        let displayedPermissions = frozenRows(live: livePermissions, bucket: .permissions)
+        let displayedAsks = frozenRows(live: liveAsks, bucket: .asks)
+        let displayedCards = frozenRows(live: liveCards, bucket: .cards)
+        let displayedOthers = frozenRows(live: liveOthers, bucket: .others)
+
+        let liveTotal = livePermissions.count + liveAsks.count + liveCards.count + liveOthers.count
+        let displayedTotal = displayedPermissions.count + displayedAsks.count + displayedCards.count + displayedOthers.count
         let effectiveFilter: Filter = {
             switch filter {
-            case .permissions where permissions.isEmpty: .all
-            case .asks where asks.isEmpty: .all
-            case .cards where cards.isEmpty: .all
-            case .others where others.isEmpty: .all
+            case .permissions where displayedPermissions.isEmpty: .all
+            case .asks where displayedAsks.isEmpty: .all
+            case .cards where displayedCards.isEmpty: .all
+            case .others where displayedOthers.isEmpty: .all
             default: filter
             }
         }()
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let activeHost = dev.hostFilter {
-                    HStack(spacing: 8) {
-                        Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
-                        Text("호스트 필터: \(dev.host(activeHost)?.label ?? activeHost)")
-                            .font(.caption.weight(.semibold))
-                        Spacer()
-                        Button {
-                            Haptics.tap()
-                            dev.hostFilter = nil
-                            Task { await reload() }
-                        } label: {
-                            Label("전체 보기", systemImage: "xmark.circle.fill").font(.caption.weight(.semibold))
+        let visibleRows: [TriageRow] = {
+            var out: [TriageRow] = []
+            if effectiveFilter == .all || effectiveFilter == .permissions { out.append(contentsOf: displayedPermissions) }
+            if effectiveFilter == .all || effectiveFilter == .asks { out.append(contentsOf: displayedAsks) }
+            if effectiveFilter == .all || effectiveFilter == .cards { out.append(contentsOf: displayedCards) }
+            if effectiveFilter == .all || effectiveFilter == .others { out.append(contentsOf: displayedOthers) }
+            return out
+        }()
+
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let activeHost = dev.hostFilter {
+                        HStack(spacing: 8) {
+                            Image(systemName: "line.3.horizontal.decrease.circle.fill").foregroundStyle(Color.accentColor)
+                            Text("호스트 필터: \(dev.host(activeHost)?.label ?? activeHost)")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            Button {
+                                Haptics.tap()
+                                dev.hostFilter = nil
+                                resetVisitState()
+                                Task { await reload() }
+                            } label: {
+                                Label("전체 보기", systemImage: "xmark.circle.fill").font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        .buttonStyle(.borderless)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .studioElevated(cornerRadius: StudioRadius.control, tint: .accentColor)
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .studioElevated(cornerRadius: StudioRadius.control, tint: .accentColor)
-                }
 
-                if total == 0 {
-                    if loaded {
-                        allClear
+                    if displayedTotal == 0 {
+                        if loaded {
+                            allClear
+                        } else {
+                            ProgressView("확인할 항목을 불러오는 중…")
+                                .frame(maxWidth: .infinity, minHeight: 280)
+                        }
                     } else {
-                        ProgressView("확인할 항목을 불러오는 중…")
-                            .frame(maxWidth: .infinity, minHeight: 280)
-                    }
-                } else {
-                    summary(
-                        total: total,
-                        permissions: permissions.count,
-                        asks: asks.count,
-                        cards: cards.count,
-                        others: others.count,
-                        active: effectiveFilter
-                    )
+                        summary(
+                            total: liveTotal,
+                            permissions: livePermissions.count,
+                            asks: liveAsks.count,
+                            cards: liveCards.count,
+                            others: liveOthers.count,
+                            active: effectiveFilter
+                        )
 
-                    if !permissions.isEmpty && (effectiveFilter == .all || effectiveFilter == .permissions) {
-                        sectionHeader("권한 승인", symbol: "hand.raised.fill", count: permissions.count, tint: .orange)
-                        ForEach(permissions) { InboxPermissionRow(item: $0) }
+                        if !displayedPermissions.isEmpty && (effectiveFilter == .all || effectiveFilter == .permissions) {
+                            sectionHeader("권한 승인", symbol: "hand.raised.fill", count: livePermissions.count, tint: .orange)
+                            ForEach(displayedPermissions) { row in
+                                triageRowView(row)
+                            }
+                        }
+                        if !displayedAsks.isEmpty && (effectiveFilter == .all || effectiveFilter == .asks) {
+                            sectionHeader("에이전트 질문", symbol: "questionmark.bubble.fill", count: liveAsks.count, tint: .teal)
+                            ForEach(displayedAsks) { row in
+                                triageRowView(row)
+                            }
+                        }
+                        if !displayedCards.isEmpty && (effectiveFilter == .all || effectiveFilter == .cards) {
+                            sectionHeader("라떼 결정 카드", symbol: "sparkles", count: liveCards.count, tint: .indigo)
+                            ForEach(displayedCards) { row in
+                                triageRowView(row)
+                            }
+                        }
+                        if !displayedOthers.isEmpty && (effectiveFilter == .all || effectiveFilter == .others) {
+                            sectionHeader("그 밖에 확인할 것", symbol: "bell.badge.fill", count: liveOthers.count, tint: .indigo)
+                            ForEach(displayedOthers) { row in
+                                triageRowView(row)
+                            }
+                        }
+
+                        if DeviceIdiom.supportsMultiWindow {
+                            keyboardLegend(hasNews: !liveOthers.isEmpty)
+                        }
                     }
-                    if !asks.isEmpty && (effectiveFilter == .all || effectiveFilter == .asks) {
-                        sectionHeader("에이전트 질문", symbol: "questionmark.bubble.fill", count: asks.count, tint: .teal)
-                        ForEach(asks) { InboxAskRow(ask: $0) }
-                    }
-                    if !cards.isEmpty && (effectiveFilter == .all || effectiveFilter == .cards) {
-                        sectionHeader("라떼 결정 카드", symbol: "sparkles", count: cards.count, tint: .indigo)
-                        ForEach(cards) { CardView(card: $0, compact: true, showRoom: false) }
-                    }
-                    if !others.isEmpty && (effectiveFilter == .all || effectiveFilter == .others) {
-                        sectionHeader("그 밖에 확인할 것", symbol: "bell.badge.fill", count: others.count, tint: .indigo)
-                        ForEach(others) { InboxAttentionRow(item: $0) }
-                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
+            }
+            .focusable()
+            .focused($listFocused)
+            .focusEffectDisabled()
+            .onKeyPress(phases: .down) { press in
+                handleTriageKey(press, visibleRows: visibleRows, liveNews: liveOthers)
+            }
+            .onChange(of: cursorID) { _, id in
+                guard let id else { return }
+                withAnimation(.snappy(duration: 0.14)) {
+                    proxy.scrollTo(id, anchor: .center)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
         }
         .navigationTitle("확인 필요")
         .toolbar {
-            if total > 0 {
+            if liveTotal > 0 {
                 ToolbarItem(placement: .primaryAction) { DevAttentionLatteAskButton(compact: true) }
             }
             ToolbarItem(placement: .primaryAction) {
-                Button { Task { await reload() } } label: {
+                Button {
+                    resetVisitState()
+                    Task { await reload() }
+                } label: {
                     if refreshing { ProgressView().controlSize(.small) }
                     else { Label("새로고침", systemImage: "arrow.clockwise") }
                 }
                 .disabled(refreshing)
             }
         }
-        .refreshable { await reload() }
+        .refreshable {
+            resetVisitState()
+            await reload()
+        }
+        .onAppear {
+            resetVisitState()
+            syncVisitFreeze(liveAll)
+            if DeviceIdiom.isMac { listFocused = true }
+        }
+        .onChange(of: filter) { _, _ in
+            resetVisitState()
+            syncVisitFreeze(liveAll)
+        }
+        .onChange(of: liveIDs) { _, _ in
+            syncVisitFreeze(liveAll)
+        }
         .task { await reload() }
-        .onChange(of: router.refreshTrigger) { _, _ in Task { await reload() } }
+        .onChange(of: router.refreshTrigger) { _, _ in
+            resetVisitState()
+            Task { await reload() }
+        }
+    }
+
+    private func frozenRows(live: [TriageRow], bucket: Filter) -> [TriageRow] {
+        var combined: [String: TriageRow] = [:]
+        var arrivalOrder: [String: Int] = [:]
+        for (idx, row) in live.enumerated() {
+            combined[row.id] = row
+            arrivalOrder[row.id] = idx
+        }
+        for id in keptHandledIDs where combined[id] == nil {
+            if let cached = cachedRows[id], cached.bucket == bucket {
+                combined[id] = cached
+            }
+        }
+        return combined.values.sorted { a, b in
+            let ra = visitRanks[a.id] ?? Int.max
+            let rb = visitRanks[b.id] ?? Int.max
+            if ra != rb { return ra < rb }
+            return (arrivalOrder[a.id] ?? Int.max) < (arrivalOrder[b.id] ?? Int.max)
+        }
+    }
+
+    private func syncVisitFreeze(_ liveAll: [TriageRow]) {
+        let liveSet = Set(liveAll.map(\.id))
+        // Retain items that disappeared mid-visit dimmed in place so rows never jump under the cursor.
+        for existingID in visitRanks.keys where !liveSet.contains(existingID) && cachedRows[existingID] != nil {
+            keptHandledIDs.insert(existingID)
+        }
+        var nextRank = (visitRanks.values.max() ?? -1) + 1
+        for row in liveAll {
+            cachedRows[row.id] = row
+            if visitRanks[row.id] == nil {
+                visitRanks[row.id] = nextRank
+                nextRank += 1
+            }
+        }
+    }
+
+    private func resetVisitState() {
+        visitRanks.removeAll()
+        keptHandledIDs.removeAll()
+        cachedRows.removeAll()
+        cursorID = nil
+    }
+
+    @ViewBuilder
+    private func triageRowView(_ row: TriageRow) -> some View {
+        let isHandled = keptHandledIDs.contains(row.id)
+        let isSelected = cursorID == row.id
+        Group {
+            switch row {
+            case .permission(let item):
+                InboxPermissionRow(item: item, onHandled: { keptHandledIDs.insert(row.id) })
+            case .ask(let ask):
+                InboxAskRow(ask: ask, onHandled: { keptHandledIDs.insert(row.id) })
+            case .card(let card):
+                CardView(card: card, compact: true, showRoom: false)
+            case .other(let item):
+                InboxAttentionRow(item: item, onHandled: { keptHandledIDs.insert(row.id) })
+            }
+        }
+        .opacity(isHandled ? 0.45 : 1.0)
+        .overlay(alignment: .topTrailing) {
+            if isHandled {
+                StudioBadge(text: "처리됨", tint: .secondary)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: StudioRadius.card, style: .continuous)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        }
+        .simultaneousGesture(TapGesture().onEnded { cursorID = row.id })
+        .id(row.id)
+    }
+
+    private func handleTriageKey(_ press: KeyPress, visibleRows: [TriageRow], liveNews: [TriageRow]) -> KeyPress.Result {
+        if press.key == .escape && press.modifiers.contains(.shift) {
+            // Shift+Esc: clear News items while preserving To-do approvals/asks/cards.
+            let newsItems = liveNews.compactMap(\.attentionItem)
+            let newsRowIDs = Set(cachedRows.values.filter(\.isNews).map(\.id)).union(liveNews.map(\.id))
+            for id in newsRowIDs {
+                keptHandledIDs.remove(id)
+                cachedRows.removeValue(forKey: id)
+                visitRanks.removeValue(forKey: id)
+            }
+            if let cur = cursorID, newsRowIDs.contains(cur) {
+                cursorID = visibleRows.first(where: { !$0.isNews })?.id
+            }
+            if !newsItems.isEmpty {
+                Haptics.tap()
+                Task {
+                    for item in newsItems {
+                        await dev.dismissAttention(item)
+                    }
+                }
+            }
+            return .handled
+        }
+
+        guard !press.modifiers.contains(.command),
+              !press.modifiers.contains(.control),
+              !press.modifiers.contains(.option),
+              !visibleRows.isEmpty else {
+            return .ignored
+        }
+
+        let key = press.characters.lowercased()
+
+        if press.key == .downArrow || key == "j" {
+            if let cur = cursorID, let idx = visibleRows.firstIndex(where: { $0.id == cur }) {
+                cursorID = visibleRows[min(visibleRows.count - 1, idx + 1)].id
+            } else {
+                cursorID = visibleRows.first?.id
+            }
+            return .handled
+        }
+
+        if press.key == .upArrow || key == "k" {
+            if let cur = cursorID, let idx = visibleRows.firstIndex(where: { $0.id == cur }) {
+                cursorID = visibleRows[max(0, idx - 1)].id
+            } else {
+                cursorID = visibleRows.last?.id
+            }
+            return .handled
+        }
+
+        guard let target = visibleRows.first(where: { $0.id == cursorID }) ?? visibleRows.first else {
+            return .ignored
+        }
+        cursorID = target.id
+
+        if press.key == .return {
+            openRow(target)
+            return .handled
+        }
+
+        if key == "u" {
+            Haptics.tap()
+            if keptHandledIDs.contains(target.id) {
+                keptHandledIDs.remove(target.id)
+            } else {
+                keptHandledIDs.insert(target.id)
+            }
+            return .handled
+        }
+
+        if key == "e" {
+            Haptics.tap()
+            keptHandledIDs.insert(target.id)
+            if let item = target.attentionItem {
+                Task { await dev.dismissAttention(item) }
+            }
+            return .handled
+        }
+
+        if key == "x" {
+            Haptics.tap()
+            keptHandledIDs.insert(target.id)
+            if let item = target.attentionItem {
+                Task { await dev.snoozeAttention(item, minutes: 60) }
+            }
+            return .handled
+        }
+
+        return .ignored
+    }
+
+    private func openRow(_ row: TriageRow) {
+        Haptics.tap()
+        switch row {
+        case .permission(let item), .other(let item):
+            if !inboxIsVirtual(item.sessionId, kind: item.kind) {
+                router.openDev(item.sessionId)
+            } else {
+                router.openDevList()
+            }
+        case .ask(let ask):
+            if let sid = ask.sessionId, !inboxIsVirtual(sid) {
+                router.openDev(sid)
+            }
+        case .card(let card):
+            if let sid = card.devSession, !sid.isEmpty {
+                router.openDev(sid)
+            } else {
+                router.open(room: card.channel ?? "")
+            }
+        }
+    }
+
+    private func keyboardLegend(hasNews: Bool) -> some View {
+        HStack(spacing: 12) {
+            Text("J/K 이동").font(.caption2.monospaced())
+            Text("↩ 열기").font(.caption2.monospaced())
+            Text("E 숨기기").font(.caption2.monospaced())
+            Text("X 1시간 미루기").font(.caption2.monospaced())
+            Text("U 읽음 토글").font(.caption2.monospaced())
+            if hasNews {
+                Text("⇧Esc 알림 비우기").font(.caption2.monospaced())
+            }
+        }
+        .foregroundStyle(.tertiary)
+        .padding(.top, 4)
     }
 
     private func reload() async {
@@ -292,6 +616,7 @@ private struct InboxItemHeader: View {
 private struct InboxPermissionRow: View {
     @Environment(DevStore.self) private var dev
     var item: DevAttentionItem
+    var onHandled: (() -> Void)? = nil
     @State private var busyAction: String?
     @State private var actionError: String?
 
@@ -332,7 +657,11 @@ private struct InboxPermissionRow: View {
             busyAction = decision
             actionError = nil
             await dev.answer(item.sessionId, permission: DevPermission(id: ref, tool: "tool", title: item.detail), decision: decision)
-            if let err = dev.error, !err.isEmpty { actionError = err }
+            if let err = dev.error, !err.isEmpty {
+                actionError = err
+            } else {
+                onHandled?()
+            }
             await dev.loadAttention(host: dev.hostFilter)
             busyAction = nil
         }
@@ -344,6 +673,7 @@ private struct InboxPermissionRow: View {
 private struct InboxAskRow: View {
     @Environment(DevStore.self) private var dev
     var ask: DevOwnerAsk
+    var onHandled: (() -> Void)? = nil
     @State private var text = ""
     @State private var sendError: String?
 
@@ -413,6 +743,7 @@ private struct InboxAskRow: View {
             if ok {
                 self.text = ""
                 Haptics.success()
+                onHandled?()
             } else {
                 sendError = dev.lastAskError ?? "답변을 보내지 못했어요. 다시 시도해 주세요."
             }
@@ -429,6 +760,7 @@ private struct InboxAttentionRow: View {
     @Environment(Router.self) private var router
     @Environment(\.openURL) private var openURL
     var item: DevAttentionItem
+    var onHandled: (() -> Void)? = nil
     @State private var busyAction: String?
     @State private var actionError: String?
 
@@ -451,6 +783,7 @@ private struct InboxAttentionRow: View {
                     Divider()
                     Button("이 항목 숨기기", systemImage: "eye.slash") {
                         Haptics.tap()
+                        onHandled?()
                         Task { await dev.dismissAttention(item) }
                     }
                 } label: {
@@ -517,7 +850,11 @@ private struct InboxAttentionRow: View {
             busyAction = key
             actionError = nil
             let ok = await work()
-            if !ok { actionError = dev.error ?? "요청을 처리하지 못했어요. 다시 시도해 주세요." }
+            if !ok {
+                actionError = dev.error ?? "요청을 처리하지 못했어요. 다시 시도해 주세요."
+            } else {
+                onHandled?()
+            }
             await dev.loadAttention(host: dev.hostFilter)
             busyAction = nil
         }
@@ -525,6 +862,7 @@ private struct InboxAttentionRow: View {
 
     private func snooze(_ minutes: Int) {
         Haptics.tap()
+        onHandled?()
         Task { await dev.snoozeAttention(item, minutes: minutes) }
     }
 }

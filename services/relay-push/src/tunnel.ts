@@ -21,10 +21,23 @@ import {
   extractBearerToken,
   filterForwardHeaders,
   sendJson,
+  singleHeader,
   writeUpgradeError,
   type RelayLogger,
   type RelaySecurityGuards,
 } from './security.js';
+
+export const TUNNEL_CONN_EPOCH_HEADER = 'x-latte-conn-epoch';
+export const TUNNEL_CLOSE_AUTH_FAILED = 4401;
+export const TUNNEL_CLOSE_REPLACED = 4409;
+export const TUNNEL_CLOSE_RATE_LIMITED = 4429;
+
+export function parseConnectionEpoch(raw: string | string[] | undefined): number | undefined {
+  const value = singleHeader(raw);
+  if (!value || !/^\d+$/.test(value)) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
 
 const DEFAULT_TUNNEL_LIMITS = {
   heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
@@ -99,6 +112,7 @@ interface MachineTunnel {
   machineId: string;
   ws: WebSocket;
   preferBinary: boolean;
+  connectionEpoch: number;
   inFlightPushes: number;
   watchdog?: WsWatchdog;
   httpStreams: Map<string, ActiveHttpStream>;
@@ -187,6 +201,7 @@ function startWsWatchdog(opts: {
 
 export class TunnelManager {
   private readonly tunnels = new Map<string, MachineTunnel>();
+  private readonly lastEpochByMachine = new Map<string, number>();
   private readonly negotiatedProtocols = new WeakMap<http.IncomingMessage, string | undefined>();
   private readonly tunnelWss: WebSocketServer;
   private readonly clientWss: WebSocketServer;
@@ -226,6 +241,15 @@ export class TunnelManager {
 
   isMachineOnline(machineId: string): boolean { return this.getOpenTunnel(machineId) !== undefined; }
 
+  getConnectionEpoch(machineId: string): number | undefined {
+    const normalized = machineId.toLowerCase();
+    return this.tunnels.get(normalized)?.connectionEpoch ?? this.lastEpochByMachine.get(normalized);
+  }
+
+  clearMachineEpoch(machineId: string): void {
+    this.lastEpochByMachine.delete(machineId.toLowerCase());
+  }
+
   connectedMachineCount(): number {
     let count = 0;
     for (const tunnel of this.tunnels.values()) if (tunnel.ws.readyState === WebSocket.OPEN) count++;
@@ -240,7 +264,9 @@ export class TunnelManager {
   }
 
   disconnectMachine(machineId: string, reason: string, closeCode = 4002): boolean {
-    const tunnel = this.tunnels.get(machineId.toLowerCase());
+    const normalized = machineId.toLowerCase();
+    if (closeCode === 4003) this.lastEpochByMachine.delete(normalized);
+    const tunnel = this.tunnels.get(normalized);
     if (!tunnel) return false;
     this.teardownTunnel(tunnel, reason, true);
     safeCall(() => tunnel.ws.close(closeCode, reason));
@@ -259,20 +285,38 @@ export class TunnelManager {
     }
 
     const preferBinary = url.searchParams.get('encoding')?.trim().toLowerCase() !== 'json';
-    this.tunnelWss.handleUpgrade(req, socket, head, (ws) => this.attachMachineTunnel(machineId, ws, preferBinary));
+    const incomingEpoch = parseConnectionEpoch(req.headers[TUNNEL_CONN_EPOCH_HEADER]);
+    this.tunnelWss.handleUpgrade(req, socket, head, (ws) => this.attachMachineTunnel(machineId, ws, preferBinary, incomingEpoch));
   }
 
-  private attachMachineTunnel(machineId: string, ws: WebSocket, preferBinary: boolean): void {
+  private attachMachineTunnel(machineId: string, ws: WebSocket, preferBinary: boolean, incomingEpoch?: number): void {
     const previous = this.tunnels.get(machineId);
+    const currentEpoch = Math.max(previous?.connectionEpoch ?? 0, this.lastEpochByMachine.get(machineId) ?? 0);
+
+    if (incomingEpoch !== undefined && incomingEpoch < currentEpoch) {
+      this.log({
+        level: 'warn',
+        event: 'tunnel_stale_epoch_rejected',
+        machineId,
+        reason: `epoch=${incomingEpoch}<${currentEpoch}`,
+      });
+      safeCall(() => ws.close(TUNNEL_CLOSE_REPLACED, 'replaced'));
+      return;
+    }
+
     if (previous) {
       this.teardownTunnel(previous, 'machine_reconnected', false);
-      safeCall(() => previous.ws.close(4001, 'replaced_by_new_connection'));
+      safeCall(() => previous.ws.close(TUNNEL_CLOSE_REPLACED, 'replaced'));
     }
+
+    const connectionEpoch = incomingEpoch ?? currentEpoch;
+    this.lastEpochByMachine.set(machineId, connectionEpoch);
 
     const tunnel: MachineTunnel = {
       machineId,
       ws,
       preferBinary,
+      connectionEpoch,
       inFlightPushes: 0,
       httpStreams: new Map(),
       wsStreams: new Map(),

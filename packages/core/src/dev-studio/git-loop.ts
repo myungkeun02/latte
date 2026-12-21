@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { maskSecrets } from './instructions.js';
+import { invalidateRepoDiffCache, registerRepoDiffCache, SettledDiffCache } from './internal/diff-cache.js';
+import { defaultGitQueue, nonInteractiveGitEnv, readOnlyGitEnv, waitForIndexLockRelease, type GitLane, type GitPriority } from './internal/git-exec.js';
 import { defaultGhRunner, type GhRunner } from './prs.js';
 import type { DevGitStatus, DevIssueRef, DevPR } from './types.js';
 
@@ -10,19 +12,46 @@ const execFileAsync = promisify(execFile);
 const BRANCH_RE = /^[A-Za-z0-9._/-]{1,100}$/;
 export const PROTECTED_BRANCHES = new Set(['main', 'master']);
 export const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]+)?|id_rsa|id_ed25519|.*\.(?:pem|key|p12|pfx|kdbx)|credentials\.json|secrets?\.json)$/i;
+const READ_ONLY_GIT_SUBS = new Set(['status', 'diff', 'diff-tree', 'log', 'rev-parse', 'rev-list', 'symbolic-ref', 'for-each-ref', 'cat-file', 'ls-files', 'remote', 'merge-base', 'merge-tree', 'show-ref', 'cherry']);
+const NETWORK_GIT_SUBS = new Set(['push', 'fetch', 'pull', 'ls-remote', 'clone']);
+const CHECKOUT_GIT_SUBS = new Set(['checkout', 'switch', 'worktree', 'reset', 'clean']);
+const INDEX_WRITE_GIT_SUBS = new Set(['add', 'commit', 'update-index', 'reset', 'checkout', 'switch', 'merge', 'rebase', 'cherry-pick', 'stash']);
+
+export const settledStatusCache = registerRepoDiffCache(new SettledDiffCache<DevGitStatus>());
+
+function extractGitSubcommand(args: readonly string[]): string {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === '-c' || a === '-C' || a === '--git-dir' || a === '--work-tree') { i += 1; continue; }
+    if (a.startsWith('-')) continue;
+    return a;
+  }
+  return '';
+}
 
 export type GitRunner = (args: string[], cwd: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; code: number }>;
 
 export const defaultGitRunner: GitRunner = async (args, cwd, timeoutMs = 30_000) => {
-  try {
-    const { stdout, stderr } = await execFileAsync('git', args, {
-      cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    });
-    return { stdout: String(stdout), stderr: String(stderr), code: 0 };
-  } catch (e) {
-    const err = e as { stdout?: unknown; stderr?: unknown; code?: unknown; message?: unknown };
-    return { stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? err.message ?? ''), code: typeof err.code === 'number' ? err.code : 1 };
-  }
+  const sub = extractGitSubcommand(args);
+  const readOnly = READ_ONLY_GIT_SUBS.has(sub);
+  const lane: GitLane = NETWORK_GIT_SUBS.has(sub) ? 'network' : CHECKOUT_GIT_SUBS.has(sub) ? 'checkout' : 'general';
+  const priority: GitPriority = readOnly ? 'normal' : 'interactive';
+
+  return defaultGitQueue.run({ lane, priority }, async () => {
+    if (INDEX_WRITE_GIT_SUBS.has(sub)) await waitForIndexLockRelease(cwd).catch(() => undefined);
+    try {
+      const { stdout, stderr } = await execFileAsync('git', args, {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        env: readOnly ? readOnlyGitEnv() : nonInteractiveGitEnv(),
+      });
+      return { stdout: String(stdout), stderr: String(stderr), code: 0 };
+    } catch (e) {
+      const err = e as { stdout?: unknown; stderr?: unknown; code?: unknown; message?: unknown };
+      return { stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? err.message ?? ''), code: typeof err.code === 'number' ? err.code : 1 };
+    }
+  });
 };
 
 const appErr = (status: number, code: string, easy: string): Error => Object.assign(new Error(code), { status, code, easy });
@@ -34,8 +63,8 @@ const validRelPath = (p: string): boolean =>
 
 export interface ReadGitStatusOptions { strict?: boolean; precomputedPorcelain?: { stdout: string; code: number } }
 
-export async function readGitBranchStatus(
-  repoPath: string, git: GitRunner = defaultGitRunner, opts: ReadGitStatusOptions = {},
+async function computeGitBranchStatus(
+  repoPath: string, git: GitRunner, opts: ReadGitStatusOptions,
 ): Promise<DevGitStatus> {
   const [branchRes, upRes, porcelainRes] = await Promise.all([
     git(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath, 10_000),
@@ -71,6 +100,15 @@ export async function readGitBranchStatus(
     else { if (x !== ' ') staged += 1; if (y !== ' ') unstaged += 1; }
   }
   return { branch, ...(upstream ? { upstream } : {}), ahead, behind, staged, unstaged, untracked, clean: staged === 0 && unstaged === 0 && untracked === 0 };
+}
+
+export async function readGitBranchStatus(
+  repoPath: string, git: GitRunner = defaultGitRunner, opts: ReadGitStatusOptions = {},
+): Promise<DevGitStatus> {
+  if (git === defaultGitRunner && !opts.precomputedPorcelain) {
+    return settledStatusCache.getOrCompute(repoPath, () => computeGitBranchStatus(repoPath, git, opts));
+  }
+  return computeGitBranchStatus(repoPath, git, opts);
 }
 
 async function detectDefaultBase(repoPath: string, git: GitRunner): Promise<string> {
@@ -225,10 +263,12 @@ export async function commitWorkspace(
 
   const commit = await git(explicitFiles ? ['--literal-pathspecs', 'commit', '-m', message, '--only', '--', ...explicitFiles] : ['commit', '-m', message], repoPath, 60_000);
   if (commit.code !== 0) {
+    invalidateRepoDiffCache(repoPath);
     const output = maskSecrets(`${commit.stderr}\n${commit.stdout}`).trim().slice(0, 4000);
     const infra = /Author identity unknown|Please tell me who you are|Unable to create .*index\.lock|empty commit message|cannot do a partial commit/i.test(output);
     return { committed: false, hookFailed: !infra, output, stagedFiles };
   }
+  invalidateRepoDiffCache(repoPath);
   const [shaRes, branchRes] = await Promise.all([git(['rev-parse', '--short', 'HEAD'], repoPath, 5000), git(['rev-parse', '--abbrev-ref', 'HEAD'], repoPath, 5000)]);
   return { committed: true, sha: shaRes.stdout.trim(), branch: branchRes.stdout.trim(), summary: message.split('\n')[0]!.slice(0, 120), stagedFiles };
 }
@@ -248,6 +288,7 @@ export async function pushWorkspace(
   const upSha = up.code === 0 ? up.stdout.trim() : '';
   const forceFlags = opts.forceWithLease ? [upSha ? `--force-with-lease=refs/heads/${branch}:${upSha}` : '--force-with-lease'] : [];
   const res = await git(['push', '-u', ...forceFlags, 'origin', `refs/heads/${branch}:refs/heads/${branch}`], repoPath, 60_000);
+  invalidateRepoDiffCache(repoPath);
   const output = maskSecrets(`${res.stderr}\n${res.stdout}`).trim().slice(0, 2000);
   if (res.code !== 0) return { pushed: false, branch, behindRemote: /\[rejected\]|non-fast-forward|fetch first|stale info/i.test(output), output };
   return { pushed: true, branch, output };

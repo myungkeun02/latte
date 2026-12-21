@@ -10,6 +10,11 @@ on:
         description: "Release version tag (e.g. v0.2.0)"
         required: true
         type: string
+      allow_downgrade:
+        description: "Allow Homebrew cask downgrade"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -49,6 +54,9 @@ jobs:
     name: Build & Publish macOS Release
     needs: verify
     runs-on: macos-26
+    outputs:
+      version: ${{ steps.checksum.outputs.version }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
     env:
       RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
@@ -85,6 +93,14 @@ jobs:
           chmod +x apple/scripts/mac-release.sh
           apple/scripts/mac-release.sh "$RELEASE_VERSION"
 
+      - name: Extract release archive checksum
+        id: checksum
+        run: |
+          SHA_FILE="dist/Latte-${RELEASE_VERSION}-macOS-arm64.zip.sha256"
+          SHA256="$(awk '{print $1}' "$SHA_FILE")"
+          echo "version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -95,3 +111,14 @@ jobs:
             dist/Latte-*-macOS-arm64.zip.sha256
             dist/Latte-*-macOS-arm64.dmg
             dist/Latte-*-macOS-arm64.dmg.sha256
+
+  homebrew-bump:
+    name: Bump Homebrew Cask
+    needs: release-macos
+    uses: ./.github/workflows/homebrew-bump.yml
+    with:
+      version: ${{ needs.release-macos.outputs.version }}
+      sha256: ${{ needs.release-macos.outputs.sha256 }}
+      allow_downgrade: ${{ inputs.allow_downgrade == true }}
+    permissions:
+      contents: write

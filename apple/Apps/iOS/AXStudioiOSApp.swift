@@ -81,6 +81,7 @@ private enum AppLifecycleCoordinator {
         let now = Date()
         if let last = lastActiveAt, now.timeIntervalSince(last) < 1.0 { return }
         lastActiveAt = now
+        RelayPTYStore.shared.notifyAllForeground()
 
         if hasActiveForeground && !wasBackgrounded {
             Task {
@@ -254,6 +255,48 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in
             AppDelegate.pushToken = token
             await AppDelegate.registerPushTokenIfPossible()
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        let action = (userInfo["action"] as? String) ?? NotificationPayload.string(userInfo, ["action"])
+        guard action == "dismiss" else {
+            completionHandler(.noData)
+            return
+        }
+        let collapseId = NotificationPayload.string(userInfo, ["collapseId", "collapse_id", "apns-collapse-id"])
+        let devSession = NotificationPayload.string(userInfo, ["devSession", "sessionId", "session"])
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { delivered in
+            var matchingIds: [String] = delivered.compactMap { note in
+                let reqId = note.request.identifier
+                let info = note.request.content.userInfo
+                let threadId = note.request.content.threadIdentifier
+                if let cid = collapseId {
+                    let noteCollapse = NotificationPayload.string(info, ["collapseId", "collapse_id", "apns-collapse-id"])
+                    if reqId == cid || noteCollapse == cid {
+                        return reqId
+                    }
+                }
+                if let sid = devSession {
+                    let noteSession = NotificationPayload.string(info, ["devSession", "sessionId", "session"])
+                    if noteSession == sid || threadId == sid || reqId == "ax-dev-done-\(sid)" {
+                        return reqId
+                    }
+                }
+                return nil
+            }
+            if let cid = collapseId, !matchingIds.contains(cid) {
+                matchingIds.append(cid)
+            }
+            if !matchingIds.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: matchingIds)
+            }
+            completionHandler(matchingIds.isEmpty ? .noData : .newData)
         }
     }
 

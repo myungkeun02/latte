@@ -3,8 +3,10 @@
  * Durable Run/Task DAG state, dependency-aware parallel fan-out, 3-strike circuit breaker,
  * restart recovery, cross-vendor review retargeting, and strict parent ownership enforcement.
  */
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { DevRunner } from './runner.js';
 import { resolveProjectRepo, type DevStudioProject } from './dev-projects.js';
 import { modelFamily } from './external-hooks.js';
@@ -23,12 +25,112 @@ export type OrchestrationTaskStatus = 'pending' | 'ready' | 'dispatched' | 'comp
 export type OrchestrationRunStatus = 'running' | 'completed' | 'failed' | 'stopped';
 export type DagConvergence = 'empty' | 'all-done' | 'stuck' | 'active';
 export const DEFAULT_MAX_CONCURRENT = 4, DEFAULT_MAX_ATTEMPTS = 3, MAX_TASKS_PER_RUN = 12;
+export const DISPATCH_STALE_THRESHOLD = 20;
 const KEEP_RUNS = 80;
+const execFileAsync = promisify(execFile);
+
+export interface OrchestrationDecisionGate {
+  cardId: string;
+  question: string;
+  options?: string[];
+  openedAt: number;
+}
+
+export interface StaleBaseCheckResult {
+  ok: boolean;
+  stale: boolean;
+  behindCount: number;
+  threshold: number;
+  baseRef: string;
+  upstreamRef?: string;
+  bypassed?: boolean;
+  reason?: string;
+}
+
+export type GitBehindRunner = (
+  repoPath: string,
+  args: string[],
+) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+
+const defaultGitBehindRunner: GitBehindRunner = async (repoPath, args) => {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', args, { cwd: repoPath, timeout: 5_000 });
+    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
+  } catch (e) {
+    const err = e as { stdout?: string; stderr?: string; message?: string };
+    return { ok: false, stdout: String(err.stdout ?? '').trim(), stderr: String(err.stderr ?? err.message ?? '').trim() };
+  }
+};
+
+/**
+ * Guards worktree dispatch against severely stale base branches (`behindCount >= DISPATCH_STALE_THRESHOLD`)
+ * unless `allowStaleBase` is explicitly opted in. Local-only repos without a remote tracking ref pass safely.
+ */
+export async function checkStaleBase(
+  repoPath: string,
+  baseBranch?: string,
+  allowStaleBase = false,
+  opts?: { threshold?: number; git?: GitBehindRunner },
+): Promise<StaleBaseCheckResult> {
+  const threshold = opts?.threshold ?? DISPATCH_STALE_THRESHOLD;
+  const runGit = opts?.git ?? defaultGitBehindRunner;
+
+  let baseRef = baseBranch?.trim() || '';
+  if (!baseRef) {
+    const cur = await runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    baseRef = cur.ok && cur.stdout && cur.stdout !== 'HEAD' ? cur.stdout : 'main';
+  }
+
+  let upstreamRef: string | undefined;
+  let countRes: { ok: boolean; stdout: string; stderr: string };
+  if (baseRef.includes('/')) {
+    upstreamRef = baseRef;
+    countRes = await runGit(repoPath, ['rev-list', '--count', `HEAD..${upstreamRef}`]);
+  } else {
+    upstreamRef = `origin/${baseRef}`;
+    countRes = await runGit(repoPath, ['rev-list', '--count', `${baseRef}..${upstreamRef}`]);
+    if (!countRes.ok) {
+      countRes = await runGit(repoPath, ['rev-list', '--count', `HEAD..${upstreamRef}`]);
+    }
+  }
+
+  if (!countRes.ok) {
+    return { ok: true, stale: false, behindCount: 0, threshold, baseRef };
+  }
+  const behindCount = Number.parseInt(countRes.stdout.trim(), 10);
+  if (!Number.isFinite(behindCount) || behindCount < 0) {
+    return { ok: true, stale: false, behindCount: 0, threshold, baseRef, upstreamRef };
+  }
+
+  const stale = behindCount >= threshold;
+  if (stale && !allowStaleBase) {
+    return {
+      ok: false,
+      stale: true,
+      behindCount,
+      threshold,
+      baseRef,
+      upstreamRef,
+      reason: `Base branch "${baseRef}" is ${behindCount} commits behind ${upstreamRef} (threshold: ${threshold}). Pull/rebase first or set allowStaleBase: true.`,
+    };
+  }
+  return {
+    ok: true,
+    stale,
+    behindCount,
+    threshold,
+    baseRef,
+    upstreamRef,
+    ...(stale && allowStaleBase ? { bypassed: true } : {}),
+  };
+}
 
 export interface OrchestrationTask {
   id: string; title: string; spec: string; deps: string[]; model: string;
   explicitModel?: boolean; repo?: string; explicitRepo?: boolean; worktree: boolean;
+  allowStaleBase?: boolean;
   feature?: string; role?: DevWorkerRole; status: OrchestrationTaskStatus;
+  pendingGate?: OrchestrationDecisionGate; gateAnswer?: string;
   childSessionId?: string; branch?: string; reused?: boolean; queued?: boolean; queuedItemId?: string;
   attempts: number; maxAttempts: number; result?: string; error?: string; updatedAt: string;
 }
@@ -39,7 +141,7 @@ export interface OrchestrationRun {
 }
 export interface TaskSpecInput {
   id?: string; title: string; brief: string; deps?: string[]; ai?: string; repo?: string;
-  worktree?: boolean; feature?: string; role?: DevWorkerRole; branch?: string; maxAttempts?: number;
+  worktree?: boolean; allowStaleBase?: boolean; feature?: string; role?: DevWorkerRole; branch?: string; maxAttempts?: number;
 }
 export interface ChildTurnOutcome {
   ok: boolean; text: string; aborted?: boolean; interrupted?: boolean; usageLimited?: boolean;
@@ -76,18 +178,33 @@ export function validateTaskDag(tasks: readonly { id: string; deps: readonly str
 /** Advances dependency transitions (`pending` → `ready` or `blocked`) and evaluates DAG convergence. */
 export function reconcileDag(run: OrchestrationRun, nowIso = new Date().toISOString()): { unblocked: string[]; blocked: string[]; convergence: DagConvergence } {
   const byId = new Map(run.tasks.map((t) => [t.id, t])), unblocked: string[] = [], blocked: string[] = [];
+  for (const t of run.tasks) {
+    if (t.pendingGate && t.status !== 'completed' && t.status !== 'failed') {
+      if (t.status !== 'blocked') {
+        t.status = 'blocked';
+        t.error = `Waiting for decision gate "${t.pendingGate.cardId}": ${t.pendingGate.question}`;
+        t.updatedAt = nowIso;
+        blocked.push(t.id);
+      }
+    }
+  }
   for (let progressed = true; progressed;) {
     progressed = false;
     for (const t of run.tasks) {
-      if (t.status !== 'pending') continue;
-      const failedDep = t.deps.find((d) => { const s = byId.get(d)?.status; return s === 'failed' || s === 'blocked'; });
+      if (t.status !== 'pending' || t.pendingGate) continue;
+      const failedDep = t.deps.find((d) => {
+        const dep = byId.get(d);
+        return dep?.status === 'failed' || (dep?.status === 'blocked' && !dep.pendingGate);
+      });
       if (failedDep) { t.status = 'blocked'; t.error = `Blocked by failed dependency "${failedDep}".`; t.updatedAt = nowIso; blocked.push(t.id); progressed = true; }
       else if (t.deps.every((d) => byId.get(d)?.status === 'completed')) { t.status = 'ready'; t.updatedAt = nowIso; unblocked.push(t.id); progressed = true; }
     }
   }
   if (!run.tasks.length) return { unblocked, blocked, convergence: 'empty' };
   const n = (s: OrchestrationTaskStatus) => run.tasks.filter((t) => t.status === s).length;
+  const openGates = run.tasks.filter((t) => Boolean(t.pendingGate) && t.status !== 'completed' && t.status !== 'failed').length;
   const pending = n('pending'), ready = n('ready'), dispatched = n('dispatched');
+  if (openGates > 0) return { unblocked, blocked, convergence: 'active' };
   return { unblocked, blocked, convergence: pending === 0 && ready === 0 && dispatched === 0 ? 'all-done' : ready === 0 && dispatched === 0 && pending > 0 ? 'stuck' : 'active' };
 }
 
@@ -243,6 +360,7 @@ export class OrchestrationDesk {
         ...(trimStr(raw.ai) ? { explicitModel: true } : {}), ...(repo ? { repo, explicitRepo: true } : {}),
         ...(feature ? { feature } : {}), role, ...(branch ? { branch } : {}),
         worktree: typeof raw.worktree === 'boolean' ? raw.worktree : defaultWorktree,
+        ...(raw.allowStaleBase === true ? { allowStaleBase: true } : {}),
         status: deps.length === 0 ? 'ready' : 'pending', attempts: 0, maxAttempts, updatedAt: nowIso,
       };
     });
@@ -266,6 +384,64 @@ export class OrchestrationDesk {
     const task = this.runs.find((r) => r.id === ref.runId && r.status === 'running')?.tasks.find((t) => t.id === ref.taskId);
     if (task?.queued) { delete task.queued; delete task.queuedItemId; task.updatedAt = new Date().toISOString(); }
   }
+
+  /** Opens a first-class decision gate on a task, keeping it `blocked` until resolved via `resolveDecisionGate`. */
+  async openDecisionGate(
+    runId: string,
+    taskId: string,
+    gate: { cardId: string; question: string; options?: string[]; openedAt?: number },
+  ): Promise<OrchestrationTask | null> {
+    this.load();
+    if (!this.runs.some((r) => r.id === runId && r.status === 'running')) return null;
+    return this.withRunLock(runId, async () => {
+      const run = this.runs.find((r) => r.id === runId && r.status === 'running');
+      const task = run?.tasks.find((t) => t.id === taskId);
+      if (!run || !task || task.status === 'completed' || task.status === 'failed') return null;
+      const nowIso = new Date().toISOString();
+      task.pendingGate = {
+        cardId: gate.cardId,
+        question: gate.question,
+        ...(gate.options?.length ? { options: [...gate.options] } : {}),
+        openedAt: gate.openedAt ?? Date.now(),
+      };
+      task.status = 'blocked';
+      task.error = `Waiting for decision gate "${gate.cardId}": ${gate.question}`;
+      task.updatedAt = nowIso;
+      run.updatedAt = nowIso;
+      reconcileDag(run, nowIso);
+      await this.save();
+      this.runner.changed(run.coordinatorSessionId);
+      return structuredClone(task);
+    });
+  }
+
+  /** Resolves an open decision gate by `cardId`, unblocking the task and advancing the DAG. */
+  async resolveDecisionGate(
+    cardId: string,
+    answer: string,
+  ): Promise<{ runId: string; taskId: string; status: OrchestrationTaskStatus } | null> {
+    this.load();
+    const targetRun = this.runs.find(
+      (r) => r.status === 'running' && r.tasks.some((t) => t.pendingGate?.cardId === cardId),
+    );
+    if (!targetRun) return null;
+    return this.withRunLock(targetRun.id, async () => {
+      const run = this.runs.find((r) => r.id === targetRun.id && r.status === 'running');
+      const task = run?.tasks.find((t) => t.pendingGate?.cardId === cardId);
+      if (!run || !task) return null;
+      const nowIso = new Date().toISOString();
+      const trimmedAnswer = trimStr(answer) || 'approved';
+      delete task.pendingGate;
+      delete task.error;
+      task.gateAnswer = trimmedAnswer;
+      task.spec = `${task.spec}\n\n[Decision Gate Resolved (${cardId})]\nAnswer: ${trimmedAnswer}`;
+      task.status = 'pending';
+      task.updatedAt = nowIso;
+      await this.finishTaskMutation(run, nowIso, true);
+      return { runId: run.id, taskId: task.id, status: task.status };
+    });
+  }
+
   dispatchReady(runId: string): Promise<string[]> { return this.withRunLock(runId, () => this.dispatchReadyUnlocked(runId)); }
 
   private async dispatchReadyUnlocked(runId: string): Promise<string[]> {
@@ -304,6 +480,10 @@ export class OrchestrationDesk {
           task.childSessionId = existing.id; task.reused = true;
           if (existing.branch) task.branch = existing.branch;
         } else {
+          if (task.worktree && targetRepo) {
+            const staleCheck = await checkStaleBase(targetRepo, undefined, task.allowStaleBase === true);
+            if (!staleCheck.ok) throw new Error(staleCheck.reason ?? 'Base branch is too stale for worktree dispatch.');
+          }
           const child = await this.runner.fork({
             parentId: run.coordinatorSessionId, prompt, title: `[${task.id}] ${task.title}`, model: task.model,
             ...(task.repo ? { repoPath: task.repo } : {}), ...(task.branch ? { branch: task.branch } : {}),
@@ -579,7 +759,7 @@ export class OrchestrationDesk {
         ...(typeof r.id === 'string' ? { id: r.id } : {}), title: trimStr(r.title), brief: trimStr(r.brief),
         ...(Array.isArray(r.deps) ? { deps: r.deps.filter((d): d is string => typeof d === 'string') } : {}),
         ...(typeof r.ai === 'string' ? { ai: r.ai } : {}), ...(trimStr(r.repo) ? { repo: trimStr(r.repo) } : {}),
-        ...(typeof r.worktree === 'boolean' ? { worktree: r.worktree } : {}), ...(trimStr(r.feature) ? { feature: trimStr(r.feature) } : {}),
+        ...(typeof r.worktree === 'boolean' ? { worktree: r.worktree } : {}), ...(r.allowStaleBase === true ? { allowStaleBase: true } : {}), ...(trimStr(r.feature) ? { feature: trimStr(r.feature) } : {}),
         ...(r.role === 'implement' || r.role === 'review' ? { role: r.role } : {}), ...(trimStr(r.branch) ? { branch: trimStr(r.branch) } : {}),
       };
     });

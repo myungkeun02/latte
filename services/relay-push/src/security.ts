@@ -35,9 +35,10 @@ export class SlidingWindowLimiter {
   }
 
   consume(key: string): RateLimitResult {
+    const bucketKey = ipRateLimitKey(key);
     const t = this.now();
     const ratePerMs = this.maxRequests / this.windowMs;
-    let entry = this.buckets.get(key);
+    let entry = this.buckets.get(bucketKey);
 
     if (entry) {
       const elapsed = Math.max(0, t - entry.lastRefillMs);
@@ -45,12 +46,12 @@ export class SlidingWindowLimiter {
         entry.tokens = Math.min(this.maxRequests, entry.tokens + elapsed * ratePerMs);
         entry.lastRefillMs = t;
       }
-      this.buckets.delete(key);
+      this.buckets.delete(bucketKey);
     } else {
       evictOldestIfFull(this.buckets, this.maxKeys);
       entry = { tokens: this.maxRequests, lastRefillMs: t };
     }
-    this.buckets.set(key, entry);
+    this.buckets.set(bucketKey, entry);
 
     if (entry.tokens < 1) {
       const retryAfterMs = Math.max(1_000, Math.ceil((1 - entry.tokens) / ratePerMs));
@@ -103,26 +104,28 @@ export class PairingGuard {
     | { status: 'ok' }
     | { status: 'locked'; retryAfterSec: number }
     | { status: 'rate_limited'; retryAfterSec: number } {
+    const key = ipRateLimitKey(ip);
     const t = this.now();
-    const entry = this.failures.get(ip);
+    const entry = this.failures.get(key);
     if (entry && entry.lockedUntilMs > t) {
       return { status: 'locked', retryAfterSec: Math.ceil((entry.lockedUntilMs - t) / 1_000) };
     }
-    const rate = this.limiter.consume(ip);
+    const rate = this.limiter.consume(key);
     return rate.allowed ? { status: 'ok' } : { status: 'rate_limited', retryAfterSec: rate.retryAfterSec };
   }
 
   recordOutcome(ip: string, httpStatus: number): void {
+    const key = ipRateLimitKey(ip);
     const t = this.now();
     if (httpStatus === 401 || httpStatus === 403) {
-      const existing = this.failures.get(ip);
+      const existing = this.failures.get(key);
       const count = (existing && existing.lockedUntilMs <= t ? existing.consecutiveFailures : 0) + 1;
       const lockedUntilMs = count >= this.lockoutThreshold ? t + this.lockoutDurationMs : 0;
       if (!existing) evictOldestIfFull(this.failures, DEFAULT_LIMITER_MAX_KEYS);
-      this.failures.delete(ip);
-      this.failures.set(ip, { consecutiveFailures: lockedUntilMs > 0 ? 0 : count, lockedUntilMs, lastAttemptMs: t });
+      this.failures.delete(key);
+      this.failures.set(key, { consecutiveFailures: lockedUntilMs > 0 ? 0 : count, lockedUntilMs, lastAttemptMs: t });
     } else if (httpStatus >= 200 && httpStatus < 300) {
-      this.failures.delete(ip);
+      this.failures.delete(key);
     }
   }
 
@@ -237,6 +240,49 @@ export function normalizeIp(raw: string | undefined): string {
     return '';
   }
   return cleaned;
+}
+
+function expandIpv6Hextets(ipv6: string): string[] | null {
+  let canonical: string;
+  try {
+    const hostname = new URL(`http://[${ipv6}]`).hostname;
+    if (!hostname.startsWith('[') || !hostname.endsWith(']')) return null;
+    canonical = hostname.slice(1, -1).toLowerCase();
+  } catch {
+    return null;
+  }
+
+  const dblIdx = canonical.indexOf('::');
+  let groups: string[];
+  if (dblIdx !== -1) {
+    const left = dblIdx === 0 ? [] : canonical.slice(0, dblIdx).split(':');
+    const right = dblIdx + 2 >= canonical.length ? [] : canonical.slice(dblIdx + 2).split(':');
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<string>(missing).fill('0'), ...right];
+  } else {
+    groups = canonical.split(':');
+  }
+  if (groups.length !== 8) return null;
+  return groups.map((g) => g.padStart(4, '0'));
+}
+
+/**
+ * Normalizes an IP address into a rate-limit bucket key:
+ * - IPv4 and IPv4-mapped IPv6 (`::ffff:x.x.x.x`) -> canonical IPv4 string
+ * - IPv6 -> `/64` prefix bucket (`xxxx:xxxx:xxxx:xxxx::/64`) so rotating host bits cannot bypass limits
+ * - Non-IP keys (e.g. `machineId`, `push:<id>`) -> returned unchanged
+ */
+export function ipRateLimitKey(ip: string): string {
+  if (!ip || !ip.includes(':')) return ip;
+  const normalized = normalizeIp(ip);
+  if (!normalized) return ip;
+  if (net.isIPv4(normalized)) return normalized;
+  if (net.isIPv6(normalized)) {
+    const hextets = expandIpv6Hextets(normalized);
+    if (hextets) return `${hextets[0]}:${hextets[1]}:${hextets[2]}:${hextets[3]}::/64`;
+  }
+  return normalized;
 }
 
 const proxyBlockListCache = new WeakMap<readonly string[], net.BlockList>();

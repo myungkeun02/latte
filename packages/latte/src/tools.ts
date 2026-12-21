@@ -8,12 +8,31 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { buildSessionHandoffSnapshot } from '@ax-devstudio/core';
 import { z } from 'zod';
 import type { DevProjectInfo, DevStudioBridge } from './bridge.js';
 import type { DevWorkTracker } from './dev-work.js';
 import { redactSecrets } from './redact.js';
 import type { LatteStore } from './store.js';
 import { ACTIVE_WORK_PHASES, type CardEvent, type CardOption, type Choice, type DecisionCardKind, type Effect } from './types.js';
+
+export interface SessionSearchLike {
+  search(query: string, opts?: { project?: string; sessionId?: string; limit?: number }): {
+    strategy?: string;
+    literal?: boolean;
+    hits: Array<{
+      sessionId: string;
+      project?: string;
+      title?: string;
+      branch?: string;
+      turnIndex?: number;
+      role?: string;
+      snippet: string;
+      score?: number;
+      timestamp?: string;
+    }>;
+  };
+}
 
 export interface ToolExecutionContext {
   bridge: DevStudioBridge;
@@ -22,6 +41,8 @@ export interface ToolExecutionContext {
   now: () => Date;
   emittedCards: CardEvent[];
   emittedChoices: Choice[];
+  sessionSearch?: SessionSearchLike;
+  handoffOutDir?: string;
 }
 
 export interface ToolResult { tool: string; ok: boolean; data?: unknown; error?: string }
@@ -174,6 +195,82 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
         return { ...detail, turns: detail.turns.map((t) => ({ ...t, text: redactSecrets(t.text) })) };
       }
       return { sessions: await ctx.bridge.listSessions({ project: a.project, host: a.host, status: a.status ?? 'active', limit: a.limit ?? 25 }) };
+    },
+  ),
+  defineTool(
+    'dev.search_sessions', true,
+    'Search across past and active DevStudio sessions (FTS5 ranked index when available, with safe fallback over session summaries).',
+    z.object({
+      query: s1().max(300),
+      project: sOpt(),
+      sessionId: sOpt(),
+      limit: z.number().int().min(1).max(30).optional(),
+    }),
+    async (a, ctx) => {
+      const limit = a.limit ?? 10;
+      if (ctx.sessionSearch) {
+        const res = ctx.sessionSearch.search(a.query, { project: a.project, sessionId: a.sessionId, limit });
+        return {
+          source: 'fts5',
+          query: a.query,
+          ...(res.strategy ? { strategy: res.strategy } : {}),
+          hits: res.hits.map((h) => ({ ...h, snippet: redactSecrets(h.snippet) })),
+        };
+      }
+      const sessions = await ctx.bridge.listSessions({ project: a.project, status: 'all', limit: 100 });
+      const terms = a.query.toLowerCase().split(/\s+/).filter(Boolean);
+      const hits = sessions
+        .filter((s) => !a.sessionId || s.id === a.sessionId)
+        .map((s) => {
+          const hay = `${s.id} ${s.title ?? ''} ${s.summary ?? ''} ${s.branch ?? ''} ${s.project ?? ''}`.toLowerCase();
+          const matched = terms.filter((t) => hay.includes(t)).length;
+          return { s, matched };
+        })
+        .filter((x) => x.matched > 0)
+        .sort((x, y) => y.matched - x.matched || y.s.updatedAt.localeCompare(x.s.updatedAt))
+        .slice(0, limit)
+        .map(({ s, matched }) => ({
+          sessionId: s.id,
+          ...(s.project ? { project: s.project } : {}),
+          ...(s.title ? { title: s.title } : {}),
+          ...(s.branch ? { branch: s.branch } : {}),
+          snippet: redactSecrets(s.summary || s.title || s.id),
+          score: -matched,
+          timestamp: s.updatedAt,
+        }));
+      return { source: 'bridge_fallback', query: a.query, hits };
+    },
+  ),
+  defineTool(
+    'dev.handoff', false,
+    'Export a single DevStudio session into an isolated temp markdown snapshot and return a focused or full handoff prompt.',
+    z.object({
+      sessionId: s1(),
+      mode: z.enum(['focused', 'full']).optional().default('focused'),
+      focusTopic: sOpt(),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    async (a, ctx) => {
+      const detail = await ctx.bridge.getSessionDetail(a.sessionId, { limit: a.limit ?? (a.mode === 'full' ? 200 : 40), peek: true });
+      if (!detail) throw new Error(`Session "${a.sessionId}" not found.`);
+      const snap = buildSessionHandoffSnapshot({
+        sessionId: detail.id,
+        title: detail.title,
+        project: detail.project,
+        branch: detail.branch,
+        turns: detail.turns.map((t) => ({ role: t.role, text: redactSecrets(t.text), at: t.at })),
+        mode: a.mode,
+        focusTopic: a.focusTopic,
+        outDir: ctx.handoffOutDir,
+      });
+      return {
+        sessionId: snap.sessionId,
+        mode: snap.mode,
+        snapshotPath: snap.snapshotPath,
+        prompt: redactSecrets(snap.prompt),
+        includedTurns: snap.includedTurns,
+        totalTurns: snap.totalTurns,
+      };
     },
   ),
   {

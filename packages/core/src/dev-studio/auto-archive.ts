@@ -8,6 +8,7 @@ import { GhBackoffTracker, type PrAutoArchiveFetchResult, type PrAutoArchiveInfo
 import { accountQualifiedKey, DEFAULT_GH_ACCOUNT, resolveGhAccount } from './gh-credentials.js';
 import { clip, JsonFileStore, oneLine } from './internal/json-store.js';
 import { SingleFlight } from './internal/poll-loop.js';
+import { inspectWorktree, isAxWorktreePath, type WorktreeInspection } from './worktree-cleanup.js';
 
 export const DEFAULT_AUTO_ARCHIVE_GRACE_MS = 30 * 60_000;
 export const DEFAULT_AUTO_ARCHIVE_MERGED_GRACE_MS = 10 * 60_000;
@@ -110,6 +111,17 @@ export const isPrMergedClean = (pr: PrAutoArchiveInfo | undefined): boolean =>
 
 export const arePrsSettledClean = (prs: readonly PrAutoArchiveInfo[]): boolean =>
   prs.length > 0 && prs.every((pr) => (pr.state === 'MERGED' || pr.state === 'CLOSED') && (pr.pendingReviewRequests ?? 0) === 0 && !prNeedsRework(pr));
+
+/** Inspects a session's `.ax-worktrees/<slug>` checkout using merged PR head SHA equivalence. */
+export async function inspectMergedSessionWorktree(
+  repoPath: string | undefined,
+  prs: readonly PrAutoArchiveInfo[],
+): Promise<WorktreeInspection | undefined> {
+  if (!repoPath || !isAxWorktreePath(repoPath)) return undefined;
+  const merged = prs.find((p) => p.state === 'MERGED' && p.headSha) ?? prs.find((p) => p.state === 'MERGED');
+  if (!merged) return undefined;
+  return inspectWorktree(repoPath, ...(merged.headSha ? [{ prHeadSha: merged.headSha }] : [{}]));
+}
 
 function prSettledAtMs(pr: PrAutoArchiveInfo): number | undefined {
   for (const raw of [pr.mergedAt, pr.updatedAt, pr.lastPushAt]) {
@@ -456,6 +468,11 @@ async function planAutoArchive(args: {
       const anchor = Math.max(Math.max(...prs.map((p) => prSettledAtMs(p) ?? 0)), lastActivityMs ?? 0);
       if (nowMs - anchor < settings.mergedGraceMs) { keep('pr_settled_grace', `PR 머지/종료 후 ${mergedGraceMin}분 유예 대기 중`); continue; }
       const allMerged = prs.every((p) => p.state === 'MERGED');
+      const wtInfo = allMerged ? await inspectMergedSessionWorktree(s.repoPath, prs) : undefined;
+      if (wtInfo?.exists && wtInfo.unpushed) {
+        keep('worktree_unpushed', 'PR 머지 이후 로컬 워크트리에 미푸시 커밋이 남아 있음');
+        continue;
+      }
       const nums = prs.map((p) => `#${p.number}`).join(', ');
       const verb = allMerged ? '머지' : prs.every((p) => p.state === 'CLOSED') ? '닫힘' : '머지/닫힘';
       const first = prs[0]!;
@@ -463,6 +480,7 @@ async function planAutoArchive(args: {
         prNumber: first.number, ...(prs.length > 1 ? { prNumbers: prs.map((p) => p.number) } : {}),
         ...(first.url ? { prUrl: first.url } : {}), ...(allMerged && first.mergedAt ? { mergedAt: first.mergedAt } : {}),
         prStates: prs.map((p) => p.state),
+        ...(wtInfo?.exists ? { worktreeSafeToClean: !wtInfo.dirty && !wtInfo.unpushed, worktreeMergeEquivalent: wtInfo.mergeEquivalent === true } : {}),
       }));
       continue;
     }

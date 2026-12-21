@@ -49,7 +49,10 @@ const RegisterMachineBodySchema = z.object({
   accountId: z.string().min(1).max(128).optional(),
   label: z.string().min(1).max(128).optional(),
 });
-const RotateSecretBodySchema = z.object({ machineSecret: z.string().min(16).max(256).optional() });
+const RotateSecretBodySchema = z.object({
+  machineSecret: z.string().min(16).max(256).optional(),
+  graceWindowMs: z.number().int().min(0).max(7 * 24 * 60 * 60_000).optional(),
+});
 
 const STATIC_ROUTES: Readonly<Record<string, ResolvedRoute>> = {
   '/healthz': { kind: 'health', path: '/healthz' },
@@ -301,9 +304,15 @@ async function handleMachineManage(
   const data = await parseValidatedBody(req, res, RotateSecretBodySchema, 'invalid_rotate_payload');
   if (!data) return;
   try {
-    const rotated = deps.registry.rotateSecret(machineId, data.machineSecret);
+    const rotated = deps.registry.rotateSecret(
+      machineId,
+      data.machineSecret,
+      data.graceWindowMs !== undefined ? { graceWindowMs: data.graceWindowMs } : undefined,
+    );
     if (!rotated) { sendJson(res, 404, { ok: false, error: 'machine_not_found' }); return; }
-    deps.tunnelManager.disconnectMachine(machineId, 'secret_rotated', 4002);
+    if (data.graceWindowMs === 0) {
+      deps.tunnelManager.disconnectMachine(machineId, 'secret_rotated', 4002);
+    }
     deps.log({ level: 'info', event: 'machine_secret_rotated', machineId });
     sendJson(res, 200, { ok: true, ...rotated });
   } catch (err) {

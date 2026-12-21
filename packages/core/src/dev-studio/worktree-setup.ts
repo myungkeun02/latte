@@ -24,16 +24,64 @@ const FORBIDDEN_SETUP_ARG_RE = /^(?:--no-ignore-scripts|--ignore-scripts=(?:fals
 
 const WorktreeSetupSchema = z.strictObject({
   copyFiles: z.array(z.string().trim().min(1).max(200)).max(20).default([]),
+  cowClonePaths: z.array(z.string().trim().min(1).max(200)).max(20).default([]),
   symlinks: z.array(z.string().trim().min(1).max(200)).max(10).default([]),
   commands: z.array(z.string().trim().min(1).max(240)).max(5).default([]),
 });
 
 export type WorktreeSetupConfig = z.output<typeof WorktreeSetupSchema>;
-export interface WorktreeSetupResult { copied: string[]; symlinked: string[]; commandsRun: string[]; warnings: string[] }
-export type SetupCommandRunner = (bin: string, args: string[], cwd: string, timeoutMs: number) => Promise<void>;
+export interface WorktreeSetupResult { copied: string[]; cowCloned: string[]; symlinked: string[]; commandsRun: string[]; warnings: string[] }
+export type SetupCommandRunner = (bin: string, args: string[], cwd: string, timeoutMs: number, env?: NodeJS.ProcessEnv) => Promise<void>;
 
-const defaultRunner: SetupCommandRunner = async (bin, args, cwd, timeoutMs) => {
-  await execFileAsync(bin, args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+export interface BuildWorktreeEnvOptions {
+  repoRoot: string;
+  worktreePath: string;
+  workspaceName?: string;
+  sessionId?: string;
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+/** Deterministic port offset in `0..999` derived from workspace/session identity. */
+export function worktreePortOffset(seed: string): number {
+  const digest = crypto.createHash('sha256').update(seed).digest();
+  return digest.readUInt32BE(0) % 1000;
+}
+
+/** Standardized per-worktree environment variables injected into setup commands and agents. */
+export function buildWorktreeEnv(opts: BuildWorktreeEnvOptions): NodeJS.ProcessEnv {
+  const rootPath = path.resolve(opts.repoRoot);
+  const worktreePath = path.resolve(opts.worktreePath);
+  const workspaceName = opts.workspaceName?.trim() || path.basename(worktreePath);
+  const sessionId = opts.sessionId?.trim() || '';
+  const portOffset = worktreePortOffset(sessionId || workspaceName || worktreePath);
+  return {
+    ...(opts.baseEnv ?? process.env),
+    LATTE_ROOT_PATH: rootPath,
+    LATTE_WORKTREE_PATH: worktreePath,
+    LATTE_WORKSPACE_NAME: workspaceName,
+    LATTE_SESSION_ID: sessionId,
+    LATTE_PORT_OFFSET: String(portOffset),
+    GIT_TERMINAL_PROMPT: '0',
+  };
+}
+
+/** Clones a directory or file using APFS CoW (`cp -c -R`) on darwin, falling back to regular copy. */
+export async function cowClonePath(realSrc: string, dst: string, isDir: boolean): Promise<'cow' | 'copy'> {
+  if (process.platform === 'darwin') {
+    try {
+      await execFileAsync('cp', ['-c', '-R', '--', realSrc, dst], { timeout: 60_000, maxBuffer: 2 * 1024 * 1024 });
+      return 'cow';
+    } catch {
+      await fs.rm(dst, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+  if (isDir) await fs.cp(realSrc, dst, { recursive: true, verbatimSymlinks: true });
+  else await fs.copyFile(realSrc, dst);
+  return 'copy';
+}
+
+const defaultRunner: SetupCommandRunner = async (bin, args, cwd, timeoutMs, env) => {
+  await execFileAsync(bin, args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, ...(env ? { env } : {}) });
 };
 const isStrictlyInside = (child: string, root: string): boolean => child !== root && child.startsWith(root + path.sep);
 const trustStoreFile = (axHome: string): string => path.join(axHome, 'dev-studio', TRUSTED_CONFIGS_FILE);
@@ -116,35 +164,41 @@ export async function applyWorktreeSetup(opts: {
   repoRoot: string; worktreePath: string; allowCommands?: boolean; axHome?: string;
   trustedConfigHash?: string; isTrusted?: (repoRoot: string, configHash: string) => boolean | Promise<boolean>;
   runCommand?: SetupCommandRunner; timeoutMs?: number;
+  sessionId?: string; workspaceName?: string; cowClonePaths?: string[];
 }): Promise<WorktreeSetupResult> {
-  const out: WorktreeSetupResult = { copied: [], symlinked: [], commandsRun: [], warnings: [] };
+  const out: WorktreeSetupResult = { copied: [], cowCloned: [], symlinked: [], commandsRun: [], warnings: [] };
   const loaded = await loadWorktreeSetupConfig(opts.repoRoot);
   if (loaded.warning) out.warnings.push(loaded.warning);
-  if (!loaded.config) return out;
-  const cfg = loaded.config, realRepoRoot = resolveRealSync(opts.repoRoot);
+  const cfg = loaded.config;
+  const extraCow = opts.cowClonePaths ?? [];
+  if (!cfg && !extraCow.length) return out;
+  const realRepoRoot = resolveRealSync(opts.repoRoot);
 
-  const transfer = async (kind: 'copy' | 'symlink', rel: string) => {
+  const transfer = async (kind: 'copy' | 'cow' | 'symlink', rel: string) => {
     const src = safeRelativePath(opts.repoRoot, rel), dst = safeRelativePath(opts.worktreePath, rel);
     if (!src || !dst) { out.warnings.push(`${kind} skipped (unsafe path): ${rel}`); return; }
     try {
       const st = await fs.lstat(src);
       if (kind === 'copy' && (st.isSymbolicLink() || !st.isFile())) { out.warnings.push(`copy skipped (not plain file): ${rel}`); return; }
+      if (kind === 'cow' && (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory()))) { out.warnings.push(`cow skipped (not file/directory): ${rel}`); return; }
       if (kind === 'symlink' && st.isSymbolicLink()) { out.warnings.push(`symlink skipped (source is symbolic link): ${rel}`); return; }
       const realSrc = await fs.realpath(src);
       if (!isStrictlyInside(realSrc, realRepoRoot)) { out.warnings.push(`${kind} skipped (realpath escape): ${rel}`); return; }
       if (await fs.lstat(dst).then(() => true, () => false)) return;
       await fs.mkdir(path.dirname(dst), { recursive: true });
       if (kind === 'copy') { await fs.copyFile(src, dst); out.copied.push(rel); }
+      else if (kind === 'cow') { await cowClonePath(realSrc, dst, st.isDirectory()); out.cowCloned.push(rel); }
       else { await fs.symlink(realSrc, dst); out.symlinked.push(rel); }
     } catch (e) {
       if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') out.warnings.push(`${kind} failed (${rel}): ${(e as Error).message}`);
     }
   };
 
-  for (const rel of cfg.copyFiles) await transfer('copy', rel);
-  for (const rel of cfg.symlinks) await transfer('symlink', rel);
+  for (const rel of cfg?.copyFiles ?? []) await transfer('copy', rel);
+  for (const rel of new Set([...(cfg?.cowClonePaths ?? []), ...extraCow])) await transfer('cow', rel);
+  for (const rel of cfg?.symlinks ?? []) await transfer('symlink', rel);
 
-  if (cfg.commands.length) {
+  if (cfg?.commands.length) {
     const hash = loaded.hash ?? '';
     const trusted = opts.allowCommands === true && Boolean(hash) && (
       opts.trustedConfigHash === hash
@@ -155,10 +209,16 @@ export async function applyWorktreeSetup(opts: {
       out.warnings.push(`commands skipped (untrusted ${WORKTREE_CONFIG_FILE}; approve hash ${hash.slice(0, 12)} to enable)`);
     } else {
       const runner = opts.runCommand ?? defaultRunner, timeoutMs = opts.timeoutMs ?? COMMAND_TIMEOUT_MS;
+      const env = buildWorktreeEnv({
+        repoRoot: opts.repoRoot,
+        worktreePath: opts.worktreePath,
+        ...(opts.workspaceName ? { workspaceName: opts.workspaceName } : {}),
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      });
       for (const rawCmd of cfg.commands) {
         const parsed = parseSafeSetupCommand(rawCmd);
         if (!parsed) { out.warnings.push(`command skipped (not allowlisted): ${rawCmd}`); continue; }
-        try { await runner(parsed.bin, parsed.args, opts.worktreePath, timeoutMs); out.commandsRun.push(rawCmd); }
+        try { await runner(parsed.bin, parsed.args, opts.worktreePath, timeoutMs, env); out.commandsRun.push(rawCmd); }
         catch (e) { out.warnings.push(`command failed (${rawCmd}): ${(e as Error).message.slice(0, 160)}`); }
       }
     }
