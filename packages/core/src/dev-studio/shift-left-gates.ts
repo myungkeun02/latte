@@ -424,7 +424,9 @@ export function checkCodeInvariants(
 }
 
 /** Maps 1-based line numbers of a unified diff to the new file and line they add. */
-function diffLocations(diffText: string): Map<number, { file: string; line: number }> {
+function diffLocations(diffText: string, findings: SecretFinding[]): Map<number, { file: string; line: number }> {
+  // A large patch may contain millions of additions but only a handful of findings.
+  const wanted = new Set(findings.map((finding) => finding.line));
   const at = new Map<number, { file: string; line: number }>();
   let file = '';
   let line = 0;
@@ -439,7 +441,8 @@ function diffLocations(diffText: string): Map<number, { file: string; line: numb
     } else if (!inHunk) {
       if (text.startsWith('+++ ')) file = text.slice(4).replace(/^b\//, '').replace(/\t.*$/, '');
     } else if (text.startsWith('+')) {
-      at.set(i + 1, { file, line: line++ });
+      if (wanted.has(i + 1)) at.set(i + 1, { file, line });
+      line++;
     } else if (!text.startsWith('-') && !text.startsWith('\\')) line++;
   });
   return at;
@@ -520,7 +523,7 @@ export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<Shi
 
   const secretRule = config.invariants.rules.diff_secrets;
   const secretFindings = secretRule.enabled ? detectDiffSecrets(diffText) : [];
-  const locations = secretFindings.length ? diffLocations(diffText) : undefined;
+  const locations = secretFindings.length ? diffLocations(diffText, secretFindings) : undefined;
   for (const s of secretFindings) {
     found.push({ rule: 'diff_secrets', severity: secretRule.severity, message: `${s.kind} in an added line (${s.redacted})`, ...locations?.get(s.line) });
   }

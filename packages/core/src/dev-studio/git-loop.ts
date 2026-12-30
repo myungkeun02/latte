@@ -31,9 +31,9 @@ function extractGitSubcommand(args: readonly string[]): string {
   return '';
 }
 
-export type GitRunner = (args: string[], cwd: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; code: number }>;
+export type GitRunner = (args: string[], cwd: string, timeoutMs?: number, maxBuffer?: number) => Promise<{ stdout: string; stderr: string; code: number }>;
 
-export const defaultGitRunner: GitRunner = async (args, cwd, timeoutMs = 30_000) => {
+export const defaultGitRunner: GitRunner = async (args, cwd, timeoutMs = 30_000, maxBuffer = 4 * 1024 * 1024) => {
   const sub = extractGitSubcommand(args);
   const readOnly = READ_ONLY_GIT_SUBS.has(sub);
   const lane: GitLane = NETWORK_GIT_SUBS.has(sub) ? 'network' : CHECKOUT_GIT_SUBS.has(sub) ? 'checkout' : 'general';
@@ -45,7 +45,7 @@ export const defaultGitRunner: GitRunner = async (args, cwd, timeoutMs = 30_000)
       const { stdout, stderr } = await execFileAsync('git', args, {
         cwd,
         timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer,
         env: readOnly ? readOnlyGitEnv() : nonInteractiveGitEnv(),
       });
       return { stdout: String(stdout), stderr: String(stderr), code: 0 };
@@ -333,6 +333,9 @@ export interface CreatePrResult {
   gates: CreatePrGateStatus;
 }
 
+// Allow large fixtures and lockfiles only for the patch. Never scan truncated output.
+const MAX_PR_PATCH_BYTES = 32 * 1024 * 1024;
+
 async function collectPrDiff(
   repoPath: string,
   base: string,
@@ -349,7 +352,7 @@ async function collectPrDiff(
   const common = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color'];
   const [filesRes, patchRes] = await Promise.all([
     git([...common, '--name-only', '-z', range], repoPath, 15_000),
-    git([...common, '--unified=0', range], repoPath, 20_000),
+    git([...common, '--unified=0', range], repoPath, 20_000, MAX_PR_PATCH_BYTES),
   ]);
   if (filesRes.code !== 0 || patchRes.code !== 0) {
     throw appErr(409, 'pre_pr_diff_unavailable', 'PR 변경 내역을 읽지 못해 게이트 검사를 완료할 수 없어요.');

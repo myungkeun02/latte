@@ -548,6 +548,30 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
     });
   });
 
+  it('scans a committed 5 MiB JSON fixture through its last line before opening a PR', async () => {
+    const repo = initRepo();
+    git(repo, 'checkout', '-b', 'feat/fixture');
+    const payload = 'x'.repeat(5 * 1024 * 1024);
+    const commitFixture = (tail: string) => {
+      writeFileSync(path.join(repo, 'fixture.json'), JSON.stringify({ payload, tail }, null, 2) + '\n');
+      git(repo, 'add', 'fixture.json');
+      git(repo, 'commit', '-m', 'Update fixture');
+    };
+    const gh = vi.fn(async () => 'https://github.com/example/demo/pull/43\n');
+    const opts = { title: 'Add fixture', base: 'main' };
+    commitFixture('clean');
+    await expect(createWorkspacePr(repo, opts, { gh })).resolves.toMatchObject({ number: 43, gates: { passed: true } });
+    expect(gh).toHaveBeenCalledOnce();
+
+    gh.mockClear();
+    commitFixture(FAKE_SECRET);
+    await expect(createWorkspacePr(repo, opts, { gh })).rejects.toMatchObject({
+      code: 'pre_pr_gate_blocked',
+      gates: { blockingViolations: [expect.objectContaining({ rule: 'diff_secrets', file: 'fixture.json', line: 3 })] },
+    });
+    expect(gh).not.toHaveBeenCalled();
+  }, 20_000);
+
   it('blocks PR creation fail-closed on secret leakage without exposing the raw token', async () => {
     const repo = initRepo();
     git(repo, 'checkout', '-b', 'feat/leak');
