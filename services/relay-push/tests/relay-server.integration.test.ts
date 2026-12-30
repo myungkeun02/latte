@@ -1,5 +1,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
@@ -1641,5 +1644,156 @@ describe('RelayPushServer end-to-end integration', () => {
 
     conn11.ws.close();
     await conn11.closed;
+  });
+
+  it('returns 503 on register/rotate/delete without mutating state or disconnecting tunnel when registry storage fails', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-srv-ro-'));
+    const subDir = path.join(tmpDir, 'state');
+    const statePath = path.join(subDir, 'machines.json');
+
+    try {
+      relay = createRelayPushServer({
+        config: {
+          relayBaseDomain: 'relay.localhost',
+          statePath,
+          apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+          enableLogs: false,
+        },
+      });
+      const addr = await relay.listen(0, '127.0.0.1');
+
+      const reg1 = await httpRequest({
+        port: addr.port,
+        method: 'POST',
+        path: '/v1/machines/register',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ machineId: 'mac-disk01' }),
+      });
+      expect(reg1.status).toBe(201);
+      const m1 = JSON.parse(reg1.body.toString('utf8')) as { machineSecret: string };
+
+      const daemon = await startMockMacDaemon({
+        relayPort: addr.port,
+        machineId: 'mac-disk01',
+        machineSecret: m1.machineSecret,
+      });
+      daemons.push(daemon);
+      expect(relay.tunnelManager.isMachineOnline('mac-disk01')).toBe(true);
+
+      // Make state directory read-only to force persistence failure
+      fs.chmodSync(subDir, 0o500);
+
+      // Register must fail with 503 and NOT add machine in memory
+      const regFail = await httpRequest({
+        port: addr.port,
+        method: 'POST',
+        path: '/v1/machines/register',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ machineId: 'mac-disk02' }),
+      });
+      expect(regFail.status).toBe(503);
+      expect(relay.registry.get('mac-disk02')).toBeUndefined();
+
+      // Rotate with graceWindowMs=0 must fail with 503, keep old secret valid, and keep tunnel online
+      const rotFail = await httpRequest({
+        port: addr.port,
+        method: 'POST',
+        path: '/v1/machines/mac-disk01/rotate-secret',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${m1.machineSecret}` },
+        body: JSON.stringify({ graceWindowMs: 0 }),
+      });
+      expect(rotFail.status).toBe(503);
+      expect(relay.registry.verify('mac-disk01', m1.machineSecret)).toBe(true);
+      expect(relay.tunnelManager.isMachineOnline('mac-disk01')).toBe(true);
+
+      // Delete must fail with 503, keep record, and keep tunnel online
+      const delFail = await httpRequest({
+        port: addr.port,
+        method: 'DELETE',
+        path: '/v1/machines/mac-disk01',
+        headers: { authorization: `Bearer ${m1.machineSecret}` },
+      });
+      expect(delFail.status).toBe(503);
+      expect(relay.registry.get('mac-disk01')).toBeDefined();
+      expect(relay.tunnelManager.isMachineOnline('mac-disk01')).toBe(true);
+
+      // /readyz reports 503 because storage is unhealthy
+      const readyFail = await httpRequest({ port: addr.port, path: '/readyz' });
+      expect(readyFail.status).toBe(503);
+    } finally {
+      try { fs.chmodSync(subDir, 0o700); } catch { /* ignore */ }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns HTTP 429 on APNs queue overflow and HTTP 503 when APNs service is closed', async () => {
+    let releasePush!: () => void;
+    const blocked = new Promise<void>((r) => { releasePush = r; });
+    let pushStarted!: () => void;
+    const onPushStarted = new Promise<void>((r) => { pushStarted = r; });
+
+    relay = createRelayPushServer({
+      config: {
+        relayBaseDomain: 'relay.localhost',
+        apns: { bundleId: 'dev.axstudio.app', dryRun: true },
+        limits: {
+          apnsMaxQueuePerDevice: 1,
+          apnsMaxTotalQueued: 1,
+        },
+        enableLogs: false,
+      },
+      apnsOptions: {
+        mockHandler: async () => {
+          pushStarted();
+          await blocked;
+          return { status: 200, apnsId: 'http-q-1' };
+        },
+      },
+    });
+    const addr = await relay.listen(0, '127.0.0.1');
+    const reg = relay.registry.register({ machineId: 'mac-pushq1' });
+
+    const sendBody = JSON.stringify({
+      kind: 'alert',
+      token: 'http-queue-token-12345678',
+      environment: 'production',
+      alert: { title: 'Test', body: 'Queue bound' },
+    });
+    const headers = {
+      'content-type': 'application/json',
+      'x-machine-id': 'mac-pushq1',
+      authorization: `Bearer ${reg.machineSecret}`,
+    };
+
+    try {
+      const req1Promise = httpRequest({ port: addr.port, method: 'POST', path: '/v1/push/send', headers, body: sendBody });
+      await onPushStarted;
+
+      // 2nd concurrent push exceeds apnsMaxQueuePerDevice=1 -> HTTP 429 with Retry-After
+      const overflowRes = await httpRequest({ port: addr.port, method: 'POST', path: '/v1/push/send', headers, body: sendBody });
+      expect(overflowRes.status).toBe(429);
+      expect(Number(overflowRes.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+      expect(JSON.parse(overflowRes.body.toString('utf8'))).toMatchObject({
+        ok: false,
+        status: 429,
+        reason: 'PushQueueFull',
+      });
+
+      releasePush();
+      const res1 = await req1Promise;
+      expect(res1.status).toBe(200);
+
+      // Closing APNs causes subsequent HTTP push requests to receive HTTP 503 ServiceClosed
+      relay.apns.close();
+      const closedRes = await httpRequest({ port: addr.port, method: 'POST', path: '/v1/push/send', headers, body: sendBody });
+      expect(closedRes.status).toBe(503);
+      expect(JSON.parse(closedRes.body.toString('utf8'))).toMatchObject({
+        ok: false,
+        status: 503,
+        reason: 'ServiceClosed',
+      });
+    } finally {
+      releasePush();
+    }
   });
 });

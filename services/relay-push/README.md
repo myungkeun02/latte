@@ -50,7 +50,7 @@ iPhone / iPad App (WKWebView + SSE + SwiftTerm WS)
   - Holds a single Apple Team `.p8` key (`APNS_KEY_PATH` or `APNS_KEY_PEM`), signs ES256 JWTs cached for 50 minutes, and maintains persistent HTTP/2 sessions to `api.push.apple.com` and `api.sandbox.push.apple.com`.
   - Supports both `POST /v1/push/send` and in-tunnel `push_send` control frames.
   - Supports `kind: "alert"` (`DEV_PERM`, `DEV_ASK`, `AX_CARD`, `AX_OPEN`, `interruptionLevel`, `collapseId`, `priority`) and `kind: "liveactivity"` (`update` / `end`, `contentState`, `staleDate`, `dismissalDate`).
-  - Strictly validates `apns-topic` against `APNS_BUNDLE_ID` and returns `shouldClearToken: true` on `410` or `400 BadDeviceToken / DeviceTokenNotForTopic / Unregistered`.
+  - Strictly validates `apns-topic` against `APNS_BUNDLE_ID`, enforces bounded per-device and global push queues (`RELAY_APNS_MAX_QUEUE_PER_DEVICE`, `RELAY_APNS_MAX_TOTAL_QUEUED`, returning `429 PushQueueFull` on overflow and `503 ServiceClosed` on shutdown), and returns `shouldClearToken: true` on `410` or `400 BadDeviceToken / DeviceTokenNotForTopic / Unregistered`.
   - Runs automatically in **dry-run / mock mode** when no `.p8` key is configured.
 
 ## Quick Start (Local Development)
@@ -108,7 +108,7 @@ Put a reverse proxy (Caddy, Nginx, Cloudflare, or Fly.io) with wildcard TLS (`*.
 ### Health, Readiness & Metrics Endpoints
 
 - `GET /healthz`: minimal liveness probe (`200 { ok: true, status: "ok" }`).
-- `GET /readyz`: readiness probe — returns `503` during graceful shutdown or if registry storage encounters read/write errors.
+- `GET /readyz`: readiness probe — returns `503` during graceful shutdown or if registry storage encounters read/write errors (registry mutations fail closed with `503` and roll back in-memory state when persistence fails).
 - `GET /v1/metrics`: token-protected operational snapshot (`Authorization: Bearer <RELAY_METRICS_TOKEN>` or `X-Metrics-Token`, falling back to `RELAY_REGISTRATION_TOKEN`).
 - `DELETE /v1/machines/:id` and `POST /v1/machines/:id/rotate-secret`: authenticated by either the machine's current secret or `RELAY_REGISTRATION_TOKEN`.
 

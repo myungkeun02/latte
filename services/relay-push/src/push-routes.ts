@@ -72,5 +72,13 @@ export async function handlePushSendHttp(
     result.status === 429 && result.retryAfterSec !== undefined
       ? { 'retry-after': String(result.retryAfterSec) }
       : undefined;
-  sendJson(res, result.status === 403 && result.reason === 'InvalidTopic' ? 403 : 200, result, extraHeaders);
+  const httpStatus =
+    result.status === 403 && result.reason === 'InvalidTopic'
+      ? 403
+      : result.status === 429 && result.reason === 'PushQueueFull'
+        ? 429
+        : result.status === 503 && result.reason === 'ServiceClosed'
+          ? 503
+          : 200;
+  sendJson(res, httpStatus, result, extraHeaders);
 }

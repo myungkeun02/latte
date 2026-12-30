@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { ApnsService } from './apns.js';
 import type { RelayPushConfig } from './config.js';
 import { handlePushSendHttp } from './push-routes.js';
-import { isValidMachineId, type RelayMachineRegistry } from './registry.js';
+import { isValidMachineId, RegistryStorageError, type RelayMachineRegistry } from './registry.js';
 import {
   constantTimeStringEqual,
   extractBearerToken,
@@ -274,6 +274,10 @@ async function handleMachineRegister(req: http.IncomingMessage, res: http.Server
       tunnelUrl: `${scheme === 'https' ? 'wss' : 'ws'}://${base}/tunnel/connect?machineId=${encodeURIComponent(registered.machineId)}`,
     });
   } catch (err) {
+    if (err instanceof RegistryStorageError) {
+      sendJson(res, 503, { ok: false, error: 'registry_storage_unavailable' });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'registration_failed';
     sendJson(res, msg.includes('already registered') ? 409 : msg.includes('capacity reached') ? 503 : 400, { ok: false, error: msg });
   }
@@ -294,7 +298,17 @@ async function handleMachineManage(
   }
 
   if (action === 'delete') {
-    if (!deps.registry.delete(machineId)) { sendJson(res, 404, { ok: false, error: 'machine_not_found' }); return; }
+    let deleted: boolean;
+    try {
+      deleted = deps.registry.delete(machineId);
+    } catch (err) {
+      if (err instanceof RegistryStorageError) {
+        sendJson(res, 503, { ok: false, error: 'registry_storage_unavailable' });
+        return;
+      }
+      throw err;
+    }
+    if (!deleted) { sendJson(res, 404, { ok: false, error: 'machine_not_found' }); return; }
     deps.tunnelManager.disconnectMachine(machineId, 'machine_deleted', 4003);
     deps.log({ level: 'info', event: 'machine_deleted', machineId });
     sendJson(res, 200, { ok: true, machineId, deleted: true });
@@ -316,6 +330,10 @@ async function handleMachineManage(
     deps.log({ level: 'info', event: 'machine_secret_rotated', machineId });
     sendJson(res, 200, { ok: true, ...rotated });
   } catch (err) {
+    if (err instanceof RegistryStorageError) {
+      sendJson(res, 503, { ok: false, error: 'registry_storage_unavailable' });
+      return;
+    }
     sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'rotate_failed' });
   }
 }

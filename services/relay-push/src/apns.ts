@@ -11,6 +11,8 @@ const HTTP2_PING_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_429_ATTEMPTS = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS = 1_000;
 const DEFAULT_MAX_RETRY_AFTER_MS = 30_000;
+export const DEFAULT_APNS_MAX_QUEUE_PER_DEVICE = 64;
+export const DEFAULT_APNS_MAX_TOTAL_QUEUED = 1_024;
 const CLEAR_TOKEN_400_REASONS = new Set(['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered']);
 
 export interface ApnsRawRequest { host: string; path: string; headers: Record<string, string>; body: string }
@@ -30,6 +32,8 @@ export interface ApnsServiceConfig {
   maxAttempts?: number;
   retryBaseDelayMs?: number;
   maxRetryAfterMs?: number;
+  maxQueuePerDevice?: number;
+  maxTotalQueued?: number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -57,6 +61,7 @@ export interface ApnsService {
   readonly mode: 'live' | 'dry-run';
   readonly bundleId: string;
   sendPush(request: PushSendRequest): Promise<PushSendResponse>;
+  getQueueStats?(): { queued: number; devices: number };
   close(): void;
 }
 
@@ -86,6 +91,7 @@ export function createHttp2ApnsTransport(
   const idlePingIntervalMs = options.idlePingIntervalMs ?? HTTP2_IDLE_PING_INTERVAL_MS;
   const pingTimeoutMs = options.pingTimeoutMs ?? HTTP2_PING_TIMEOUT_MS;
   const sessions = new Map<string, Http2SessionEntry>();
+  let closed = false;
 
   const clearTimers = (e: Http2SessionEntry) => {
     if (e.pingTimer) { clearInterval(e.pingTimer); e.pingTimer = undefined; }
@@ -128,6 +134,9 @@ export function createHttp2ApnsTransport(
 
   return {
     send(req: ApnsRawRequest): Promise<ApnsRawResult> {
+      if (closed) {
+        return Promise.resolve({ status: 503, reason: 'ServiceClosed' });
+      }
       return new Promise((resolve) => {
         const origin = `https://${req.host}`;
         const entry = sessionFor(origin);
@@ -151,7 +160,7 @@ export function createHttp2ApnsTransport(
           stream = entry.session.request({ ':method': 'POST', ':path': req.path, ':scheme': 'https', ':authority': req.host, ...req.headers });
         } catch {
           drop(origin, entry);
-          finish({ status: 0, reason: 'TransportError' });
+          finish({ status: closed ? 503 : 0, reason: closed ? 'ServiceClosed' : 'TransportError' });
           return;
         }
 
@@ -179,7 +188,8 @@ export function createHttp2ApnsTransport(
             ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
           });
         });
-        stream.on('error', () => finish({ status: 0, reason: 'TransportError' }));
+        stream.on('error', () => finish({ status: closed ? 503 : 0, reason: closed ? 'ServiceClosed' : 'TransportError' }));
+        stream.on('close', () => finish({ status: closed ? 503 : 0, reason: closed ? 'ServiceClosed' : 'TransportError' }));
         stream.end(req.body);
 
         timer = setTimeout(() => {
@@ -190,6 +200,7 @@ export function createHttp2ApnsTransport(
       });
     },
     close(): void {
+      closed = true;
       for (const [origin, entry] of sessions) drop(origin, entry);
       sessions.clear();
     },
@@ -288,6 +299,8 @@ interface QueuedPushJob {
   serializedBody: string;
   collapseId?: string;
   cancelled: boolean;
+  settled: boolean;
+  cancelSleep?: () => void;
   resolve: (result: PushSendResponse) => void;
 }
 
@@ -305,6 +318,8 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
   const maxAttempts = Math.max(1, config.maxAttempts ?? DEFAULT_MAX_429_ATTEMPTS);
   const retryBaseDelayMs = Math.max(0, config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS);
   const maxRetryAfterMs = Math.max(0, config.maxRetryAfterMs ?? DEFAULT_MAX_RETRY_AFTER_MS);
+  const maxQueuePerDevice = Math.max(1, config.maxQueuePerDevice ?? DEFAULT_APNS_MAX_QUEUE_PER_DEVICE);
+  const maxTotalQueued = Math.max(1, config.maxTotalQueued ?? DEFAULT_APNS_MAX_TOTAL_QUEUED);
   const keyPem = config.dryRun
     ? undefined
     : config.keyPem?.trim()
@@ -316,14 +331,24 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
   const transport = config.transport ?? (mode === 'live' ? createHttp2ApnsTransport() : undefined);
   let cachedToken: { jwt: string; issuedAtSec: number } | undefined;
   let closed = false;
+  let totalJobs = 0;
   const deviceQueues = new Map<string, DeviceQueue>();
   const pendingSleepResolvers = new Set<() => void>();
 
-  const defaultSleep = (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-      if (closed || ms <= 0) { resolve(); return; }
+  const settleJob = (job: QueuedPushJob, res: PushSendResponse): void => {
+    if (job.settled) return;
+    job.settled = true;
+    job.cancelSleep = undefined;
+    job.resolve(res);
+  };
+
+  const sleepForJob = (job: QueuedPushJob, ms: number): Promise<void> => {
+    if (closed || job.cancelled || ms <= 0) return Promise.resolve();
+    if (config.sleep) return config.sleep(ms);
+    return new Promise((resolve) => {
       const done = () => {
         pendingSleepResolvers.delete(cancel);
+        if (job.cancelSleep === cancel) job.cancelSleep = undefined;
         resolve();
       };
       const timer = setTimeout(done, ms);
@@ -332,15 +357,33 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
         clearTimeout(timer);
         done();
       };
+      job.cancelSleep = cancel;
       pendingSleepResolvers.add(cancel);
     });
-  const sleepFn = config.sleep ?? defaultSleep;
+  };
 
   const cancelledResponse = (): PushSendResponse => ({
     ok: true,
     status: 204,
     reason: 'CancelledByDismiss',
     shouldClearToken: false,
+    ...(mode === 'dry-run' ? { dryRun: true } : {}),
+  });
+
+  const closedResponse = (): PushSendResponse => ({
+    ok: false,
+    status: 503,
+    reason: 'ServiceClosed',
+    shouldClearToken: false,
+    ...(mode === 'dry-run' ? { dryRun: true } : {}),
+  });
+
+  const queueFullResponse = (): PushSendResponse => ({
+    ok: false,
+    status: 429,
+    reason: 'PushQueueFull',
+    shouldClearToken: false,
+    retryAfterSec: 1,
     ...(mode === 'dry-run' ? { dryRun: true } : {}),
   });
 
@@ -354,6 +397,7 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
 
   const executeJob = async (job: QueuedPushJob): Promise<PushSendResponse> => {
     if (job.cancelled) return cancelledResponse();
+    if (closed) return closedResponse();
     const { request, expectedTopic, serializedBody } = job;
     const at = now();
     const nowSec = Math.floor(at.getTime() / 1_000);
@@ -378,9 +422,10 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
     });
 
     const dispatch = async (rawReq: ApnsRawRequest): Promise<ApnsRawResult> => {
+      if (closed) return { status: 503, reason: 'ServiceClosed' };
       const activeTransport = mode === 'live' ? transport : config.mockHandler ? undefined : config.transport;
       if (activeTransport) {
-        try { return await activeTransport.send(rawReq); } catch { return { status: 0, reason: 'TransportError' }; }
+        try { return await activeTransport.send(rawReq); } catch { return { status: closed ? 503 : 0, reason: closed ? 'ServiceClosed' : 'TransportError' }; }
       }
       if (config.mockHandler) return await config.mockHandler(rawReq, request);
       if (request.token.startsWith('mock_410_')) return { status: 410, reason: 'Unregistered' };
@@ -395,14 +440,22 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
           result.retryAfterSec !== undefined
             ? Math.min(maxRetryAfterMs, Math.max(0, result.retryAfterSec * 1_000))
             : Math.min(maxRetryAfterMs, retryBaseDelayMs * 2 ** (attempt - 1));
-        await sleepFn(delayMs);
+        await sleepForJob(job, delayMs);
         if (job.cancelled) return cancelledResponse();
-        if (closed) break;
+        if (closed) return closedResponse();
         result = await dispatch(makeRawReq(now()));
       }
+      if (job.cancelled) return cancelledResponse();
+      if (closed && result.status === 429) return closedResponse();
     } else if (isImmediateRetryable(result)) {
+      if (job.cancelled) return cancelledResponse();
+      if (closed) return closedResponse();
       if (result.status === 403 && result.reason === 'ExpiredProviderToken') cachedToken = undefined;
       result = await dispatch(makeRawReq(now()));
+    }
+
+    if (closed && result.status === 0 && result.reason === 'TransportError') {
+      return closedResponse();
     }
 
     return {
@@ -424,15 +477,21 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
         while (queue.items.length > 0) {
           const job = queue.items.shift()!;
           if (job.cancelled) {
-            job.resolve(cancelledResponse());
+            totalJobs = Math.max(0, totalJobs - 1);
+            settleJob(job, cancelledResponse());
+            continue;
+          }
+          if (closed) {
+            totalJobs = Math.max(0, totalJobs - 1);
+            settleJob(job, closedResponse());
             continue;
           }
           queue.activeJob = job;
           try {
             const res = await executeJob(job);
-            job.resolve(res);
+            settleJob(job, res);
           } catch (err) {
-            job.resolve({
+            settleJob(job, {
               ok: false,
               status: 500,
               reason: err instanceof Error ? err.message : 'InternalError',
@@ -440,11 +499,12 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
             });
           } finally {
             queue.activeJob = undefined;
+            totalJobs = Math.max(0, totalJobs - 1);
           }
         }
       } finally {
         queue.running = false;
-        if (queue.items.length === 0 && deviceQueues.get(token) === queue) {
+        if (queue.items.length === 0 && !queue.activeJob && deviceQueues.get(token) === queue) {
           deviceQueues.delete(token);
         }
       }
@@ -455,7 +515,15 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
     mode,
     bundleId,
 
+    getQueueStats(): { queued: number; devices: number } {
+      return { queued: totalJobs, devices: deviceQueues.size };
+    },
+
     async sendPush(request: PushSendRequest): Promise<PushSendResponse> {
+      if (closed) {
+        return closedResponse();
+      }
+
       const expectedTopic = request.kind === 'liveactivity' ? `${bundleId}.push-type.liveactivity` : bundleId;
       if ((request.topic ?? expectedTopic) !== expectedTopic) {
         return { ok: false, status: 403, reason: 'InvalidTopic', shouldClearToken: false };
@@ -467,39 +535,56 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
         return { ok: false, status: 413, reason: 'PayloadTooLarge', shouldClearToken: false };
       }
 
-      let queue = deviceQueues.get(request.token);
+      const existingQueue = deviceQueues.get(request.token);
+      const collapseId = effectiveCollapseId(request);
+      if (existingQueue && isDismissPush(request) && collapseId) {
+        const remaining: QueuedPushJob[] = [];
+        for (const item of existingQueue.items) {
+          if (!item.cancelled && item.request.kind === 'alert' && item.collapseId === collapseId) {
+            item.cancelled = true;
+            totalJobs = Math.max(0, totalJobs - 1);
+            settleJob(item, cancelledResponse());
+          } else {
+            remaining.push(item);
+          }
+        }
+        existingQueue.items = remaining;
+        if (
+          existingQueue.activeJob &&
+          existingQueue.activeJob.request.kind === 'alert' &&
+          existingQueue.activeJob.collapseId === collapseId
+        ) {
+          existingQueue.activeJob.cancelled = true;
+          existingQueue.activeJob.cancelSleep?.();
+        }
+      }
+
+      const deviceCount = existingQueue ? existingQueue.items.length + (existingQueue.activeJob ? 1 : 0) : 0;
+      if (deviceCount >= maxQueuePerDevice || totalJobs >= maxTotalQueued) {
+        if (existingQueue && !existingQueue.running && existingQueue.items.length === 0 && !existingQueue.activeJob) {
+          deviceQueues.delete(request.token);
+        }
+        return queueFullResponse();
+      }
+
+      let queue = existingQueue;
       if (!queue) {
         queue = { running: false, items: [] };
         deviceQueues.set(request.token, queue);
       }
 
-      const collapseId = effectiveCollapseId(request);
-      if (isDismissPush(request) && collapseId) {
-        const remaining: QueuedPushJob[] = [];
-        for (const item of queue.items) {
-          if (!item.cancelled && item.request.kind === 'alert' && item.collapseId === collapseId) {
-            item.cancelled = true;
-            item.resolve(cancelledResponse());
-          } else {
-            remaining.push(item);
-          }
-        }
-        queue.items = remaining;
-        if (queue.activeJob && queue.activeJob.request.kind === 'alert' && queue.activeJob.collapseId === collapseId) {
-          queue.activeJob.cancelled = true;
-        }
-      }
-
+      totalJobs++;
       return new Promise<PushSendResponse>((resolve) => {
-        queue!.items.push({
+        queue.items.push({
           request,
           expectedTopic,
           serializedBody,
           collapseId,
           cancelled: false,
+          settled: false,
           resolve,
         });
-        drainQueue(request.token, queue!);
+        drainQueue(request.token, queue);
       });
     },
 
@@ -507,6 +592,16 @@ export function createApnsService(config: ApnsServiceConfig): ApnsService {
       closed = true;
       for (const cancel of [...pendingSleepResolvers]) cancel();
       pendingSleepResolvers.clear();
+      for (const [token, queue] of deviceQueues) {
+        const pending = queue.items.splice(0, queue.items.length);
+        totalJobs = Math.max(0, totalJobs - pending.length);
+        for (const job of pending) {
+          settleJob(job, closedResponse());
+        }
+        if (!queue.running && !queue.activeJob) {
+          deviceQueues.delete(token);
+        }
+      }
       transport?.close?.();
     },
   };

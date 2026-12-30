@@ -47,7 +47,14 @@ export function createRelayPushServer(options: CreateRelayPushServerOptions = {}
   const registry =
     options.registry ??
     new RelayMachineRegistry({ statePath: config.statePath, seedMachines: config.seedMachines, maxMachines: config.limits.maxMachines, log });
-  const apns = options.apns ?? createApnsService({ ...config.apns, ...options.apnsOptions });
+  const apns =
+    options.apns ??
+    createApnsService({
+      ...config.apns,
+      maxQueuePerDevice: config.limits.apnsMaxQueuePerDevice,
+      maxTotalQueued: config.limits.apnsMaxTotalQueued,
+      ...options.apnsOptions,
+    });
   const security =
     options.security ??
     new RelaySecurityGuards({
