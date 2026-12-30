@@ -188,7 +188,7 @@ struct DevOverview: View {
             TextField("새 기능 구현, 버그 수정, 리팩토링을 지시해 보세요…", text: $quickPrompt, axis: .vertical)
                 .textFieldStyle(.plain).font(.body).lineLimit(3...10).focused($promptFocused)
                 #if os(macOS)
-                .composerReturnKey(send: submitQuickStart)
+                .composerReturnKey(isFocused: promptFocused, send: submitQuickStart)
                 #endif
             Divider().opacity(0.35)
             ViewThatFits(in: .horizontal) {
@@ -285,7 +285,7 @@ struct DevOverview: View {
         #endif
         .disabled(!canStart).fixedSize().accessibilityLabel("세션 시작")
         #if os(macOS)
-        .help("세션 시작 (↩ 보내기 · ⌘↩ 줄바꿈)")
+        .help("세션 시작 (↩ 보내기 · ⇧↩ / ⌥↩ / ⌘↩ 줄바꿈)")
         #else
         .help("세션 시작 (⌘↩)")
         #endif

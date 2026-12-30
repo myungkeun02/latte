@@ -102,7 +102,7 @@ final class DevOwnerAskGhostReconcileTests: XCTestCase {
         return """
         {
           "id": "\(id)", "host": "\(host)", "source": "studio", "title": "세션 \(id)",
-          "repoName": "ax-v2", "repoPath": "/r", "model": "claude:opus", "status": "idle",
+          "repoName": "demo-app", "repoPath": "/r", "model": "claude:opus", "status": "idle",
           "updatedAt": "2026-12-15T10:00:00.000Z", "turnCount": 1, "lastLine": "질문 대기",
           "openAsks": \(askIds.count),
           "latestAsk": \(askIds.last.map { askJSON($0, session: id, host: host) } ?? "null"),
@@ -409,7 +409,7 @@ final class DevOwnerAskGhostReconcileTests: XCTestCase {
         let ok = try decodeSession("""
         {
           "id": "build-mini/studio:w", "host": "build-mini", "source": "studio", "title": "대기 세션",
-          "repoName": "ax-v2", "repoPath": "/r", "model": "claude:opus", "status": "running",
+          "repoName": "demo-app", "repoPath": "/r", "model": "claude:opus", "status": "running",
           "updatedAt": "2026-12-15T10:00:00.000Z", "turnCount": 1, "lastLine": "질문",
           "waiting": {"kind": "owner_ask", "id": "ask-w", "title": "어떻게 할까요?", "count": 1}
         }

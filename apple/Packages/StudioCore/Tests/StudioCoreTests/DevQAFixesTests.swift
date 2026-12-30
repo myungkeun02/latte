@@ -17,7 +17,7 @@ final class DevQAFixesTests: XCTestCase {
         let fullJson = """
         {
           "id": "mac-node/studio:s1", "host": "mac-node", "source": "studio", "title": "Old Title",
-          "repoName": "ax-v2", "repoPath": "/tmp/ax-v2", "model": "claude:opus", "status": "running",
+          "repoName": "demo-app", "repoPath": "/tmp/demo-app", "model": "claude:opus", "status": "running",
           "updatedAt": "2026-12-10T10:00:00.000Z", "turnCount": 40, "lastLine": "working",
           "firstIndex": 10, "hasMore": true, "streamSeq": 55, "gitStatus": "M Foo.swift",
           "subagents": [{"id": "sub-1", "title": "Research", "status": "done", "turnCount": 3}],
@@ -27,7 +27,7 @@ final class DevQAFixesTests: XCTestCase {
         let summaryJson = """
         {
           "id": "mac-node/studio:s1", "host": "mac-node", "source": "studio", "title": "Renamed Title",
-          "repoName": "ax-v2", "repoPath": "/tmp/ax-v2", "model": "claude:opus", "status": "idle",
+          "repoName": "demo-app", "repoPath": "/tmp/demo-app", "model": "claude:opus", "status": "idle",
           "updatedAt": "2026-12-10T10:05:00.000Z", "turnCount": 41, "lastLine": "finished!"
         }
         """
@@ -268,14 +268,14 @@ final class DevQAFixesTests: XCTestCase {
         let fresh = decodeSession("""
         {
           "id": "mac-node/claude:fresh", "host": "mac-node", "source": "claude-code", "title": "Fresh external",
-          "repoName": "ax-v2", "repoPath": "/tmp/ax-v2", "model": "claude:opus", "status": "running",
+          "repoName": "demo-app", "repoPath": "/tmp/demo-app", "model": "claude:opus", "status": "running",
           "updatedAt": "\(freshAt)", "turnCount": 4, "lastLine": "working"
         }
         """)
         XCTAssertFalse(fresh.isStaleMirroredRunning(now: now))
         XCTAssertEqual(fresh.phase(now: now), .working)
 
-        // Studio sessions managed by AX are never downgraded by mirrored staleness.
+        // Studio sessions managed by Latte are never downgraded by mirrored staleness.
         let studio = decodeSession("""
         {
           "id": "server/studio:long", "host": "server", "source": "studio", "title": "Long studio run",

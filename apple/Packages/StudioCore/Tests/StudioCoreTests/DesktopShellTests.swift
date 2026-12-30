@@ -258,7 +258,7 @@ final class DesktopShellTests: XCTestCase {
         var manySessions: [DevSession] = []
         for i in 0..<85 {
             let json = """
-            {"id":"mac-node/s\(i)","host":"mac-node","source":"studio","title":"\(i == 84 ? "특수타겟세션" : "세션 \(i)")","repoName":"ax-v2","status":"idle","updatedAt":"2026-12-01T00:00:\(String(format: "%02d", i % 60))Z"}
+            {"id":"mac-node/s\(i)","host":"mac-node","source":"studio","title":"\(i == 84 ? "특수타겟세션" : "세션 \(i)")","repoName":"demo-app","status":"idle","updatedAt":"2026-12-01T00:00:\(String(format: "%02d", i % 60))Z"}
             """.data(using: .utf8)!
             manySessions.append(try decoder.decode(DevSession.self, from: json))
         }

@@ -146,7 +146,7 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
           "sessionId": "mac-node/studio:child",
           "askerTitle": "배포 자동화 워커",
           "parentSessionId": "mac-node/studio:coord",
-          "parentTitle": "AX 라떼 메인",
+          "parentTitle": "데모 프로젝트 메인",
           "host": "mac-node",
           "model": "claude:sonnet",
           "at": "2026-12-15T10:00:00.000Z",
@@ -165,7 +165,7 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
         XCTAssertEqual(full.sessionId, "mac-node/studio:child")
         XCTAssertEqual(full.askerTitle, "배포 자동화 워커")
         XCTAssertEqual(full.parentSessionId, "mac-node/studio:coord")
-        XCTAssertEqual(full.parentTitle, "AX 라떼 메인")
+        XCTAssertEqual(full.parentTitle, "데모 프로젝트 메인")
         XCTAssertEqual(full.host, "mac-node")
         XCTAssertTrue(full.isFromChild)
         XCTAssertNotNil(full.answeredAt)
@@ -185,10 +185,10 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
     func testSessionSummaryOpenAsksAndLegacyFallback() throws {
         let withAsk = try decodeSession("""
         {
-          "id": "mac-node/studio:coord", "host": "mac-node", "source": "studio", "title": "AX 라떼 메인",
-          "repoName": "ax-v2", "repoPath": "/Users/developer/dev/ax-latte/ax-v2", "model": "claude:opus",
+          "id": "mac-node/studio:coord", "host": "mac-node", "source": "studio", "title": "데모 프로젝트 메인",
+          "repoName": "demo-app", "repoPath": "/tmp/demo-app", "model": "claude:opus",
           "status": "idle", "updatedAt": "2026-12-15T10:05:00.000Z", "turnCount": 8, "lastLine": "진행 중",
-          "projectId": "ax-latte", "projectMain": true, "openAsks": 2,
+          "projectId": "demo-project", "projectMain": true, "openAsks": 2,
           "latestAsk": {
             "id": "ask-1", "question": "로그인 화면 유지할까요?", "options": ["유지", "간소화"],
             "allowText": true, "state": "pending",
@@ -221,8 +221,8 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
         let dev = DevStore(client: { nil }, cacheURL: nil)
         let coord = try decodeSession("""
         {
-          "id": "mac-node/studio:coord", "host": "mac-node", "source": "studio", "title": "AX 라떼 메인",
-          "repoName": "ax-v2", "repoPath": "/r", "model": "claude:opus", "status": "idle",
+          "id": "mac-node/studio:coord", "host": "mac-node", "source": "studio", "title": "데모 프로젝트 메인",
+          "repoName": "demo-app", "repoPath": "/r", "model": "claude:opus", "status": "idle",
           "updatedAt": "2026-12-15T10:00:00.000Z", "turnCount": 1, "lastLine": "ready",
           "turns": [{"id": "coord-t1", "role": "assistant", "text": "워커에 맡겼어요.", "at": "2026-12-15T10:00:00.000Z", "status": "done"}]
         }
@@ -246,7 +246,7 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
                 "sessionId": "mac-node/studio:child",
                 "askerTitle": "캐시 레이어 워커",
                 "parentSessionId": "mac-node/studio:coord",
-                "parentTitle": "AX 라떼 메인",
+                "parentTitle": "데모 프로젝트 메인",
                 "at": "2026-12-15T10:01:00.000Z"
               }
             }
@@ -379,7 +379,7 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
                 if rec.shouldFailMain() {
                     return stubJSONResponse(url, status: 400, #"{"ok":false,"error":{"code":"invalid_coordinator","message":"이 세션의 모델은 하위 세션을 지휘할 수 없어요."}}"#)
                 }
-                return stubJSONResponse(url, #"{"ok":true,"data":{"project":{"id":"ax-latte"}}}"#)
+                return stubJSONResponse(url, #"{"ok":true,"data":{"project":{"id":"demo-project"}}}"#)
             }
             if path.hasSuffix("/setProject") {
                 rec.recordCall("setProject", body)
@@ -391,8 +391,8 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
                   "hosts":[{"id":"mac-node","label":"개발 맥","online":true}],
                   "models":[],
                   "repos":[],
-                  "projects":[{"id":"ax-latte","name":"AX 라떼","host":"mac-node","repos":["/r"],"primaryRepo":"/r","roles":{"coordinator":"claude:opus","ui":["claude:opus"],"backend":["claude:opus"],"review":["claude:opus"]},"orchestration":"visible","worktree":true,"mainSessionId":"mac-node/studio:s1"}],
-                  "sessions":[{"id":"mac-node/studio:s1","host":"mac-node","source":"studio","title":"메인","repoName":"ax-v2","repoPath":"/r","model":"claude:opus","status":"idle","updatedAt":"2026-12-15T10:00:00.000Z","turnCount":1,"lastLine":"ok","projectId":"ax-latte","projectMain":true}]
+                  "projects":[{"id":"demo-project","name":"데모 프로젝트","host":"mac-node","repos":["/r"],"primaryRepo":"/r","roles":{"coordinator":"claude:opus","ui":["claude:opus"],"backend":["claude:opus"],"review":["claude:opus"]},"orchestration":"visible","worktree":true,"mainSessionId":"mac-node/studio:s1"}],
+                  "sessions":[{"id":"mac-node/studio:s1","host":"mac-node","source":"studio","title":"메인","repoName":"demo-app","repoPath":"/r","model":"claude:opus","status":"idle","updatedAt":"2026-12-15T10:00:00.000Z","turnCount":1,"lastLine":"ok","projectId":"demo-project","projectMain":true}]
                 }}
                 """)
             }
@@ -403,10 +403,10 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
         let listJSON = """
         {
           "hosts":[{"id":"mac-node","label":"개발 맥","online":true}],
-          "projects":[{"id":"ax-latte","name":"AX 라떼","host":"mac-node","repos":["/r"],"primaryRepo":"/r","roles":{"coordinator":"claude:opus","ui":["claude:opus"],"backend":["claude:opus"],"review":["claude:opus"]},"orchestration":"visible","worktree":true}],
+          "projects":[{"id":"demo-project","name":"데모 프로젝트","host":"mac-node","repos":["/r"],"primaryRepo":"/r","roles":{"coordinator":"claude:opus","ui":["claude:opus"],"backend":["claude:opus"],"review":["claude:opus"]},"orchestration":"visible","worktree":true}],
           "sessions":[
-            {"id":"mac-node/studio:s1","host":"mac-node","source":"studio","title":"후보1","repoName":"ax-v2","repoPath":"/r","model":"claude:opus","status":"idle","updatedAt":"2026-12-15T10:00:00.000Z","turnCount":1,"lastLine":"ok","projectId":"ax-latte"},
-            {"id":"mac-node/studio:s2","host":"mac-node","source":"studio","title":"후보2","repoName":"ax-v2","repoPath":"/r","model":"agy:gemini-4-neon-high","status":"idle","updatedAt":"2026-12-15T10:01:00.000Z","turnCount":1,"lastLine":"ok"}
+            {"id":"mac-node/studio:s1","host":"mac-node","source":"studio","title":"후보1","repoName":"demo-app","repoPath":"/r","model":"claude:opus","status":"idle","updatedAt":"2026-12-15T10:00:00.000Z","turnCount":1,"lastLine":"ok","projectId":"demo-project"},
+            {"id":"mac-node/studio:s2","host":"mac-node","source":"studio","title":"후보2","repoName":"demo-app","repoPath":"/r","model":"agy:gemini-4-neon-high","status":"idle","updatedAt":"2026-12-15T10:01:00.000Z","turnCount":1,"lastLine":"ok"}
           ]
         }
         """
@@ -415,28 +415,28 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
 
         // Failure rolls back optimistic state
         rec.setFailMain(true)
-        let failed = await dev.setProjectMain("ax-latte", sessionId: "mac-node/studio:s2")
+        let failed = await dev.setProjectMain("demo-project", sessionId: "mac-node/studio:s2")
         XCTAssertFalse(failed)
-        XCTAssertNil(dev.project("ax-latte")?.mainSessionId)
+        XCTAssertNil(dev.project("demo-project")?.mainSessionId)
         XCTAssertFalse(dev.isProjectMain(dev.sessions[1]))
 
         // Success sets mainSessionId and sends exact payload
         rec.setFailMain(false)
-        let ok = await dev.setProjectMain("ax-latte", sessionId: "mac-node/studio:s1")
+        let ok = await dev.setProjectMain("demo-project", sessionId: "mac-node/studio:s1")
         XCTAssertTrue(ok)
-        XCTAssertEqual(dev.project("ax-latte")?.mainSessionId, "mac-node/studio:s1")
+        XCTAssertEqual(dev.project("demo-project")?.mainSessionId, "mac-node/studio:s1")
         XCTAssertTrue(dev.isProjectMain(dev.sessions[0]))
         let calls1 = rec.snapshotCalls()
         let lastMainCall = try XCTUnwrap(calls1.last(where: { $0.0 == "projectSetMain" }))
-        XCTAssertEqual(lastMainCall.1["projectId"] as? String, "ax-latte")
+        XCTAssertEqual(lastMainCall.1["projectId"] as? String, "demo-project")
         XCTAssertEqual(lastMainCall.1["sessionId"] as? String, "mac-node/studio:s1")
 
         // setProject sends sessionIds + projectId
-        let moved = await dev.setProject(["mac-node/studio:s2"], projectId: "ax-latte")
+        let moved = await dev.setProject(["mac-node/studio:s2"], projectId: "demo-project")
         XCTAssertTrue(moved)
         let calls2 = rec.snapshotCalls()
         let setProjCall = try XCTUnwrap(calls2.last(where: { $0.0 == "setProject" }))
-        XCTAssertEqual(setProjCall.1["projectId"] as? String, "ax-latte")
+        XCTAssertEqual(setProjCall.1["projectId"] as? String, "demo-project")
         XCTAssertEqual(setProjCall.1["sessionIds"] as? [String], ["mac-node/studio:s2"])
     }
 
@@ -451,7 +451,7 @@ final class DevOwnerAskAndProjectMainTests: XCTestCase {
         return """
         {
           "id": "\(id)", "host": "\(host)", "source": "studio", "title": "세션 \(id)",
-          "repoName": "ax-v2", "repoPath": "/r", "model": "claude:opus", "status": "running",
+          "repoName": "demo-app", "repoPath": "/r", "model": "claude:opus", "status": "running",
           "updatedAt": "2026-12-15T10:00:00.000Z", "turnCount": 1, "lastLine": "질문 대기",
           "openAsks": \(latestAsk == nil ? "null" : "1"),
           "latestAsk": \(latestAsk ?? "null"),
