@@ -64,6 +64,16 @@ export {
   type RecommendOrchestrationRolesOpts,
 } from './dev-studio/harness.js';
 
+export * from './dev-studio/blind-review.js';
+export * from './dev-studio/lander.js';
+export * from './dev-studio/skill-eval.js';
+export { inferWorkerRole } from './dev-studio/subsessions.js';
+export {
+  FanoutDesk, buildBlindFanoutPacket,
+  type BlindFanoutPacket, type BlindFanoutComparison,
+  type FanoutCreateInput, type FanoutHunkPatch, type FanoutPickInput, type FanoutPickResult,
+} from './dev-studio/fanout.js';
+
 // Repo harness: `.latte/` principles, result contracts, gates
 export {
   LATTE_DIR,
@@ -468,6 +478,10 @@ export {
   MAX_TASKS_PER_RUN,
   DISPATCH_STALE_THRESHOLD,
   OPEN_PR_GUARD,
+  REVIEW_ROUND_CAP,
+  reviewRoundCap,
+  dependencyContext,
+  workerPreamble,
   validateTaskDag,
   reconcileDag,
   checkStaleBase,
