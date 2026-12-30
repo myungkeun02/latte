@@ -11,6 +11,7 @@ export * from './doctor.js';
 export * from './tailscale.js';
 export * from './cli-updater.js';
 export * from './latte-bridge.js';
+export * from './latte-eval.js';
 export {
   buildPairUrl,
   buildRelayPublicUrl,

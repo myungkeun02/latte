@@ -67,6 +67,9 @@ export {
 export * from './dev-studio/blind-review.js';
 export * from './dev-studio/lander.js';
 export * from './dev-studio/skill-eval.js';
+export * from './dev-studio/skill-eval-stats.js';
+export * from './dev-studio/skill-eval-fixtures.js';
+export * from './dev-studio/skill-eval-bench.js';
 export { inferWorkerRole } from './dev-studio/subsessions.js';
 export {
   FanoutDesk, buildBlindFanoutPacket,

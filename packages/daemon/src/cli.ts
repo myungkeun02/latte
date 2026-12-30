@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Command } from 'commander';
+import { Command, CommanderError } from 'commander';
 import QRCode from 'qrcode';
 import {
   AttentionStore,
@@ -24,6 +24,15 @@ import { createLatteHttpHandler, LatteService, LocalCliLlmExecutor } from '@ax-d
 import { checkCliUpdates, MANAGED_CLI_IDS, updateAllCliTools, updateCliTool, type ManagedCliId } from './cli-updater.js';
 import { runDoctor } from './doctor.js';
 import { runLatteCheck, type CheckOptions } from './latte-check.js';
+import {
+  EvalCliArgError,
+  runLatteEvalAblation,
+  runLatteEvalBench,
+  runLatteEvalDiff,
+  type EvalAblationCliOptions,
+  type EvalBenchCliOptions,
+  type EvalDiffCliOptions,
+} from './latte-eval.js';
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import { registerMachine, RelayTunnelClient } from './relay-client.js';
@@ -430,6 +439,127 @@ export function createCli(): Command {
       }
     });
 
+  /* ------------------------------ eval ---------------------------------- */
+  const evalCmd = program
+    .command('eval')
+    .description('Run empirical skill ablation suites, benchmark suites, and CI report diffs')
+    .allowExcessArguments(true)
+    .exitOverride()
+    .action((_opts: unknown, cmd: Command) => {
+      if (cmd.args.length > 0) {
+        console.error(`error: unknown command '${cmd.args[0]}'`);
+      } else {
+        console.error('Error [CLI_ARG_ERROR]: Missing eval subcommand. Expected one of: ablation, bench, diff');
+      }
+      process.exitCode = 2;
+    });
+
+  evalCmd
+    .command('ablation')
+    .description('Run an async skill ablation experiment (loo | additive | blind-fanout)')
+    .option('--mode <mode>', 'Ablation mode (loo | additive | blind-fanout)', 'loo')
+    .option('--driver <driver>', 'Execution driver (mock | cli)', 'mock')
+    .option('--cli-cmd <command>', 'External CLI executable when --driver cli')
+    .option('--cli-arg <arg>', 'Repeatable argument forwarded to --cli-cmd', (val: string, acc: string[]) => [...acc, val], [] as string[])
+    .option('--trials <n>', 'Number of trials per case per arm (1..10)', '3')
+    .option('--seed <int>', 'Deterministic PRNG seed for order shuffle', '42')
+    .option('--concurrency <n>', 'Max concurrent trial sandboxes', '4')
+    .option('--max-budget-usd <usd>', 'Hard USD budget limit across the suite', '5')
+    .option('--categories <csv>', 'Comma-separated benchmark categories')
+    .option('--cases <csv>', 'Comma-separated benchmark case IDs')
+    .option('--rules <csv>', 'Comma-separated skill rule IDs')
+    .option('--repo <dir>', 'Optional git repository root for worktree sandboxes')
+    .option('--worktree', 'Use detached git worktree sandboxes when --repo is a git repo')
+    .option('--alpha <p>', 'McNemar exact test alpha significance level', '0.05')
+    .option('--max-token-overhead <n>', 'Token overhead cap for keep recommendation', '50000')
+    .option('--out <file>', 'Write secret-masked JSON report artifact (mode 0600)')
+    .option('--json', 'Output secret-masked JSON report to stdout')
+    .option('--fail-on-regression', 'Exit 1 if any rule ablation detects regressions')
+    .exitOverride()
+    .action(async (opts: Record<string, unknown>) => {
+      const outcome = await runLatteEvalAblation({
+        mode: opts.mode as string | undefined,
+        driver: opts.driver as string | undefined,
+        cliCmd: opts.cliCmd as string | undefined,
+        cliArgs: opts.cliArg as string[] | undefined,
+        trials: opts.trials as string | undefined,
+        seed: opts.seed as string | undefined,
+        concurrency: opts.concurrency as string | undefined,
+        maxBudgetUsd: opts.maxBudgetUsd as string | undefined,
+        categories: opts.categories as string | undefined,
+        cases: opts.cases as string | undefined,
+        rules: opts.rules as string | undefined,
+        repo: opts.repo as string | undefined,
+        worktree: Boolean(opts.worktree),
+        alpha: opts.alpha as string | undefined,
+        maxTokenOverhead: opts.maxTokenOverhead as string | undefined,
+        out: opts.out as string | undefined,
+        json: Boolean(opts.json),
+        failOnRegression: Boolean(opts.failOnRegression),
+      } satisfies EvalAblationCliOptions);
+      process.exitCode = outcome.exitCode;
+    });
+
+  evalCmd
+    .command('bench')
+    .description('Run the 12-case empirical skill benchmark suite')
+    .option('--driver <driver>', 'Execution driver (mock | cli)', 'mock')
+    .option('--cli-cmd <command>', 'External CLI executable when --driver cli')
+    .option('--cli-arg <arg>', 'Repeatable argument forwarded to --cli-cmd', (val: string, acc: string[]) => [...acc, val], [] as string[])
+    .option('--trials <n>', 'Number of trials per case (1..10)', '1')
+    .option('--seed <int>', 'Deterministic PRNG seed for order shuffle', '42')
+    .option('--concurrency <n>', 'Max concurrent trial sandboxes', '4')
+    .option('--max-budget-usd <usd>', 'Hard USD budget limit', '5')
+    .option('--categories <csv>', 'Comma-separated benchmark categories')
+    .option('--cases <csv>', 'Comma-separated benchmark case IDs')
+    .option('--rules <csv>', 'Comma-separated active rule IDs (defaults to all)')
+    .option('--no-rules', 'Run baseline benchmark with zero rules active')
+    .option('--repo <dir>', 'Optional git repository root for worktree sandboxes')
+    .option('--worktree', 'Use detached git worktree sandboxes when --repo is a git repo')
+    .option('--min-pass-rate <rate>', 'Fail with exit code 1 if overall pass@1 < rate (0..1)')
+    .option('--out <file>', 'Write secret-masked JSON report artifact (mode 0600)')
+    .option('--json', 'Output secret-masked JSON report to stdout')
+    .exitOverride()
+    .action(async (opts: Record<string, unknown>) => {
+      const outcome = await runLatteEvalBench({
+        driver: opts.driver as string | undefined,
+        cliCmd: opts.cliCmd as string | undefined,
+        cliArgs: opts.cliArg as string[] | undefined,
+        trials: opts.trials as string | undefined,
+        seed: opts.seed as string | undefined,
+        concurrency: opts.concurrency as string | undefined,
+        maxBudgetUsd: opts.maxBudgetUsd as string | undefined,
+        categories: opts.categories as string | undefined,
+        cases: opts.cases as string | undefined,
+        rules: typeof opts.rules === 'string' ? opts.rules : undefined,
+        noRules: opts.rules === false,
+        repo: opts.repo as string | undefined,
+        worktree: Boolean(opts.worktree),
+        minPassRate: opts.minPassRate as string | undefined,
+        out: opts.out as string | undefined,
+        json: Boolean(opts.json),
+      } satisfies EvalBenchCliOptions);
+      process.exitCode = outcome.exitCode;
+    });
+
+  evalCmd
+    .command('diff <baseline> <candidate>')
+    .description('Diff two eval JSON reports for CI regression detection')
+    .option('--tolerance <delta>', 'Allowed pass-rate drop tolerance before flagging regression (0..1)', '0')
+    .option('--fail-on-regression', 'Exit 1 when regressions are detected')
+    .option('--out <file>', 'Write secret-masked JSON diff artifact (mode 0600)')
+    .option('--json', 'Output secret-masked JSON diff to stdout')
+    .exitOverride()
+    .action(async (baseline: string, candidate: string, opts: Record<string, unknown>) => {
+      const outcome = await runLatteEvalDiff(baseline, candidate, {
+        tolerance: opts.tolerance as string | undefined,
+        failOnRegression: Boolean(opts.failOnRegression),
+        out: opts.out as string | undefined,
+        json: Boolean(opts.json),
+      } satisfies EvalDiffCliOptions);
+      process.exitCode = outcome.exitCode;
+    });
+
   /* ----------------------------- doctor --------------------------------- */
   program
     .command('doctor')
@@ -499,8 +629,27 @@ function invokedScript(): string {
   }
 }
 
+const COMMANDER_ARG_ERROR_CODES = new Set([
+  'commander.missingArgument',
+  'commander.missingMandatoryOptionValue',
+  'commander.optionMissingArgument',
+  'commander.unknownOption',
+  'commander.unknownCommand',
+  'commander.excessArguments',
+  'commander.invalidArgument',
+]);
+
 if (/(?:^|[\\/])cli\.(?:m?js|ts)$/.test(invokedScript())) {
   createCli().parseAsync(process.argv).catch((err) => {
+    if (err instanceof CommanderError) {
+      if (err.exitCode === 0) process.exit(0);
+      if (COMMANDER_ARG_ERROR_CODES.has(err.code)) process.exit(2);
+      process.exit(err.exitCode || 1);
+    }
+    if (err instanceof EvalCliArgError) {
+      console.error(err.message);
+      process.exit(2);
+    }
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
