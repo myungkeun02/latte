@@ -424,7 +424,9 @@ export function checkCodeInvariants(
 }
 
 /** Maps 1-based line numbers of a unified diff to the new file and line they add. */
-function diffLocations(diffText: string): Map<number, { file: string; line: number }> {
+function diffLocations(diffText: string, findings: SecretFinding[]): Map<number, { file: string; line: number }> {
+  // A large patch may contain millions of additions but only a handful of findings.
+  const wanted = new Set(findings.map((finding) => finding.line));
   const at = new Map<number, { file: string; line: number }>();
   let file = '';
   let line = 0;
@@ -439,7 +441,8 @@ function diffLocations(diffText: string): Map<number, { file: string; line: numb
     } else if (!inHunk) {
       if (text.startsWith('+++ ')) file = text.slice(4).replace(/^b\//, '').replace(/\t.*$/, '');
     } else if (text.startsWith('+')) {
-      at.set(i + 1, { file, line: line++ });
+      if (wanted.has(i + 1)) at.set(i + 1, { file, line });
+      line++;
     } else if (!text.startsWith('-') && !text.startsWith('\\')) line++;
   });
   return at;
@@ -452,6 +455,8 @@ export interface ShiftLeftGateOptions {
   repoRoot: string;
   /** Reuse the configuration already loaded for this report, including any validation errors. */
   gates?: LoadedLatteGates;
+  /** PR creation treats whole-file rules as advisory until a repository opts in. */
+  forPrCreation?: boolean;
   /** Repo-relative changed paths, deletions included. */
   changedFiles: string[];
   /** Unified diff of the change, for the secret scan. */
@@ -508,19 +513,23 @@ async function principleSizeFindings(repoRoot: string, caps: LatteGatesConfig['p
 export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<ShiftLeftReport> {
   const changed = [...new Set(opts.changedFiles.map(normalize))];
   const diffText = opts.diffText ?? '';
-  const { config, errors } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
+  const { config, errors, source } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
   const code = checkCodeInvariants(opts.files ?? await readSourceFiles(opts.repoRoot, changed), config);
+
+  const codeViolations = opts.forPrCreation && source === 'default'
+    ? code.violations.map((f): GateFinding => ({ ...f, severity: 'warning' }))
+    : code.violations;
 
   const found: GateFinding[] = [
     ...errors.map((message): GateFinding => ({ rule: 'gates_config_invalid', severity: 'error', file: LATTE_GATES_FILE, message })),
     ...await principleSizeFindings(opts.repoRoot, config.principles),
-    ...code.violations,
+    ...codeViolations,
     ...code.warnings,
   ];
 
   const secretRule = config.invariants.rules.diff_secrets;
   const secretFindings = secretRule.enabled ? detectDiffSecrets(diffText) : [];
-  const locations = secretFindings.length ? diffLocations(diffText) : undefined;
+  const locations = secretFindings.length ? diffLocations(diffText, secretFindings) : undefined;
   for (const s of secretFindings) {
     found.push({ rule: 'diff_secrets', severity: secretRule.severity, message: `${s.kind} in an added line (${s.redacted})`, ...locations?.get(s.line) });
   }

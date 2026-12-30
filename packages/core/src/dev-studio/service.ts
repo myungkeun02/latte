@@ -6,6 +6,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 import { AttachStore } from './attach.js';
 import { DevBus, type SeqEvent } from './bus.js';
 import { buildAttachInfo } from './cli-attach.js';
@@ -18,8 +19,10 @@ import { hasAside } from './tools-rule.js';
 import { FanoutDesk, type FanoutHunkPatch } from './fanout.js';
 import {
   buildFixChecksPrompt, buildHookFailureFixPrompt, commitWorkspace, createWorkspacePr, draftCommitOrPr,
-  pushWorkspace, readGitBranchStatus, type GitRunner,
+  pushWorkspace, readGitBranchStatus, type CreatePrGateStatus, type GitRunner,
 } from './git-loop.js';
+import { FAMILY_KO, modelFamily, type ModelFamily } from './external-hooks.js';
+import type { PrePrGateRequest } from './pre-pr-gates.js';
 import { buildIssueSeedPrompt, issueBranchName, IssueCache } from './issues.js';
 import { PreviewService, proxyWeb, type ProxyRequest, type ProxyResponse } from './preview.js';
 import { isPrClosedFor, PrCache, prLink, type GhRunner } from './prs.js';
@@ -1053,15 +1056,42 @@ export class LocalDevService implements DevBackend {
       }
       case 'gitCreatePr': {
         const busyMsg = '에이전트가 작업 중이에요. 턴이 끝난 뒤 PR을 만들어 주세요.';
-        const { sessionId, repoPath } = await this.loadAllowedSession(b, busyMsg);
-        const pr = await this.withSessionGitLock(sessionId, repoPath, busyMsg, () => createWorkspacePr(repoPath, {
-          title: str(b.title), ...(typeof b.body === 'string' ? { body: b.body } : {}), ...(str(b.base) ? { base: str(b.base) } : {}), draft: b.draft === true,
-        }, { ...(this.o.git ? { git: this.o.git } : {}), ...(this.o.gh ? { gh: this.o.gh } : {}) }));
+        const { sessionId, loaded, repoPath } = await this.loadAllowedSession(b, busyMsg);
+        const sessionModel = loaded.overlay?.model || loaded.summary.model;
+        const prePr = parsePrePrInput(b.prePr, modelFamily(sessionModel));
+        const strict = b.strict === true;
+        let pr;
+        try {
+          pr = await this.withSessionGitLock(sessionId, repoPath, busyMsg, () => createWorkspacePr(repoPath, {
+            title: str(b.title),
+            ...(typeof b.body === 'string' ? { body: b.body } : {}),
+            ...(str(b.base) ? { base: str(b.base) } : {}),
+            draft: b.draft === true,
+            ...(strict ? { strict: true } : {}),
+            ...(prePr ? { prePr } : {}),
+          }, { ...(this.o.git ? { git: this.o.git } : {}), ...(this.o.gh ? { gh: this.o.gh } : {}) }));
+        } catch (e) {
+          const blockedGates = (e as { gates?: CreatePrGateStatus })?.gates;
+          if (blockedGates) {
+            await Promise.resolve(audit('devstudio.git_create_pr_blocked', sessionId, {
+              blockingCount: blockedGates.blockingViolations.length,
+              warningCount: blockedGates.advisoryWarnings.length,
+              requiresOwnerApproval: blockedGates.requiresOwnerApproval,
+              rules: blockedGates.blockingViolations.map((v) => v.rule).slice(0, 8),
+            })).catch(() => undefined);
+          }
+          throw e;
+        }
         this.prCache.invalidate(repoPath);
         const parentRepo = parentRepoOfWorktree(repoPath);
         if (parentRepo) this.prCache.invalidate(parentRepo);
-        await audit('devstudio.git_create_pr', sessionId, { prNumber: pr.number, url: pr.url, draft: pr.isDraft });
-        return { pr };
+        await audit('devstudio.git_create_pr', sessionId, {
+          prNumber: pr.number, url: pr.url, draft: pr.isDraft,
+          gatePassed: pr.gates.passed,
+          warningCount: pr.gates.advisoryWarnings.length,
+          requiresOwnerApproval: pr.gates.requiresOwnerApproval,
+        });
+        return { pr, gates: pr.gates };
       }
       case 'gitFixChecks': {
         const { sessionId, loaded, repoPath } = await this.loadAllowedSession(b);
@@ -1164,6 +1194,29 @@ export class LocalDevService implements DevBackend {
   async sshKeysList(): Promise<{ keys: ManagedSshKey[] }> { return { keys: await this.sshKeys.list() }; }
   sshKeysAdd(opts: { publicKey: string; comment?: string }): Promise<SshKeyAddResult> { return this.sshKeys.add(opts); }
   sshKeysRemove(opts: { fingerprint: string }): Promise<SshKeyRemoveResult> { return this.sshKeys.remove(opts); }
+}
+
+const familySchema = z.enum(Object.keys(FAMILY_KO) as ModelFamily[]);
+const prePrSchema = z.object({
+  ciPassed: z.boolean().default(false),
+  makerFamily: familySchema.optional(),
+  reviewerFamilies: z.array(familySchema).default([]),
+  sensitivity: z.enum(['sensitive', 'masked', 'public']).default('public'),
+  restrictedFamilies: z.array(familySchema).optional(),
+  extraProtectedPaths: z.array(z.string().trim().min(1)).optional(),
+  requireVisualEvidence: z.boolean().optional(),
+  allowOwnerVisualReview: z.boolean().optional(),
+  hasVisualBeforeAfter: z.boolean().optional(),
+});
+
+function parsePrePrInput(
+  raw: unknown,
+  fallbackMakerFamily: ModelFamily,
+): Omit<PrePrGateRequest, 'changedFiles' | 'diffText'> | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = prePrSchema.safeParse(raw);
+  if (!parsed.success) throw appError(400, 'invalid_pre_pr', 'PR 검증 정보를 확인해 주세요.');
+  return { ...parsed.data, makerFamily: parsed.data.makerFamily ?? fallbackMakerFamily };
 }
 
 export function outcomeOf(loaded: { turns?: readonly DevTurn[]; externalId?: string; overlay: { turns: DevTurn[]; collab?: { status: CollabStatus; updatedAt: string } } | null }): DevSessionSummary['lastTurnStatus'] {
