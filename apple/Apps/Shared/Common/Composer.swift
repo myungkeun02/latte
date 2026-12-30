@@ -365,7 +365,7 @@ struct Composer: View {
                         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 20))
                         #if os(macOS)
                         .textFieldStyle(.plain)
-                        .composerReturnKey(send: submit)
+                        .composerReturnKey(isFocused: focused, send: submit)
                         .composerClipboardPaste(isFocused: { focused }) { pasted, skipped in
                             if !pasted.isEmpty { files.append(contentsOf: pasted) }
                             if skipped > 0 { showDropSkipped(skipped) }
@@ -380,14 +380,14 @@ struct Composer: View {
                         #if os(iOS)
                         .help("보내기 (⌘↩)").keyboardShortcut(.return, modifiers: .command)
                         #else
-                        .help("보내기 (↩) · 줄바꿈 ⌘↩")
+                        .help("보내기 (↩) · 줄바꿈 (⇧↩ / ⌥↩ / ⌘↩)")
                         #endif
                         .disabled((text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty) || voice.isBusyFinishing)
                 }
             }
             #if os(macOS)
             HStack(spacing: 10) {
-                Text("↩ 보내기"); Text("·").opacity(0.5); Text("⌘↩ 줄바꿈"); Text("·").opacity(0.5); Text("⌘V / ⌃V 이미지·파일 첨부")
+                Text("↩ 보내기"); Text("·").opacity(0.5); Text("⇧↩ / ⌥↩ / ⌘↩ 줄바꿈"); Text("·").opacity(0.5); Text("⌘V / ⌃V 이미지·파일 첨부")
                 Spacer(minLength: 0)
             }
             .font(.caption2).foregroundStyle(.tertiary).padding(.horizontal, 48).accessibilityHidden(true)

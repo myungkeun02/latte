@@ -1,42 +1,94 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+import StudioCore
 import UniformTypeIdentifiers
 
-/// Return-key behavior for macOS chat composers: ↩ sends, ⌘↩ inserts a newline, ⇧↩/⌥↩ passes through.
-enum ComposerReturnAction: Equatable { case send, newline, passThrough }
-
-func composerReturnAction(_ modifiers: EventModifiers) -> ComposerReturnAction {
-    if modifiers.contains(.command) { return .newline }
-    if modifiers.contains(.shift) || modifiers.contains(.option) { return .passThrough }
-    return .send
+private func composerReturnAction(_ modifiers: EventModifiers) -> ComposerReturnPolicy.Action {
+    ComposerReturnPolicy.action(
+        shift: modifiers.contains(.shift), command: modifiers.contains(.command),
+        option: modifiers.contains(.option), control: modifiers.contains(.control)
+    )
 }
 
-/// Intercepts ⌘↩ at the AppKit keyDown level for multi-line composer fields so it inserts a newline
-/// instead of ending field editing.
 @MainActor
-enum ComposerNewlineMonitor {
-    private static var monitor: Any?
-    private static var users = 0
+private extension NSTextView {
+    var isMultilineComposerField: Bool {
+        let field = delegate as? NSTextField
+        return ComposerReturnPolicy.isMultilineComposerField(
+            isEditable: isEditable, isFieldEditor: isFieldEditor,
+            usesSingleLineMode: field?.usesSingleLineMode, wraps: field?.cell?.wraps
+        )
+    }
 
-    static func retain() {
-        users += 1
+    /// Return false to let AppKit deliver the event to the input method.
+    func handleComposerReturn(_ action: ComposerReturnPolicy.Action, send: () -> Void) -> Bool {
+        guard isMultilineComposerField, action != .passThrough else { return false }
+        if hasMarkedText() {
+            let range = markedRange(), whole = string as NSString
+            guard range.location != NSNotFound, NSMaxRange(range) <= whole.length else { return false }
+            let marked = ComposerReturnPolicy.markedReturn(
+                for: action, inputSource: inputContext?.selectedKeyboardInputSource,
+                markedText: whole.substring(with: range)
+            )
+            guard marked != .letInputMethodConfirm else { return false }
+            unmarkText()
+            inputContext?.discardMarkedText()
+            if marked == .commitOnly {
+                didChangeText()
+                return true
+            }
+        }
+        if action == .newline {
+            // AppKit updates the binding and caret and posts the change notification.
+            insertNewlineIgnoringFieldEditor(nil)
+        } else {
+            send()
+        }
+        return true
+    }
+}
+
+/// AppKit may consume modified Return before SwiftUI receives it. Monitor only while
+/// the composer is focused, leaving other windows and unrelated text fields alone.
+private struct ComposerReturnKeyModifier: ViewModifier {
+    let isFocused: Bool
+    let send: () -> Void
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var monitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: isFocused && appearsActive, initial: true) { _, active in
+                if active { installMonitor() } else { removeMonitor() }
+            }
+            .onDisappear { removeMonitor() }
+            .onKeyPress(.return, phases: .down) { press in
+                guard isFocused, let tv = NSApp.keyWindow?.firstResponder as? NSTextView else { return .ignored }
+                return tv.handleComposerReturn(composerReturnAction(press.modifiers), send: send) ? .handled : .ignored
+            }
+    }
+
+    private func installMonitor() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            guard event.keyCode == 36 || event.keyCode == 76, mods == .command,
-                  let tv = event.window?.firstResponder as? NSTextView, tv.isEditable,
-                  let field = tv.delegate as? NSTextField, !field.usesSingleLineMode, field.cell?.wraps == true
+            guard event.keyCode == 36 || event.keyCode == 76, event.window == NSApp.keyWindow,
+                  let tv = event.window?.firstResponder as? NSTextView, tv.isFieldEditor
             else { return event }
-            if tv.hasMarkedText() { tv.unmarkText(); tv.inputContext?.discardMarkedText() }
-            tv.insertNewlineIgnoringFieldEditor(nil)
-            return nil
+            let mods = event.modifierFlags
+            let action = ComposerReturnPolicy.action(
+                shift: mods.contains(.shift), command: mods.contains(.command),
+                option: mods.contains(.option), control: mods.contains(.control)
+            )
+            // Send from the SwiftUI handler only, using the current draft and suggestion.
+            guard action == .newline || (action == .send && tv.hasMarkedText()) else { return event }
+            return tv.handleComposerReturn(action, send: {}) ? nil : event
         }
     }
 
-    static func release() {
-        users = max(0, users - 1)
-        if users == 0, let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+    private func removeMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
     }
 }
 
@@ -120,23 +172,9 @@ private struct ComposerClipboardPasteModifier: ViewModifier {
 }
 
 extension View {
-    /// ↩ sends (unless Korean/CJK IME has active marked text), ⌘↩ inserts a newline, ⇧↩ passes through.
-    func composerReturnKey(send: @escaping () -> Void) -> some View {
-        onAppear { ComposerNewlineMonitor.retain() }
-            .onDisappear { ComposerNewlineMonitor.release() }
-            .onKeyPress(.return, phases: .down) { press in
-                switch composerReturnAction(press.modifiers) {
-                case .send:
-                    if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true { return .ignored }
-                    send()
-                    return .handled
-                case .newline:
-                    NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), to: nil, from: nil)
-                    return .handled
-                case .passThrough:
-                    return .ignored
-                }
-            }
+    /// ↩ sends. ⇧↩, ⌥↩ and ⌘↩ insert a newline at the caret.
+    func composerReturnKey(isFocused: Bool, send: @escaping () -> Void) -> some View {
+        modifier(ComposerReturnKeyModifier(isFocused: isFocused, send: send))
     }
 
     /// Attaches clipboard images or Finder-copied files on ⌘V / ⌃V without blocking the main thread.

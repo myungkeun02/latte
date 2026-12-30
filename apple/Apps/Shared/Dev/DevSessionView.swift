@@ -1452,7 +1452,7 @@ struct DevComposer: View {
                     .onKeyPress(.downArrow) { moveSuggestion(1) }
                     .onKeyPress(.tab) { commitSelectedSuggestion() ? .handled : .ignored }
                     .onKeyPress(.escape) { guard activeSuggestionCount > 0 else { return .ignored }; suggestionsDismissed = true; return .handled }
-                    .composerReturnKey(send: { if !commitSelectedSuggestion() { submit() } })
+                    .composerReturnKey(isFocused: focused, send: { if !commitSelectedSuggestion() { submit() } })
                     .composerClipboardPaste(isFocused: { focused }) { pasted, skipped in
                         if !pasted.isEmpty { files.append(contentsOf: pasted) }
                         if skipped > 0 { dropNote = OutgoingFile.skippedMessage(count: skipped) }
@@ -1475,7 +1475,7 @@ struct DevComposer: View {
                     .disabled((text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty) || sending || voice.isBusyFinishing)
                     .accessibilityLabel("보내기")
                     #if os(macOS)
-                    .help("보내기 (↩) · 줄바꿈 (⌘↩)")
+                    .help("보내기 (↩) · 줄바꿈 (⇧↩ / ⌥↩ / ⌘↩)")
                     #else
                     .help("보내기 (⌘↩)").keyboardShortcut(.return, modifiers: .command)
                     #endif
@@ -2216,9 +2216,9 @@ struct QueuedMessageEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("대기 메시지 수정").font(.headline)
             TextField("보낼 내용", text: $text, axis: .vertical).lineLimit(4...16).font(.body).textFieldStyle(.plain)
-                .focused($focused).composerReturnKey(send: commit)
+                .focused($focused).composerReturnKey(isFocused: focused, send: commit)
                 .padding(.horizontal, 14).padding(.vertical, 10).glassEffect(.regular, in: .rect(cornerRadius: 16))
-            Text("지금 작업이 끝나면 이 내용으로 보내요. ↩ 저장 · ⌘↩ 줄바꿈").font(.caption).foregroundStyle(.secondary)
+            Text("지금 작업이 끝나면 이 내용으로 보내요. ↩ 저장 · ⇧↩ / ⌥↩ / ⌘↩ 줄바꿈").font(.caption).foregroundStyle(.secondary)
             HStack { Spacer(); Button("취소") { dismiss() }.keyboardShortcut(.cancelAction); Button("저장", action: commit).buttonStyle(.glassProminent).disabled(trimmed.isEmpty) }
         }.padding(20).frame(minWidth: 460, idealWidth: 520, minHeight: 240).onAppear { text = item.text; focused = true }
         #else
