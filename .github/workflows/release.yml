@@ -41,14 +41,18 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        run: pnpm typecheck
-
+      # Build first: packages resolve @ax-devstudio/core types from its dist/.
       - name: Build
         run: pnpm build
 
+      - name: Typecheck
+        run: pnpm typecheck
+
       - name: Test
         run: pnpm test
+
+      - name: Test bundled CLI launcher
+        run: bash scripts/test-release-launcher.sh
 
   release-macos:
     name: Build & Publish macOS Release

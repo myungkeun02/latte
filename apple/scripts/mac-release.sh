@@ -79,8 +79,23 @@ cp "$MCP_SRC" "$DAEMON_RES/agents/subsession-mcp.mjs"
 cat > "$BIN_RES/ax-devstudio" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-RES_DIR="$(cd "$SELF_DIR/.." && pwd)"
+# Resolve the real launcher path (Bash 3.2 compatible; never assumes readlink -f):
+# handles direct execution, relative/absolute symlinks, multi-hop chains, and paths with spaces.
+SOURCE="${BASH_SOURCE[0]}"
+case "$SOURCE" in
+  */*) ;;
+  *) SOURCE="$(command -v -- "$SOURCE" || printf '%s' "$SOURCE")" ;;
+esac
+while [ -L "$SOURCE" ]; do
+  LINK_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$LINK_DIR/$SOURCE" ;;
+  esac
+done
+SELF_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+RES_DIR="$(cd -P "$SELF_DIR/.." && pwd)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.volta/bin:$HOME/.asdf/shims:$HOME/.local/share/mise/shims:$PATH"
 if ! command -v node >/dev/null 2>&1; then
   for cand in "$HOME"/.nvm/versions/node/v*/bin/node; do
