@@ -164,24 +164,9 @@ export interface ChildTurnOutcome {
   toolSummary?: string;
   hasDiffChanges?: boolean;
 }
-export interface OrchestrationTaskSummary extends DevOrchestrationTaskSummary {
-  kind?: TaskKind;
-  workerVerdict?: WorkerVerdict;
-  evidenceStatus?: EvidenceAssessment;
-  evidenceFlagged?: boolean;
-  evidenceReason?: string;
-  emptyPatch?: boolean;
-  hasDiffChanges?: boolean;
-  toolSummary?: string;
-  reviewVerdict?: EffectiveReviewVerdict;
-  reviewVerified?: boolean;
-  specVerdict?: SpecVerdict;
-  qualityVerdict?: QualityVerdict;
-  reviewedHead?: string;
-  outOfScopeNotes?: string[];
-}
-export interface OrchestrationSummary extends DevOrchestrationSummary {
-  tasks?: OrchestrationTaskSummary[];
+
+function isReadOnlyTask(task: OrchestrationTask): boolean {
+  return isReadOnlyRole(task.role) || task.kind === 'investigate';
 }
 
 const loadedProjectId = (loaded: { overlay?: { projectId?: string } | null; summary: { projectId?: string } }) =>
@@ -244,13 +229,13 @@ export function reconcileDag(run: OrchestrationRun, nowIso = new Date().toISOStr
   return { unblocked, blocked, convergence: pending === 0 && ready === 0 && dispatched === 0 ? 'all-done' : ready === 0 && dispatched === 0 && pending > 0 ? 'stuck' : 'active' };
 }
 
-export function summaryOfRun(run: OrchestrationRun): OrchestrationSummary {
+export function summaryOfRun(run: OrchestrationRun): DevOrchestrationSummary {
   const n = (...ss: OrchestrationTaskStatus[]) => run.tasks.filter((t) => ss.includes(t.status)).length;
   return {
     runId: run.id, objective: run.objective, status: run.status, total: run.tasks.length,
     done: n('completed'), active: n('dispatched', 'ready', 'pending'), failed: n('failed'), blocked: n('blocked'),
     ...(run.completedAt ? { completedAt: run.completedAt } : {}),
-    tasks: run.tasks.map((t): OrchestrationTaskSummary => ({
+    tasks: run.tasks.map((t): DevOrchestrationTaskSummary => ({
       id: t.id, title: t.title, status: t.status, attempts: t.attempts, maxAttempts: t.maxAttempts, deps: [...t.deps],
       ...(t.childSessionId ? { workerSessionId: t.childSessionId } : {}),
       ...(t.feature ? { feature: t.feature } : {}), ...(t.role ? { role: t.role } : {}),
@@ -284,7 +269,7 @@ function reviewKey(run: OrchestrationRun, task: OrchestrationTask): string | und
   if (task.feature) return `feature:${task.feature}`;
   const pr = task.spec.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/i)?.[0]?.toLowerCase();
   if (pr) return pr;
-  const targets = run.tasks.filter(t => task.deps.includes(t.id) && !isReadOnlyRole(t.role));
+  const targets = run.tasks.filter(t => task.deps.includes(t.id) && !isReadOnlyTask(t));
   const features = new Set(targets.map(t => t.feature));
   if (features.size === 1 && targets[0]?.feature) return `feature:${targets[0].feature}`;
   return targets.length ? `${run.id}:${targets.map(t => t.id).join(',')}` : undefined;
@@ -351,6 +336,8 @@ export function formatOwnerRunSummary(run: OrchestrationRun): string {
         t.role === 'review' && t.reviewVerdict
           ? (t.reviewVerdict === 'PASS' ? '검수 PASS' : t.reviewVerdict === 'BLOCK' ? '검수 BLOCK' : '검수 미확인(UNKNOWN)')
           : '',
+        t.specVerdict ? `요구사항 ${t.specVerdict}` : '',
+        t.qualityVerdict ? `품질 ${t.qualityVerdict}` : '',
         t.reviewedHead ? `head ${t.reviewedHead.slice(0, 7)}` : '',
         t.evidenceFlagged ? `증거 미검증(${t.evidenceStatus})` : '',
         t.emptyPatch ? '빈 패치' : '',
@@ -399,8 +386,8 @@ export function workerPreamble(run: OrchestrationRun, task: OrchestrationTask, p
     ...(blind ? ['Blind cross-review: judge the diff, spec, principles and evidence only. Do not seek the author’s identity.'] : []),
     ...(task.reviewRound ? [`Review round ${task.reviewRound}/${reviewRoundCap(run)}.`] : []),
     ...(task.role === 'formalize' ? [FORMALIZER_CONTRACT] : []),
-    ...(task.role === 'perf' ? [PERF_DEMON_CONTRACT, WORKER_RESULT_CONTRACT] : []),
-    ...(!isReadOnlyRole(task.role) && task.role !== 'perf' ? [WORKER_RESULT_CONTRACT] : []),
+    ...(task.role === 'perf' && !isReadOnlyTask(task) ? [PERF_DEMON_CONTRACT] : []),
+    ...(!isReadOnlyRole(task.role) ? [WORKER_RESULT_CONTRACT] : []),
     ...(kindNote ? [kindNote] : []),
     ...(task.role === 'review' ? [REVIEWER_CONTRACT, ...((task.reviewRound ?? 0) >= 2 ? [SCOPED_REREVIEW_CONTRACT] : [])] : []),
     ...(principlesBlock ? ['', blind ? redactAuthorship(principlesBlock) : principlesBlock] : []),
@@ -438,7 +425,7 @@ function retargetSameFamilyReviews(tasks: OrchestrationTask[], reviewCandidates:
   for (const t of tasks) {
     if (t.role !== 'review' || !t.deps.length) continue;
     const depTasks = t.deps.map((d) => byId.get(d)).filter((d): d is OrchestrationTask => Boolean(d));
-    const implDeps = depTasks.filter(d => !isReadOnlyRole(d.role)), targetDeps = implDeps.length ? implDeps : depTasks;
+    const implDeps = depTasks.filter(d => !isReadOnlyTask(d)), targetDeps = implDeps.length ? implDeps : depTasks;
     if (!targetDeps.length) continue;
     const depFamilies = new Set(targetDeps.map((d) => modelFamily(d.model)));
     if (!depFamilies.has(modelFamily(t.model))) continue;
@@ -465,7 +452,7 @@ export class OrchestrationDesk {
   private load(): void { if (!this.loaded) { this.loaded = true; this.runs = this.store.readSync().runs; } }
   private save(): Promise<void> { this.runs = this.runs.slice(-KEEP_RUNS); return this.store.write({ runs: this.runs }, { pretty: true }); }
 
-  latestSummary(coordinatorSessionId: string): OrchestrationSummary | undefined {
+  latestSummary(coordinatorSessionId: string): DevOrchestrationSummary | undefined {
     this.load();
     const mine = this.runs.filter((r) => r.coordinatorSessionId === coordinatorSessionId);
     return mine.length ? summaryOfRun([...mine].reverse().find((r) => r.status === 'running') ?? mine.at(-1)!) : undefined;
@@ -642,7 +629,7 @@ export class OrchestrationDesk {
         const history = blind && match ? this.runs.filter(r => r.tasks.some(t =>
           t.childSessionId === match.id && t.feature === task.feature)) : [];
         const existing = !blind || (history.length && history.every(r => r.blindReview === true)) ? match : undefined;
-        const principles = targetRepo && isReadOnlyRole(role)
+        const principles = targetRepo && isReadOnlyTask(task)
           ? formatLattePrinciplesBlock(await loadLattePrinciples(targetRepo)) : '';
         const prompt = workerPreamble(run, task, principles);
         if (existing) {
@@ -698,16 +685,21 @@ export class OrchestrationDesk {
     return orchTask ? run.tasks.find((x) => x.id === orchTask.taskId && x.status === 'dispatched') : run.tasks.find((x) => x.childSessionId === childSessionId && x.status === 'dispatched' && !x.queued);
   }
 
+  /** Resolve the same task for permission selection, resumed turns and completion. */
+  activeTask(childSessionId: string, ref?: ChildTurnOutcome['orchTask']) {
+    this.load();
+    for (let i = this.runs.length - 1; i >= 0; i--) {
+      const run = this.runs[i]!;
+      if (ref && run.id !== ref.runId) continue;
+      const task = this.findDispatchedTask(run, childSessionId, ref);
+      if (task) return { runId: run.id, taskId: task.id, kind: task.kind };
+    }
+    return undefined;
+  }
+
   /** Called by DevRunner when any session finishes a turn; returns true if handled by an active run. */
   async onChildTurnFinished(childSessionId: string, outcome: ChildTurnOutcome): Promise<boolean> {
-    this.load();
-    let targetRunId: string | undefined;
-    if (outcome.orchTask) {
-      const r = this.runs.find((x) => x.id === outcome.orchTask!.runId && x.status === 'running');
-      if (this.findDispatchedTask(r, childSessionId, outcome.orchTask)) targetRunId = r!.id;
-    } else for (let i = this.runs.length - 1; i >= 0; i--) {
-      if (this.findDispatchedTask(this.runs[i], childSessionId)) { targetRunId = this.runs[i]!.id; break; }
-    }
+    const targetRunId = this.activeTask(childSessionId, outcome.orchTask)?.runId;
     if (!targetRunId) return false;
     return this.withRunLock(targetRunId, async () => {
       const hitRun = this.runs.find((x) => x.id === targetRunId && x.status === 'running');
@@ -723,51 +715,42 @@ export class OrchestrationDesk {
         const text = outcome.text || 'Completed.';
         const role: DevWorkerRole = hitTask.role ?? 'implement';
         hitTask.status = 'completed';
-        if (outcome.toolSummary) hitTask.toolSummary = outcome.toolSummary;
+        if (outcome.toolSummary) hitTask.toolSummary = clip(maskSecrets(outcome.toolSummary), 240);
         if (typeof outcome.hasDiffChanges === 'boolean') hitTask.hasDiffChanges = outcome.hasDiffChanges;
+        const ev = assessEvidenceDetail(text, outcome.tools, role);
+        const missingEvidence = !isReadOnlyTask(hitTask) && (ev.status === 'none'
+          || (ev.status === 'n/a' && (ev.lastEditIndex >= 0 || outcome.hasDiffChanges === true)));
+        hitTask.evidenceStatus = ev.status;
+        hitTask.evidenceFlagged = ev.status === 'claimed' || ev.status === 'stale' || missingEvidence;
+        if (ev.reason) hitTask.evidenceReason = ev.reason;
+        else if (ev.status === 'claimed') hitTask.evidenceReason = 'EVIDENCE에 기재된 검증 명령이 실제 완료된 도구 실행 로그에서 확인되지 않았습니다.';
+        else if (missingEvidence) hitTask.evidenceReason = '변경된 코드에 대한 검증 명령이 EVIDENCE에 없습니다.';
+        else delete hitTask.evidenceReason;
+
         if (role === 'review') {
           const rev = parseReviewResult(text);
           hitTask.reviewVerdict = rev.verdict;
-          if (rev.specVerdict) hitTask.specVerdict = rev.specVerdict; else delete hitTask.specVerdict;
-          if (rev.qualityVerdict) hitTask.qualityVerdict = rev.qualityVerdict; else delete hitTask.qualityVerdict;
-          if (rev.reviewedHead) hitTask.reviewedHead = rev.reviewedHead; else delete hitTask.reviewedHead;
-          if (rev.outOfScopeNotes.length) hitTask.outOfScopeNotes = rev.outOfScopeNotes; else delete hitTask.outOfScopeNotes;
-          const ev = assessEvidenceDetail(text, outcome.tools, 'review');
-          hitTask.evidenceStatus = ev.status;
-          hitTask.evidenceFlagged = ev.status === 'claimed' || ev.status === 'stale';
-          if (ev.reason) hitTask.evidenceReason = ev.reason;
-          else if (ev.status === 'claimed') hitTask.evidenceReason = 'EVIDENCE에 기재된 검증 명령이 실제 완료된 도구 실행 로그에서 확인되지 않았습니다.';
-          else delete hitTask.evidenceReason;
-          hitTask.emptyPatch = false;
-          delete hitTask.emptyPatchReason;
-          delete hitTask.workerVerdict;
-          if (hitTask.reviewVerdict === 'BLOCK') hitTask.status = 'failed';
+          hitTask.specVerdict = rev.specVerdict;
+          hitTask.qualityVerdict = rev.qualityVerdict;
+          hitTask.reviewedHead = rev.reviewedHead;
+          hitTask.outOfScopeNotes = rev.outOfScopeNotes.map(note => clip(maskSecrets(note), 400));
+          if (rev.verdict === 'BLOCK') hitTask.status = 'failed';
         } else {
-          const parsed = parseWorkerResult(text, role);
-          const ev = assessEvidenceDetail(text, outcome.tools, role);
+          const { verdict } = parseWorkerResult(text, role);
+          if (verdict && verdict !== 'BLOCK') hitTask.workerVerdict = verdict;
           const patch = assessCompletionPatch({
-            kind: hitTask.kind,
-            role,
-            tools: outcome.tools,
-            hasDiffChanges: outcome.hasDiffChanges,
-            text,
+            kind: hitTask.kind, role, tools: outcome.tools, hasDiffChanges: outcome.hasDiffChanges, text,
           });
-          const readOnlyTask = isReadOnlyRole(role) || hitTask.kind === 'investigate';
-          if (parsed.verdict) hitTask.workerVerdict = parsed.verdict as WorkerVerdict; else delete hitTask.workerVerdict;
-          hitTask.evidenceStatus = ev.status;
-          hitTask.evidenceFlagged = ev.status === 'claimed' || ev.status === 'stale' || (!readOnlyTask && ev.status === 'none');
-          if (ev.reason) hitTask.evidenceReason = ev.reason;
-          else if (ev.status === 'claimed') hitTask.evidenceReason = 'EVIDENCE에 기재된 검증 명령이 실제 완료된 도구 실행 로그에서 확인되지 않았습니다.';
-          else if (!readOnlyTask && ev.status === 'none') hitTask.evidenceReason = '완료 응답에 검증 EVIDENCE 블록이 없습니다.';
-          else delete hitTask.evidenceReason;
           hitTask.emptyPatch = patch.emptyPatch;
-          if (patch.reason) hitTask.emptyPatchReason = patch.reason; else delete hitTask.emptyPatchReason;
+          hitTask.emptyPatchReason = patch.reason;
           if (patch.emptyPatch) hitTask.status = 'failed';
+          if (verdict === 'BLOCKED') hitTask.status = 'blocked';
         }
         // Masking a single word after "Author:" first would leave the rest of a multi-word model name.
         const spec = role === 'formalize';
-        hitTask.result = spec ? maskSecrets(hitRun.blindReview === false ? text : redactAuthorship(text)).slice(0, 8000) : clip(text, 1200);
+        hitTask.result = spec ? maskSecrets(hitRun.blindReview === false ? text : redactAuthorship(text)).slice(0, 8000) : clip(maskSecrets(text), 1200);
         if (hitTask.reviewVerdict === 'BLOCK') hitTask.error = `Review BLOCK: ${hitTask.result}`;
+        else if (hitTask.status === 'blocked') hitTask.error = hitTask.result;
         else if (hitTask.emptyPatch) hitTask.error = `empty_patch: ${hitTask.emptyPatchReason ?? 'No file edits or git diff changes detected.'}`;
         else delete hitTask.error;
         hitTask.updatedAt = nowIso;
@@ -914,7 +897,17 @@ export class OrchestrationDesk {
         const child = t.childSessionId ? childById.get(t.childSessionId) : undefined;
         const feat = t.feature ?? child?.feature, role = t.role ?? child?.workerRole, branch = t.branch ?? child?.branch;
         const archived = child && this.runner.isSessionArchived(child, archivedIds);
-        lines.push(`  - [${t.id}] ${t.title}: ${t.status} (session=${t.childSessionId ?? 'pending'}, live=${t.childSessionId ? this.runner.status(t.childSessionId) : 'none'}, model=${t.model}${feat ? `, feature=${feat}` : ''}${role && role !== 'implement' ? `, role=${role}` : ''}${t.kind ? `, kind=${t.kind}` : ''}${t.evidenceStatus ? `, evidence=${t.evidenceStatus}${t.evidenceFlagged ? '!' : ''}` : ''}${t.reviewVerdict ? `, review=${t.reviewVerdict}` : ''}${t.specVerdict ? `, spec=${t.specVerdict}` : ''}${t.qualityVerdict ? `, quality=${t.qualityVerdict}` : ''}${t.reviewedHead ? `, head=${t.reviewedHead.slice(0, 12)}` : ''}${t.emptyPatch ? ', empty_patch=true' : ''}${t.reused ? ', reused=true' : ''}${t.queued ? ', queued=true' : ''}${branch ? `, branch=${branch}` : ''}${fmtPr(t.childSessionId)}${archived ? ', archived=true' : ''}${t.deps.length ? `, deps=${t.deps.join(',')}` : ''}${t.attempts ? `, failures=${t.attempts}/${t.maxAttempts}` : ''})`);
+        const details = [
+          `session=${t.childSessionId ?? 'pending'}`, `live=${t.childSessionId ? this.runner.status(t.childSessionId) : 'none'}`,
+          `model=${t.model}`, feat && `feature=${feat}`, role && role !== 'implement' && `role=${role}`,
+          t.kind && `kind=${t.kind}`, t.evidenceStatus && `evidence=${t.evidenceStatus}${t.evidenceFlagged ? '!' : ''}`,
+          t.reviewVerdict && `review=${t.reviewVerdict}`, t.specVerdict && `spec=${t.specVerdict}`,
+          t.qualityVerdict && `quality=${t.qualityVerdict}`, t.reviewedHead && `head=${t.reviewedHead.slice(0, 12)}`,
+          t.emptyPatch && 'empty_patch=true', t.reused && 'reused=true', t.queued && 'queued=true',
+          branch && `branch=${branch}`, fmtPr(t.childSessionId).replace(/^, /, ''), archived && 'archived=true',
+          t.deps.length && `deps=${t.deps.join(',')}`, t.attempts && `failures=${t.attempts}/${t.maxAttempts}`,
+        ].filter(Boolean).join(', ');
+        lines.push(`  - [${t.id}] ${t.title}: ${t.status} (${details})`);
       }
     }
     const trackedIds = new Set(runs.flatMap((r) => r.tasks.map((t) => t.childSessionId).filter(Boolean)));

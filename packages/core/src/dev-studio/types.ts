@@ -3,6 +3,7 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { installedOptionalAcpVendors } from './agents/acp-registry.js';
+import type { EffectiveReviewVerdict, EvidenceAssessment, QualityVerdict, SpecVerdict, TaskKind, WorkerVerdict } from './worker-result.js';
 import type { DevLiveInfo } from './external-hooks.js';
 import { formatModelDisplayName, getLiveModelCatalog } from './model-catalog.js';
 import { codexHomeDir } from '../llm/codex-auth.js';
@@ -335,6 +336,20 @@ export interface DevUsageLimitState {
 }
 
 export interface DevOrchestrationTaskSummary {
+  kind?: TaskKind;
+  workerVerdict?: WorkerVerdict;
+  evidenceStatus?: EvidenceAssessment;
+  evidenceFlagged?: boolean;
+  evidenceReason?: string;
+  emptyPatch?: boolean;
+  hasDiffChanges?: boolean;
+  toolSummary?: string;
+  reviewVerdict?: EffectiveReviewVerdict;
+  reviewVerified?: boolean;
+  specVerdict?: SpecVerdict;
+  qualityVerdict?: QualityVerdict;
+  reviewedHead?: string;
+  outOfScopeNotes?: string[];
   id: string; title: string; status: 'pending' | 'ready' | 'dispatched' | 'completed' | 'failed' | 'blocked';
   attempts: number; maxAttempts: number; deps: string[]; workerSessionId?: string;
   feature?: string; role?: DevWorkerRole; reused?: boolean; branch?: string; repo?: string; model?: string; error?: string;

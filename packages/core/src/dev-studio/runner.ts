@@ -34,11 +34,12 @@ import { DevProjectStore, isCoordinatorCapableModel, isProjectMainSession, proje
 import { AUTO_FALLBACK_MIN_WAIT_MS, pickFallbackModel, suggestFallbackModel, type ClaudeAccountChoice, type DevAccountRouter } from './fallback.js';
 import { defaultCoordinatorBlock, recommendOrchestrationRoles } from './harness.js';
 import { isHubUnreachableError, type DevApiCaller } from './hub-api-proxy.js';
+import { execGitReadOnly } from './internal/git-exec.js';
 import { KeyedMutex, lruSet, oneLine, readJsonFile, rec } from './internal/json-store.js';
 import { buildInvocation } from './invocation.js';
 import { interruptedResumePrompt, isSessionResumable, LiveTurnJournal, MAX_RESUME_ATTEMPTS } from './live-journal.js';
 import { devRateLimitKey } from './opencode-usage.js';
-import { OrchestrationDesk } from './orchestration.js';
+import { OrchestrationDesk, type ChildTurnOutcome } from './orchestration.js';
 import { expandSlashCommand, loadRepoPluginManifest } from './plugin-manifest.js';
 import type { PrCache } from './prs.js';
 import {
@@ -85,27 +86,25 @@ function summarizeTurnTools(tools: readonly DevTool[] | undefined): string | und
   if (!tools?.length) return undefined;
   const done = tools.filter((t) => t.status === 'done').length;
   const err = tools.filter((t) => t.status === 'error').length;
-  const items = tools.slice(-8).map((t) => `${t.name}(${t.status})${t.summary ? `:${oneLine(t.summary).slice(0, 60)}` : ''}`);
-  return `${tools.length} tools (${done} done${err ? `, ${err} error` : ''}): ${items.join('; ')}`.slice(0, 600);
+  // Persist only tool names and outcomes. Raw arguments stay local to evidence matching.
+  const items = tools.slice(-8).map((t) => `${t.name}(${t.status})`);
+  return `${tools.length} tools (${done} done${err ? `, ${err} error` : ''}): ${items.join('; ')}`;
 }
 
-async function probeWorktreeHasDiff(
-  repoPath: string | undefined,
-  headBefore: string | undefined,
-  turnDiffStat?: string,
-): Promise<boolean | undefined> {
-  if (turnDiffStat?.trim()) return true;
-  if (!repoPath || !fsSync.existsSync(repoPath)) return undefined;
-  const inGit = (await gitCmd(repoPath, ['rev-parse', '--is-inside-work-tree'], 3000).catch(() => '')).trim();
-  if (inGit !== 'true') return undefined;
-  if (headBefore !== undefined) {
-    const headAfter = (await gitCmd(repoPath, ['rev-parse', '--verify', 'HEAD'], 3000).catch(() => '')).trim();
-    if (headAfter && headAfter !== headBefore) return true;
-  }
-  const statusOut = (await gitCmd(repoPath, ['status', '--porcelain'], 3000).catch(() => '')).trim();
-  if (statusOut.length > 0) return true;
-  const diffStat = (await gitCmd(repoPath, ['diff', '--stat', 'HEAD'], 3000).catch(() => '')).trim();
-  return diffStat.length > 0;
+// A commit can leave the worktree clean. Compare trees so an empty commit does not count as a patch.
+async function headTree(repoPath: string): Promise<string | undefined> {
+  const tree = await gitCmd(repoPath, ['rev-parse', '--verify', 'HEAD^{tree}'], 3000).catch(() => '');
+  return tree.trim() || undefined;
+}
+
+async function probeWorktreeHasDiff(repoPath: string, before: string | undefined): Promise<boolean | undefined> {
+  const [after, status] = await Promise.all([
+    headTree(repoPath),
+    execGitReadOnly(repoPath, ['status', '--porcelain', '--untracked-files=normal'], { timeoutMs: 3000 }),
+  ]);
+  if (status.code === 0 && status.stdout) return true;
+  if (!before || !after || status.code !== 0) return undefined;
+  return before !== after;
 }
 
 function pickTruthy<T extends object, K extends keyof T>(src: T, keys: readonly K[]): Partial<Pick<T, K>> {
@@ -1071,11 +1070,10 @@ export class DevRunner {
 
     const clearedAt = loaded.overlay?.clearedAt, contextBefore = clearedAt ? loaded.turns.filter((t) => t.at > clearedAt) : loaded.turns;
     this.track((async () => {
-      let previous: { label: string; text: string } | undefined, lastText = '', lastOk = true, lastAborted = false, lastTurnId: string | undefined, lastModelId: string | undefined, lastTurnToolText = '', lastTurnDiffStat: string | undefined;
-      const lastTurnTools: DevTool[] = [];
-      const headBefore = repoPath && fsSync.existsSync(repoPath)
-        ? (await gitCmd(repoPath, ['rev-parse', '--verify', 'HEAD'], 3000).catch(() => '')).trim()
-        : undefined;
+      let previous: { label: string; text: string } | undefined, lastText = '', lastOk = true, lastAborted = false, lastTurnId: string | undefined, lastModelId: string | undefined, lastTurnToolText = '';
+      const task = this.orchestration.activeTask(input.sessionId, run.orchTask);
+      const headBefore = task ? await headTree(repoPath) : undefined;
+      let lastTurnTools: DevTool[] | undefined, hasDiffChanges: boolean | undefined;
       const pluginHit = manual && !fromResume && !loaded.overlay?.confined && prompt.startsWith('/') && !/^\/compact(\s|$)/.test(prompt) ? expandSlashCommand(loadRepoPluginManifest(repoPath), prompt) : { matched: false as const };
       const effectivePrompt = pluginHit.matched ? pluginHit.prompt : prompt;
       try {
@@ -1093,14 +1091,14 @@ export class DevRunner {
           const freshPrompt = resumeId ? buildTurnPrompt({ ...base, resumed: false }) : undefined;
           const res = await this.runOne(input.sessionId, model, runPrompt, {
             repoPath, controller, images: paths, resumeId, mirrored: !!resumeId && resumeId === loaded.externalId,
-            ...(overlay?.workerRole === 'formalize' || (pluginHit.matched && pluginHit.command.readOnly) ? { readOnly: true } : {}),
+            ...(task?.kind === 'investigate' || overlay?.workerRole === 'formalize' || (pluginHit.matched && pluginHit.command.readOnly) ? { readOnly: true } : {}),
             ...(freshPrompt ? { freshPrompt } : {}), ...(projectBlockHash && !slash ? { projectBlockHash } : {}), ...(automatedRun ? { automated: true } : {}),
           });
           lastText = res.text; lastOk = res.ok; lastAborted = res.aborted === true; lastTurnId = res.turn.id; lastModelId = model.id; lastTurnToolText = toolOutputText(res.turn);
-          if (res.turn.tools?.length) lastTurnTools.push(...res.turn.tools);
-          if (res.turn.diffStat) lastTurnDiffStat = res.turn.diffStat;
+          lastTurnTools = res.turn.tools;
           if (res.ok) previous = { label: model.label, text: res.text };
         }
+        if (task && lastOk) hasDiffChanges = await probeWorktreeHasDiff(repoPath, headBefore).catch(() => undefined);
       } finally {
         this.subsessions.clearStatusNote(input.sessionId);
         if (this.pendingCliRotate.delete(input.sessionId)) { this.agents?.closeIdle(input.sessionId); this.subsessions.rotateCliTokens(input.sessionId); }
@@ -1108,15 +1106,11 @@ export class DevRunner {
         this.setStatus(input.sessionId, this.isRunning(input.sessionId) ? this.status(input.sessionId) : 'idle');
       }
       const isWakePrompt = /^\s*(?:\[CI (?:완료|대기 시간 초과)\]|(?:A|\d+)\s+sub-session\s+(?:report|update)s?\s+arrived)/i.test(prompt);
-      const hasDiffChanges = await probeWorktreeHasDiff(repoPath, headBefore, lastTurnDiffStat).catch(() => undefined);
-      const toolSummary = summarizeTurnTools(lastTurnTools);
       await this.afterTurnFinished(input.sessionId, {
         ok: lastOk, text: lastText, aborted: lastAborted, turnId: lastTurnId ?? run.turn?.id ?? shortId('turn'),
         orchTask: run.orchTask, modelId: lastModelId, skipCiDetect: fromReport,
         ciFallbackText: [lastTurnToolText, isWakePrompt ? '' : prompt].filter(Boolean).join('\n'),
-        tools: lastTurnTools,
-        ...(toolSummary ? { toolSummary } : {}),
-        ...(hasDiffChanges !== undefined ? { hasDiffChanges } : {}),
+        tools: lastTurnTools, hasDiffChanges,
       });
     })());
   }
@@ -1135,19 +1129,12 @@ export class DevRunner {
 
   private async afterTurnFinished(
     sessionId: string,
-    o: {
-      ok: boolean; text: string; aborted: boolean; turnId: string;
-      orchTask?: { runId: string; taskId: string }; modelId?: string; skipCiDetect?: boolean; ciFallbackText?: string;
-      tools?: readonly DevTool[]; toolSummary?: string; hasDiffChanges?: boolean;
-    },
+    o: ChildTurnOutcome & { turnId: string; modelId?: string; skipCiDetect?: boolean; ciFallbackText?: string },
   ): Promise<void> {
     const after = await loadStudioSession(this.deps.axHome, sessionId).catch(() => null), usageLimited = Boolean(after?.usageLimit?.autoContinue);
     const handledByOrch = await this.orchestration.onChildTurnFinished(sessionId, {
-      ok: o.ok, text: o.text, aborted: o.aborted, usageLimited,
-      ...(o.orchTask ? { orchTask: o.orchTask } : {}),
-      ...(o.tools ? { tools: o.tools } : {}),
-      ...(o.toolSummary ? { toolSummary: o.toolSummary } : {}),
-      ...(o.hasDiffChanges !== undefined ? { hasDiffChanges: o.hasDiffChanges } : {}),
+      ok: o.ok, text: o.text, aborted: o.aborted, usageLimited, orchTask: o.orchTask,
+      tools: o.tools, toolSummary: summarizeTurnTools(o.tools), hasDiffChanges: o.hasDiffChanges,
     }).catch(() => false);
     if (!handledByOrch) {
       if (o.ok) await this.subsessions.report(sessionId, o.text, o.turnId).catch(() => undefined);
@@ -1233,9 +1220,7 @@ export class DevRunner {
     else { hostRun = run; (run.side ??= new Set()).add(turn); }
     let signal = run.controller.signal, ended = false, policy: ReturnType<DevRunner['policyFor']> | undefined;
     const started = Date.now(), state: TurnStreamState = { resultText: '', errorText: '' };
-    const headBeforePromise = conn.spec.cwd && fsSync.existsSync(conn.spec.cwd)
-      ? gitCmd(conn.spec.cwd, ['rev-parse', '--verify', 'HEAD'], 3000).then((s) => s.trim(), () => '')
-      : Promise.resolve(undefined);
+    const headBeforePromise = this.orchestration.activeTask(sessionId) ? headTree(conn.spec.cwd) : undefined;
     const watch = this.createTurnWatch(conn, Math.max(this.deps.runTimeoutMs ?? RUN_TIMEOUT_MS, this.subsessions.stallThreshold + 60_000), (msg) => { state.errorText ||= msg; }, (r) => sink.end(r));
     if (hostRun) {
       sideEntry = {
@@ -1284,15 +1269,11 @@ export class DevRunner {
       this.journal.end(turn.id); this.detachTurn(sessionId, turn, false); this.emitTurn(sessionId, turn);
       if (o.own) { this.release(sessionId, o.own); this.setStatus(sessionId, this.isRunning(sessionId) ? this.status(sessionId) : 'idle'); } else this.changed(sessionId);
     }
-    const headBefore = await o.headBeforePromise?.catch(() => undefined);
-    const hasDiffChanges = await probeWorktreeHasDiff(o.cwd, headBefore, turn.diffStat).catch(() => undefined);
-    const toolSummary = summarizeTurnTools(turn.tools);
+    const hasDiffChanges = o.headBeforePromise
+      ? await probeWorktreeHasDiff(o.cwd, await o.headBeforePromise).catch(() => undefined) : undefined;
     await this.afterTurnFinished(sessionId, {
       ok: turn.status === 'done', text: turn.text, aborted: turn.aborted === true, turnId: turn.id, modelId: turn.model,
-      ciFallbackText: toolOutputText(turn),
-      ...(turn.tools ? { tools: turn.tools } : {}),
-      ...(toolSummary ? { toolSummary } : {}),
-      ...(hasDiffChanges !== undefined ? { hasDiffChanges } : {}),
+      ciFallbackText: toolOutputText(turn), tools: turn.tools, hasDiffChanges,
     });
   }
 
