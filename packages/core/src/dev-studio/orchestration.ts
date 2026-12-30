@@ -519,15 +519,18 @@ export class OrchestrationDesk {
   private nextReviewRound(run: OrchestrationRun, task: OrchestrationTask): number {
     const key = reviewKey(run, task);
     if (!key) return 1;
-    let count = 0;
+    let count: number | undefined;
     for (const other of this.runs) {
       if (other.coordinatorSessionId !== run.coordinatorSessionId) continue;
       for (const t of other.tasks) {
         if (t.role !== 'review' || reviewKey(other, t) !== key || (!t.childSessionId && t.status !== 'completed' && t.status !== 'dispatched')) continue;
-        count = Math.max(count + 1, t.reviewRound ?? 0);
+        // Only the first retained review may carry rounds from evicted runs. A PASS
+        // closes the cycle even if older persisted round numbers were cumulative.
+        if (t.reviewVerdict === 'PASS') count = 0;
+        else count = count === undefined ? (t.reviewRound ?? 1) : count + 1;
       }
     }
-    return count + 1;
+    return (count ?? 0) + 1;
   }
 
   private async dispatchReadyUnlocked(runId: string): Promise<string[]> {

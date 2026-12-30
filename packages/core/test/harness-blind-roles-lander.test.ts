@@ -416,6 +416,26 @@ describe('Review dispatch and roles', () => {
     expect(desk.listRuns()[0]).toMatchObject({ blindReview: false, maxReviewRounds: 4 });
   });
 
+  it('resets the review cap after PASS for successive PRs on one feature', async () => {
+    const { desk, forks, finish } = harness();
+    const review = (pr: number) => desk.createRun('owner', {
+      objective: 'Check auth',
+      tasks: [{ id: 'review', title: 'Review', brief: `Check https://github.com/example/demo/pull/${pr}`,
+        feature: 'auth', worktree: false }],
+    });
+    await review(11);
+    await finish(1, 'VERDICT: PASS');
+    await review(12);
+    await finish(2, 'VERDICT: PASS');
+    expect((await review(13)).tasks[0]).toMatchObject({ status: 'dispatched', reviewRound: 1 });
+    expect(forks).toHaveLength(3);
+    await finish(3, 'VERDICT: BLOCK');
+    expect((await review(13)).tasks[0]?.reviewRound).toBe(2);
+    await finish(4, 'VERDICT: BLOCK');
+    expect((await review(13)).tasks[0]?.status).toBe('blocked');
+    expect(forks).toHaveLength(4);
+  });
+
   it('counts feature rounds across restart, escalates at the cap, blocks excess and allows an override', async () => {
     const { desk, forks, finish, runner } = harness();
     const input = { objective: 'Check', tasks: [{ id: 'review', title: 'Review', brief: 'Check', feature: 'lookup', worktree: false }] };
