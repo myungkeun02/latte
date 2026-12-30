@@ -1,5 +1,5 @@
 /**
- * View handlers matching the Apple `StudioCore` / `ax-v2` `/m/v1/app/views/*` contract.
+ * View handlers matching the Apple client's `/m/v1/app/views/*` contract.
  */
 import { randomBytes } from 'node:crypto';
 import fsSync from 'node:fs';
