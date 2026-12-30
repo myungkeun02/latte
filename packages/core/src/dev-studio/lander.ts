@@ -89,15 +89,17 @@ async function integrate(options: LanderOptions, base: string, batch: LanderEntr
     await git(options.repoPath, 'worktree', 'add', '--detach', cwd, base);
     attached = true;
     const heads: string[] = [];
+    // Only synthetic merge and commit commands bypass local hooks. Verification keeps the repo config.
+    const noHooks = ['-c', 'core.hooksPath=/dev/null'];
     for (const entry of batch) {
       // Mirror PR squash ancestry. A normal merge commit could hide a conflict in a stacked PR.
-      const merge = await defaultGitRunner(['merge', '--squash', '--no-commit', entry.headSha], cwd, 60_000);
+      const merge = await defaultGitRunner([...noHooks, 'merge', '--squash', '--no-commit', entry.headSha], cwd, 60_000);
       if (merge.code !== 0) {
         const files = await git(cwd, 'diff', '--name-only', '--diff-filter=U');
         if (!files) throw new Error(maskSecrets(merge.stderr || merge.stdout || 'git merge failed'));
         return { ok: false, reason: 'merge_conflict', detail: `PR #${entry.prNumber}: ${files}` };
       }
-      await git(cwd, '-c', 'user.name=Latte Lander', '-c', 'user.email=lander@example.invalid',
+      await git(cwd, ...noHooks, '-c', 'user.name=Latte Lander', '-c', 'user.email=lander@example.invalid',
         'commit', '--no-gpg-sign', '--allow-empty', '-m', `Integration #${entry.prNumber}`);
       heads.push(await git(cwd, 'rev-parse', 'HEAD'));
     }

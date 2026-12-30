@@ -80,6 +80,19 @@ describe('Lander queue', () => {
     expectClean(dir);
   }, 20_000);
 
+  it('ignores a rejecting commit-msg hook only for temporary integration commits', async () => {
+    const dir = repo(), item = candidate(dir, 1), hooks = temp();
+    git(dir, 'config', 'core.hooksPath', hooks);
+    writeFileSync(path.join(hooks, 'commit-msg'), '#!/bin/sh\necho rejected >&2\nexit 1\n', { mode: 0o755 });
+    const mergePr = vi.fn(options(dir).mergePr);
+    const queue = new LanderQueue({ ...options(dir), mergePr });
+    await queue.enqueue(item);
+    expect(await queue.drain()).toMatchObject([{ status: 'landed' }]);
+    expect(mergePr).toHaveBeenCalledOnce();
+    expect(() => git(dir, 'commit', '--allow-empty', '-m', 'ordinary commit')).toThrow(/rejected/);
+    expectClean(dir);
+  }, 15_000);
+
   it('bisects a failed batch, rebuilds on the good prefix, and accepts a kicked PR again', async () => {
     const dir = repo(), checks: number[][] = [], landed: number[] = [];
     const entries = [1, 2, 3].map(n => candidate(dir, n));
