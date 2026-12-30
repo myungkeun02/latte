@@ -34,6 +34,9 @@ targets:
     sources:
       - path: Apps/Shared
       - path: Apps/iOS
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: Apps/iOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: StudioCore
       - package: SwiftTerm
@@ -88,6 +91,9 @@ targets:
     platform: iOS
     sources:
       - path: Apps/Widgets
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: Apps/Widgets/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: Apps/Shared/Assets.xcassets
       - path: Apps/Shared/Common/AgentLogo.swift
       - path: Apps/Shared/Common/Intents.swift
@@ -124,6 +130,9 @@ targets:
     sources:
       - path: Apps/Shared
       - path: Apps/macOS
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: Apps/macOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: StudioCore
       - package: SwiftTerm
