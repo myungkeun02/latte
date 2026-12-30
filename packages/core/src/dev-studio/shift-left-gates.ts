@@ -455,6 +455,8 @@ export interface ShiftLeftGateOptions {
   repoRoot: string;
   /** Reuse the configuration already loaded for this report, including any validation errors. */
   gates?: LoadedLatteGates;
+  /** PR creation treats whole-file rules as advisory until a repository opts in. */
+  forPrCreation?: boolean;
   /** Repo-relative changed paths, deletions included. */
   changedFiles: string[];
   /** Unified diff of the change, for the secret scan. */
@@ -511,13 +513,17 @@ async function principleSizeFindings(repoRoot: string, caps: LatteGatesConfig['p
 export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<ShiftLeftReport> {
   const changed = [...new Set(opts.changedFiles.map(normalize))];
   const diffText = opts.diffText ?? '';
-  const { config, errors } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
+  const { config, errors, source } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
   const code = checkCodeInvariants(opts.files ?? await readSourceFiles(opts.repoRoot, changed), config);
+
+  const codeViolations = opts.forPrCreation && source === 'default'
+    ? code.violations.map((f): GateFinding => ({ ...f, severity: 'warning' }))
+    : code.violations;
 
   const found: GateFinding[] = [
     ...errors.map((message): GateFinding => ({ rule: 'gates_config_invalid', severity: 'error', file: LATTE_GATES_FILE, message })),
     ...await principleSizeFindings(opts.repoRoot, config.principles),
-    ...code.violations,
+    ...codeViolations,
     ...code.warnings,
   ];
 

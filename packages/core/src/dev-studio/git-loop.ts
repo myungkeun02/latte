@@ -376,6 +376,7 @@ export async function evaluateWorkspacePrGates(
   const report = await runShiftLeftGates({
     repoRoot: repoPath,
     gates: loadedGates,
+    forPrCreation: true,
     changedFiles: diff.changedFiles,
     diffText: diff.diffText,
     ...(opts.prePr ? { prePr: opts.prePr } : {}),

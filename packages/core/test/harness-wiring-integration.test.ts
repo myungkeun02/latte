@@ -572,6 +572,26 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
     expect(gh).not.toHaveBeenCalled();
   }, 20_000);
 
+  it('warns about untouched masking code without blocking an unconfigured repository', async () => {
+    const repo = initRepo();
+    const file = path.join(repo, 'format.ts');
+    const legacy = 'export const preview = (s: string) => maskPii(s.slice(0, 80));\n';
+    writeFileSync(file, legacy);
+    git(repo, 'add', 'format.ts');
+    git(repo, 'commit', '-m', 'Add preview');
+    git(repo, 'checkout', '-b', 'feat/format');
+    writeFileSync(file, legacy + 'export const width = 80;\n');
+    git(repo, 'commit', '-am', 'Export width');
+
+    const gh = vi.fn(async () => 'https://github.com/example/demo/pull/44\n');
+    const pr = await createWorkspacePr(repo, { title: 'Export width', base: 'main' }, { gh });
+    expect(gh).toHaveBeenCalledOnce();
+    expect(pr.gates).toMatchObject({
+      configSource: 'default', passed: true, blockingViolations: [],
+      advisoryWarnings: [expect.objectContaining({ rule: 'slice_before_mask', severity: 'warning', file: 'format.ts', line: 1 })],
+    });
+  });
+
   it('blocks PR creation fail-closed on secret leakage without exposing the raw token', async () => {
     const repo = initRepo();
     git(repo, 'checkout', '-b', 'feat/leak');
