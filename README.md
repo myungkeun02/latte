@@ -31,7 +31,7 @@ AI coding workflows today shatter across half a dozen terminals, separate vendor
 
 | | What Latte Does Out of the Box |
 |---|---|
-| 🤖 **Built-In Multi-Model Harness** | On by default for root sessions. Splits multi-file work into parallel **git worktree subsessions** using the best **live-detected models** installed on your Mac (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Gemini`) and adds **blind cross-vendor review** (`Anthropic` ↔ `OpenAI` ↔ `Google` / `DeepSeek`), capped at 2 rounds before it asks you. |
+| 🤖 **Built-In Multi-Model Harness** | On by default for root sessions. Splits multi-file work into parallel **git worktree subsessions** using the **AI CLIs installed on your Mac** (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Gemini`) and adds **blind cross-vendor review** (`Anthropic` ↔ `OpenAI` ↔ `Google` / `DeepSeek`), capped at 2 rounds before it asks you. |
 | 📐 **Repo Judgment in `.latte/`** | `latte init` scaffolds three short principle docs and a gate config. Spec writers and reviewers get the same principles in their prompt, under a hard 8 KB cap. |
 | ⚡ **Latte Control Tower** | A dedicated engineering chief-of-staff that monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
 | 🧪 **Autonomous Browser & iOS Simulator QA** | Built-in right-side **Live iOS Simulator** (`xcrun simctl`) and **Browser Preview + Design Mode** (`aside` CLI / Chromium QA) let agents boot simulators, capture screenshots, test live DOM/UI, and verify visually before declaring done. |
@@ -43,7 +43,7 @@ AI coding workflows today shatter across half a dozen terminals, separate vendor
 
 ## 🧠 Built-In Multi-Model Cross-Review Harness
 
-**Latte** ships its orchestration and review rules in the runtime ([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts)) and turns them **on by default** for root sessions. One click in the composer turns them off per session.
+**Latte** ships its orchestration and review rules in the runtime ([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts)) and turns them **on by default** for root sessions that run a coordinator-capable model. The coordinator plans the work and adds the review tasks; the runtime then picks a different vendor for each review, hides the author and counts the rounds. One click in the composer turns this off per session.
 
 ```mermaid
 flowchart TB
@@ -53,7 +53,7 @@ flowchart TB
     Docs[".latte/ principle docs<br/>latte init, 8 KB total cap"] -.-> Spec
     Docs -.-> Review
 
-    subgraph Runtime["Orchestration runtime (automatic)"]
+    subgraph Runtime["orchestrate_plan run"]
         Spec["formalize (optional)<br/>read-only spec"] --> Impl["implement<br/>own git worktree"]
         Spec --> Perf["perf<br/>ABBA benchmark"]
         Impl --> Review["review: blind, cross-vendor<br/>SPEC_VERDICT + QUALITY_VERDICT"]
@@ -76,7 +76,7 @@ flowchart TB
     Synth -.-> Evidence
 ```
 
-> Solid parts inside *Orchestration runtime* run for you. The *core API* modules are shipped, exported and tested, but the daemon does not call them yet: you wire them into your own scripts or CI. `.latte/`, `latte init`, the new roles and blind review landed on `main` after `v0.2.0`, so [build from source](#option-b-build-from-source) to use them today.
+> The *orchestrate_plan run* works out of the box. The *core API* functions are shipped, exported and tested, but the daemon does not call them yet: you wire them into your own scripts or CI. `.latte/`, `latte init`, the new roles and blind review landed on `main` after `v0.2.0`, so [build from source](#option-b-build-from-source) to use them today.
 
 ### Repo judgment: `.latte/` and `latte init`
 
@@ -89,7 +89,7 @@ flowchart TB
 | [`.latte/empirical-research.md`](./.latte/empirical-research.md) | How to verify claims, bugs and performance (up to 2 KB) |
 | [`.latte/gates.json`](./.latte/gates.json) | Machine-checked rules for the Shift-Left gates |
 
-The three docs are added to every `formalize` and `review` task prompt. The loader caps them at 8 KB in total, refuses symlinks and paths outside the repo, and masks secrets before it clips. `latte init` keeps existing files unless you pass `--force`.
+The three docs are added to the prompt of each `formalize` and `review` task in an `orchestrate_plan` run. The loader caps them at 8 KB in total, refuses symlinks and paths outside the repo, and masks secrets before it clips. `latte init` keeps existing files unless you pass `--force`.
 
 ### Worker roles
 
@@ -98,16 +98,16 @@ Each `orchestrate_plan` task has one role:
 | Role | Contract |
 |---|---|
 | `formalize` | Read-only brief: turns a request into a spec, numbered acceptance criteria, non-goals and a test contract. |
-| `implement` | The default. Makes the change in its own git worktree and reports what it verified. |
+| `implement` | The default. Makes the change, by default in its own git worktree, and reports what it verified. |
 | `perf` | Measures first, compares versions interleaved in ABBA order, and reverts when there is no measurable gain. A plan is rejected if no reviewer from another vendor depends on the `perf` task. |
 | `review` | Judges two independent axes: `SPEC_VERDICT` (does it meet the brief?) and `QUALITY_VERDICT` (bugs, security, tests). Failing either one blocks. |
 
 ### Blind cross-vendor review
 
-- **Different vendor**: if a review task would run on the implementer's model family, Latte moves it to another installed family. With only one vendor installed, the coordinator is told to get an independent check or verify the work itself.
-- **Blind by default** (`blindReview: true`): model and vendor names, session IDs, worktree paths and co-author trailers are stripped from the implementer's report, titles and slugs, and a branch name that names a model is withheld. In the task brief, only authorship is removed, so requirements that mention a model stay readable. PR links stay, so this is not a guarantee against a reviewer who looks up the author.
-- **Proven findings only**: the reviewer contract accepts a blocking finding only with a `repro:`. Everything else is a non-blocking nit.
-- **2-round cap** (`maxReviewRounds`, 1–10): rounds are counted per feature or PR, and a `PASS` resets the count. When the cap is reached without a `PASS`, further reviews are blocked and the coordinator is told to bring you the decision.
+- **Different vendor**: if a review task would run on the implementer's model family, Latte moves it to another available family. With only one vendor available, the coordinator is told to get an independent check or verify the work itself.
+- **Blind by default** (`blindReview: true`): model and vendor names, session IDs, worktree paths and co-author trailers are stripped from the implementer's report. Titles and slugs lose their model names, and a branch name that contains one is withheld. The task brief keeps requirements that mention a model and loses only what identifies the author. File names and PR links stay, so this does not stop a reviewer who looks up the author.
+- **Proven findings only**: reviewers are instructed to block only with a `repro:` and to list everything else as a non-blocking nit. This is a prompt contract: the runtime acts on the verdict and does not check the repro itself.
+- **2-round cap** (`maxReviewRounds`, 1–10): within a coordinator session, rounds are counted per feature or PR, and a `PASS` resets the count. When the cap is reached without a `PASS`, further reviews are blocked and the coordinator is told to bring you the decision.
 
 ### Core API: gates, merge queue and evals
 
@@ -116,17 +116,17 @@ These modules are exported from [`@ax-devstudio/core`](./packages/core/src/index
 | Module | What it does |
 |---|---|
 | [`worker-result.ts`](./packages/core/src/dev-studio/worker-result.ts) | Compares claimed `EVIDENCE:` commands with the tool calls that really finished: `verified`, `stale` (files were edited after the check) or `claimed` (nothing backs it). `assessCompletionPatch` flags an `empty_patch`: "done" with no edits and no diff. |
-| [`pre-pr-gates.ts`](./packages/core/src/dev-studio/pre-pr-gates.ts) | Blocks on secrets in added lines, failed CI, a missing cross-vendor review and, when required, missing before/after UI evidence. Flags protected paths for approval. |
+| [`pre-pr-gates.ts`](./packages/core/src/dev-studio/pre-pr-gates.ts) | Blocks on secrets in added lines, failed CI, a missing cross-vendor review and, when required, missing before/after UI evidence (or hands that one to you for approval). Flags protected paths for approval. |
 | [`shift-left-gates.ts`](./packages/core/src/dev-studio/shift-left-gates.ts) | Runs the `.latte/gates.json` rules before a PR exists. For reproduce-first bug fixes, `verifyBugfixBaselineFailure` returns `ok` only if the test passes on `HEAD` and fails on the base. It fails closed on timeouts, errors and missing files. |
 | [`lander.ts`](./packages/core/src/dev-studio/lander.ts) | `LanderQueue` is a single-writer merge queue (per repository, within one process). It takes only PRs whose review passed at the exact head SHA, squashes up to 3 onto a throwaway worktree with local hooks off for its own merge commits, runs your `verify`, and bisects a failing batch with `O(log N)` split depth. It lands PRs only through your `mergePr` squash callback and never pushes to `main`. |
-| [`fanout.ts`](./packages/core/src/dev-studio/fanout.ts) | `FanoutDesk.blindCompare` shuffles and relabels fan-out results as `Variant A`, `Variant B`, and so on. Inside code lines it redacts only specific model IDs, so ordinary identifiers such as `cursor` survive. The reveal map is returned separately. |
+| [`fanout.ts`](./packages/core/src/dev-studio/fanout.ts) | `FanoutDesk.blindCompare` shuffles and relabels fan-out results as `Variant A`, `Variant B`, and so on. Inside code lines it redacts only specific model IDs and the variants' own session, branch and path names, so ordinary identifiers such as `cursor` survive. The reveal map is returned separately. |
 | [`skill-eval.ts`](./packages/core/src/dev-studio/skill-eval.ts) | Runs the same cases with and without a prompt rule, then recommends `keep`, `cut` (no lift, only extra prompt bytes) or `investigate`. |
 
 ### Also built in
 
-- **Dynamic team recommendation**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts) reads the models your installed CLIs actually offer and assigns them across vendors.
+- **Dynamic team recommendation**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts) asks installed CLIs for their models where they support it, falls back to a curated list, and assigns models across vendors.
 - **3-strike circuit breaker & auto-wake**: a failing worker is tried up to 3 times, rate-limit waits don't count, and Latte wakes the main session once with one report when all tasks settle.
-- **`ax` MCP server**: agents get the same stdio tools across Claude, Codex, and ACP CLIs:
+- **`ax` MCP server**: agents in normal (not plan or read-only) sessions get the same stdio tools across Claude, Codex, and ACP CLIs:
   - Orchestration: `orchestrate_plan`, `worker_status`, `worker_read`, `worker_send`, `propose_subsession`, `consult_agent`, `cleanup_children`, `wait_for_ci`
   - Visual & interactive QA: `browser_show`, `browser_qa` (`aside` / Chromium), `sim_status`, `sim_boot`, `sim_launch`, `sim_screenshot`, `sim_open_url`
   - Media: `generate_image`
@@ -180,8 +180,8 @@ flowchart TB
 
 | Path | Package | Responsibility |
 |---|---|---|
-| [`packages/core`](./packages/core) | `@ax-devstudio/core` | Zero-DB DevStudio engine: live model catalog, cross-review harness (`harness.ts`, `orchestration.ts`, `blind-review.ts`, `worker-result.ts`), `.latte/` loader and scaffolder (`latte-principles.ts`, `latte-init.ts`), gates (`pre-pr-gates.ts`, `shift-left-gates.ts`), merge queue (`lander.ts`), `skill-eval.ts`, keep-alive `AgentPool`, Auto-Mode safety policy, `CollabRunner`, `FanoutDesk`, `simulator.ts` (`simctl`), `browser-qa.ts` (`aside`/Chromium), `DevHub`, and stdio `ax` MCP server. |
-| [`packages/latte`](./packages/latte) | `@ax-devstudio/latte` | Zero-Postgres Dev-Only Control Tower (`node:sqlite`, Act-First planner, 18 built-in tools, proactive briefings, inline `LatteAsk` HTTP/SSE). |
+| [`packages/core`](./packages/core) | `@ax-devstudio/core` | DevStudio engine with no external database: live model catalog, cross-review harness (`harness.ts`, `orchestration.ts`, `blind-review.ts`, `worker-result.ts`), `.latte/` loader and scaffolder (`latte-principles.ts`, `latte-init.ts`), gates (`pre-pr-gates.ts`, `shift-left-gates.ts`), merge queue (`lander.ts`), `skill-eval.ts`, keep-alive `AgentPool`, Auto-Mode safety policy, `CollabRunner`, `FanoutDesk`, `simulator.ts` (`simctl`), `browser-qa.ts` (`aside`/Chromium), `DevHub`, and stdio `ax` MCP server. |
+| [`packages/latte`](./packages/latte) | `@ax-devstudio/latte` | Zero-Postgres Dev-Only Control Tower (`node:sqlite`, Act-First planner, 18 built-in tools, proactive briefings, inline `LatteAsk`, HTTP/SSE API). |
 | [`packages/daemon`](./packages/daemon) | `@ax-devstudio/daemon` | Standalone HTTP/SSE/PTY daemon, QR pairing, Relay tunnel client, Push/Live Activity monitor, safe CLI updater, and the CLI, installed under two names for the same binary: `latte` and `ax-devstudio`. |
 | [`services/relay-push`](./services/relay-push) | `@ax-devstudio/relay-push` | Privacy-by-design Cloud Relay (per-machine subdomain isolation, zero-buffered SSE, lockout guard) + APNs HTTP/2 Push server (`Dockerfile`, `docker-compose.yml`, `Caddyfile.example`, `fly.toml.example`). |
 | [`.latte`](./.latte) | n/a | This repository's own principle docs and gate config, in the format `latte init` writes. |
@@ -193,7 +193,7 @@ flowchart TB
 
 | | **Latte** | **[Orca](https://github.com/stablyai/orca)** |
 |---|---|---|
-| **App Stack** | **100% native SwiftUI** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, Widgets) | Electron desktop app for macOS, Windows and Linux, plus iOS and Android apps |
+| **App Stack** | **Native SwiftUI, no Electron** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, Widgets) | Electron desktop app for macOS, Windows and Linux, plus iOS and Android apps |
 | **Default Workflow** | **Auto-orchestration on by default**: give one task, and it is split across model families in git worktrees | One agent splits the work and starts worker agents in their own workspaces |
 | **Repo Judgment** | **`.latte/` + `latte init`**: three principle docs shared by spec writers and reviewers, 8 KB cap | Bots keep `SOUL.md` and `MEMORY.md` in plain Markdown |
 | **Review** | **Blind cross-vendor review**, two verdict axes, repro required to block, 2-round cap, then you decide | Annotate diff lines and send feedback back to an agent |
@@ -238,7 +238,8 @@ pnpm test
 ### 2. Build & Install the Native macOS App
 
 ```bash
-# Builds Release Latte.app with bundled local daemon launcher and installs to /Applications
+# Builds Release Latte.app and installs it to /Applications.
+# Keep the checkout: this build's daemon launcher runs packages/daemon/dist from it.
 apple/scripts/mac-install.sh
 open /Applications/Latte.app
 ```
@@ -247,19 +248,20 @@ On first launch, **Latte** automatically starts the bundled local daemon, connec
 
 ### 3. Pair Your iPhone / iPad (Optional)
 
-- **Same Wi-Fi / LAN**: Click the QR icon (`⇧⌘P`) in the sidebar footer and scan from the iOS app.
-- **Anywhere via Self-Hosted Cloud Relay**: See [`services/relay-push/README.md`](./services/relay-push/README.md) for 1-command Docker Compose + Caddy / Fly.io deployment:
+The daemon listens on `127.0.0.1` only, so a phone needs one of these two connections. Pick one in Settings, then click the QR icon (`⇧⌘P`) in the sidebar footer and scan it from the iOS app.
+
+- **Tailscale**: Expose the daemon to your tailnet with `tailscale serve --bg http://127.0.0.1:47620`.
+- **Self-hosted Cloud Relay**: Deploy the relay with Docker Compose + Caddy or Fly.io as described in [`services/relay-push/README.md`](./services/relay-push/README.md), then connect your Mac:
 
 ```bash
-# 1. Start or deploy the relay
-pnpm --filter @ax-devstudio/relay-push dev
-
-# 2. Register your Mac (stores credentials in ~/.ax-devstudio/relay.json with mode 0600)
+# 1. Register your Mac (stores credentials in ~/.ax-devstudio/relay.json with mode 0600)
 node packages/daemon/dist/cli.js relay register --relay https://relay.example.com --token "$AX_RELAY_REG_TOKEN"
 
-# 3. Serve connected to the relay
+# 2. Serve connected to the relay
 node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 ```
+
+To work on the relay itself, `pnpm dev:relay` runs it locally on port `8787`.
 
 ---
 
@@ -282,18 +284,18 @@ latte doctor                     # options: --json, --no-scan
 # Start the local daemon (HTTP + SSE + Dev-Latte + PTY + Simulator/Browser QA)
 latte serve                      # options: --port, --host, --relay <url>
 
-# Generate a 6-digit QR pairing code for iPhone / iPad / Mac
-latte pair
+# Generate a QR code and 6-digit code to pair an iPhone / iPad / Mac through your relay
+latte pair --relay https://relay.example.com
 
-# Check installed vs. latest versions of claude, codex, opencode, gemini, agy, aside
+# Check installed vs. latest versions of claude, codex, opencode, gemini, aside (agy: installed only)
 latte cli status
 
-# Safely update one CLI, or all outdated CLIs, and refresh the model catalog
+# Safely update one CLI, or every outdated CLI that supports it, and refresh the model catalog
 latte cli update codex
 latte cli update all
 ```
 
-`latte relay register` connects this machine to a Cloud Relay, and `latte devnode serve` runs a headless remote node. Add `--help` to any command for all options.
+`latte relay register` registers this machine with a Cloud Relay, and `latte devnode serve` runs a headless remote node. Add `--help` to any command for all options.
 
 The macOS app bundles the same CLI at `/Applications/Latte.app/Contents/Resources/bin/ax-devstudio`. The `v0.2.0` build predates `init`, so use a source checkout for that command.
 
