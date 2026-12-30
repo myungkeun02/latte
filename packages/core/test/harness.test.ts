@@ -202,8 +202,8 @@ describe('Default Multi-Model Auto-Orchestration Harness', () => {
       models: ['claude:opus'],
       parentId: root.id,
     });
-    await waitIdle(runner, child.id);
-    await waitIdle(runner, root.id);
+    // Child status becomes idle before its report wakes the parent. Drain both before indexing project prompts.
+    await runner.idle();
     expect(child.parentId).toBe(root.id);
     expect(seenPrompts[beforeChildIdx]).toContain('Implement worker task');
     expect(seenPrompts[beforeChildIdx]).not.toContain('## 기본 멀티모델 자동 오케스트레이션 지침');
