@@ -18,6 +18,6 @@
     "waivers": []
   },
   "verify": {
-    "commands": ["pnpm typecheck", "pnpm build", "pnpm test"]
+    "commands": ["pnpm build", "pnpm typecheck", "pnpm test"]
   }
 }

@@ -32,11 +32,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck workspace
-        run: pnpm typecheck
-
+      # Build first: packages resolve @ax-devstudio/core types from its dist/.
       - name: Build workspace
         run: pnpm build
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
 
       - name: Run tests
         run: pnpm test
