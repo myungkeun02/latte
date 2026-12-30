@@ -18,8 +18,10 @@ import { hasAside } from './tools-rule.js';
 import { FanoutDesk, type FanoutHunkPatch } from './fanout.js';
 import {
   buildFixChecksPrompt, buildHookFailureFixPrompt, commitWorkspace, createWorkspacePr, draftCommitOrPr,
-  pushWorkspace, readGitBranchStatus, type GitRunner,
+  pushWorkspace, readGitBranchStatus, type CreatePrGateStatus, type GitRunner,
 } from './git-loop.js';
+import { modelFamily, type ModelFamily } from './external-hooks.js';
+import type { PrePrGateRequest, PrePrSensitivity } from './pre-pr-gates.js';
 import { buildIssueSeedPrompt, issueBranchName, IssueCache } from './issues.js';
 import { PreviewService, proxyWeb, type ProxyRequest, type ProxyResponse } from './preview.js';
 import { isPrClosedFor, PrCache, prLink, type GhRunner } from './prs.js';
@@ -1053,15 +1055,47 @@ export class LocalDevService implements DevBackend {
       }
       case 'gitCreatePr': {
         const busyMsg = '에이전트가 작업 중이에요. 턴이 끝난 뒤 PR을 만들어 주세요.';
-        const { sessionId, repoPath } = await this.loadAllowedSession(b, busyMsg);
-        const pr = await this.withSessionGitLock(sessionId, repoPath, busyMsg, () => createWorkspacePr(repoPath, {
-          title: str(b.title), ...(typeof b.body === 'string' ? { body: b.body } : {}), ...(str(b.base) ? { base: str(b.base) } : {}), draft: b.draft === true,
-        }, { ...(this.o.git ? { git: this.o.git } : {}), ...(this.o.gh ? { gh: this.o.gh } : {}) }));
+        const { sessionId, loaded, repoPath } = await this.loadAllowedSession(b, busyMsg);
+        const sessionModel = loaded.overlay?.model || loaded.summary.model;
+        const prePr = parsePrePrInput(b.prePr, modelFamily(sessionModel));
+        const strict = b.strict === true;
+        const skipGates = b.skipGates === true;
+        let pr;
+        try {
+          pr = await this.withSessionGitLock(sessionId, repoPath, busyMsg, () => createWorkspacePr(repoPath, {
+            title: str(b.title),
+            ...(typeof b.body === 'string' ? { body: b.body } : {}),
+            ...(str(b.base) ? { base: str(b.base) } : {}),
+            draft: b.draft === true,
+            ...(strict ? { strict: true } : {}),
+            ...(skipGates ? { skipGates: true } : {}),
+            ...(prePr ? { prePr } : {}),
+          }, { ...(this.o.git ? { git: this.o.git } : {}), ...(this.o.gh ? { gh: this.o.gh } : {}) }));
+        } catch (e) {
+          const blockedGates = (e as { gates?: CreatePrGateStatus })?.gates;
+          if (blockedGates) {
+            await Promise.resolve(audit('devstudio.git_create_pr_blocked', sessionId, {
+              blockingCount: blockedGates.blockingViolations.length,
+              warningCount: blockedGates.advisoryWarnings.length,
+              requiresOwnerApproval: blockedGates.requiresOwnerApproval,
+              rules: blockedGates.blockingViolations.map((v) => v.rule).slice(0, 8),
+            })).catch(() => undefined);
+          }
+          throw e;
+        }
         this.prCache.invalidate(repoPath);
         const parentRepo = parentRepoOfWorktree(repoPath);
         if (parentRepo) this.prCache.invalidate(parentRepo);
-        await audit('devstudio.git_create_pr', sessionId, { prNumber: pr.number, url: pr.url, draft: pr.isDraft });
-        return { pr };
+        await audit('devstudio.git_create_pr', sessionId, {
+          prNumber: pr.number, url: pr.url, draft: pr.isDraft,
+          ...(pr.gates ? {
+            gatePassed: pr.gates.passed,
+            gateBypassed: pr.gates.bypassed,
+            warningCount: pr.gates.advisoryWarnings.length,
+            requiresOwnerApproval: pr.gates.requiresOwnerApproval,
+          } : {}),
+        });
+        return { pr, ...(pr.gates ? { gates: pr.gates } : {}) };
       }
       case 'gitFixChecks': {
         const { sessionId, loaded, repoPath } = await this.loadAllowedSession(b);
@@ -1164,6 +1198,41 @@ export class LocalDevService implements DevBackend {
   async sshKeysList(): Promise<{ keys: ManagedSshKey[] }> { return { keys: await this.sshKeys.list() }; }
   sshKeysAdd(opts: { publicKey: string; comment?: string }): Promise<SshKeyAddResult> { return this.sshKeys.add(opts); }
   sshKeysRemove(opts: { fingerprint: string }): Promise<SshKeyRemoveResult> { return this.sshKeys.remove(opts); }
+}
+
+const MODEL_FAMILIES = new Set<ModelFamily>(['anthropic', 'openai', 'google', 'deepseek', 'moonshot', 'opencode', 'xai', 'alibaba']);
+const PRE_PR_SENSITIVITIES = new Set<PrePrSensitivity>(['sensitive', 'masked', 'public']);
+
+function parsePrePrInput(
+  raw: unknown,
+  fallbackMakerFamily: ModelFamily,
+): Omit<PrePrGateRequest, 'changedFiles' | 'diffText'> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const isFamily = (v: unknown): v is ModelFamily => typeof v === 'string' && MODEL_FAMILIES.has(v as ModelFamily);
+  const makerFamily: ModelFamily = isFamily(r.makerFamily) ? r.makerFamily : fallbackMakerFamily;
+  const reviewerFamilies: ModelFamily[] = Array.isArray(r.reviewerFamilies) ? r.reviewerFamilies.filter(isFamily) : [];
+  const restrictedFamilies: ModelFamily[] | undefined = Array.isArray(r.restrictedFamilies)
+    ? r.restrictedFamilies.filter(isFamily)
+    : undefined;
+  const extraProtectedPaths: string[] | undefined = Array.isArray(r.extraProtectedPaths)
+    ? r.extraProtectedPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : undefined;
+  const sensitivity: PrePrSensitivity = typeof r.sensitivity === 'string' && PRE_PR_SENSITIVITIES.has(r.sensitivity as PrePrSensitivity)
+    ? (r.sensitivity as PrePrSensitivity)
+    : 'public';
+  return {
+    ciPassed: r.ciPassed === true,
+    makerFamily,
+    reviewerFamilies,
+    sensitivity,
+    ...(restrictedFamilies ? { restrictedFamilies } : {}),
+    ...(extraProtectedPaths ? { extraProtectedPaths } : {}),
+    ...(typeof r.requireVisualEvidence === 'boolean' ? { requireVisualEvidence: r.requireVisualEvidence } : {}),
+    ...(typeof r.allowOwnerVisualReview === 'boolean' ? { allowOwnerVisualReview: r.allowOwnerVisualReview } : {}),
+    ...(typeof r.hasVisualBeforeAfter === 'boolean' ? { hasVisualBeforeAfter: r.hasVisualBeforeAfter } : {}),
+    ...(typeof r.isUiChange === 'boolean' ? { isUiChange: r.isUiChange } : {}),
+  };
 }
 
 export function outcomeOf(loaded: { turns?: readonly DevTurn[]; externalId?: string; overlay: { turns: DevTurn[]; collab?: { status: CollabStatus; updatedAt: string } } | null }): DevSessionSummary['lastTurnStatus'] {

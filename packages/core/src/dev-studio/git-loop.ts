@@ -6,6 +6,8 @@ import { maskSecrets } from './instructions.js';
 import { invalidateRepoDiffCache, registerRepoDiffCache, SettledDiffCache } from './internal/diff-cache.js';
 import { defaultGitQueue, nonInteractiveGitEnv, readOnlyGitEnv, waitForIndexLockRelease, type GitLane, type GitPriority } from './internal/git-exec.js';
 import { defaultGhRunner, type GhRunner } from './prs.js';
+import type { PrePrGateRequest, PrePrGateResult, SecretFinding } from './pre-pr-gates.js';
+import { loadLatteGatesConfig, runShiftLeftGates, type GateFinding, type WaivedFinding } from './shift-left-gates.js';
 import type { DevGitStatus, DevIssueRef, DevPR } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -294,10 +296,121 @@ export async function pushWorkspace(
   return { pushed: true, branch, output };
 }
 
-export interface CreatePrResult { number: number; url: string; title: string; isDraft: boolean; branch: string; base: string }
+export interface CreatePrGateStatus {
+  evaluated: boolean;
+  bypassed: boolean;
+  strict: boolean;
+  configSource: 'file' | 'default';
+  passed: boolean;
+  blockingViolations: GateFinding[];
+  advisoryWarnings: GateFinding[];
+  waived: WaivedFinding[];
+  protectedPaths: string[];
+  secretFindings: SecretFinding[];
+  requiresOwnerApproval: boolean;
+  isUiChange: boolean;
+  prePr?: PrePrGateResult;
+  summary: string;
+}
+
+export interface CreatePrOptions {
+  title: string;
+  body?: string;
+  base?: string;
+  draft?: boolean;
+  /** When true, advisory warnings also fail closed before PR creation (default false). */
+  strict?: boolean;
+  /** Explicitly bypass pre-PR / shift-left gate evaluation (backwards compatibility / emergency override). */
+  skipGates?: boolean;
+  /** Optional pre-PR governance inputs (CI pass, maker/reviewer families, sensitivity, visual evidence). */
+  prePr?: Omit<PrePrGateRequest, 'changedFiles' | 'diffText'>;
+}
+
+export interface CreatePrResult {
+  number: number;
+  url: string;
+  title: string;
+  isDraft: boolean;
+  branch: string;
+  base: string;
+  gates?: CreatePrGateStatus;
+}
+
+async function collectPrDiff(
+  repoPath: string,
+  base: string,
+  git: GitRunner,
+): Promise<{ changedFiles: string[]; diffText: string; baseRef?: string }> {
+  let baseRef: string | undefined;
+  for (const cand of [`origin/${base}`, base]) {
+    const verify = await git(['rev-parse', '--verify', '--quiet', `${cand}^{commit}`], repoPath, 4000);
+    if (verify.code === 0) { baseRef = cand; break; }
+  }
+  if (!baseRef) return { changedFiles: [], diffText: '' };
+  const range = `${baseRef}...HEAD`;
+  const common = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color'];
+  const [filesRes, patchRes] = await Promise.all([
+    git([...common, '--name-only', '-z', range], repoPath, 15_000),
+    git([...common, '--unified=0', range], repoPath, 20_000),
+  ]);
+  const changedFiles = filesRes.code === 0 ? filesRes.stdout.split('\0').filter(Boolean) : [];
+  const diffText = patchRes.code === 0 ? patchRes.stdout : '';
+  return { changedFiles, diffText, baseRef };
+}
+
+/** Evaluates Shift-Left and optional Pre-PR gates against the branch diff (`base...HEAD`) before PR creation. */
+export async function evaluateWorkspacePrGates(
+  repoPath: string,
+  opts: { base?: string; strict?: boolean; prePr?: Omit<PrePrGateRequest, 'changedFiles' | 'diffText'> } = {},
+  deps: { git?: GitRunner } = {},
+): Promise<CreatePrGateStatus> {
+  const git = deps.git ?? defaultGitRunner;
+  const base = opts.base?.trim() || (await detectDefaultBase(repoPath, git));
+  const strict = opts.strict === true;
+  const [loadedGates, diff] = await Promise.all([
+    loadLatteGatesConfig(repoPath),
+    collectPrDiff(repoPath, base, git),
+  ]);
+  const report = await runShiftLeftGates({
+    repoRoot: repoPath,
+    gates: loadedGates,
+    changedFiles: diff.changedFiles,
+    diffText: diff.diffText,
+    ...(opts.prePr ? { prePr: opts.prePr } : {}),
+  });
+  const blockingViolations = strict ? [...report.violations, ...report.warnings] : [...report.violations];
+  const advisoryWarnings = strict ? [] : [...report.warnings];
+  const passed = blockingViolations.length === 0;
+  const requiresOwnerApproval = Boolean(report.prePr?.requiresOwnerApproval || report.protectedPaths.length > 0);
+  const summary = `PR 게이트 ${passed ? '통과' : '차단'}${strict ? ' (strict)' : ''}: 차단 ${blockingViolations.length}건 · 경고 ${advisoryWarnings.length}건 · 예외 ${report.waived.length}건${requiresOwnerApproval ? ' · 오너 승인 필요' : ''}`;
+  return {
+    evaluated: true,
+    bypassed: false,
+    strict,
+    configSource: loadedGates.source,
+    passed,
+    blockingViolations,
+    advisoryWarnings,
+    waived: report.waived,
+    protectedPaths: report.protectedPaths,
+    secretFindings: report.secretFindings,
+    requiresOwnerApproval,
+    isUiChange: report.isUiChange,
+    ...(report.prePr ? { prePr: report.prePr } : {}),
+    summary,
+  };
+}
+
+function formatGateBlockMessage(gates: CreatePrGateStatus): string {
+  const details = gates.blockingViolations
+    .slice(0, 4)
+    .map((v) => `${v.rule}${v.file ? `(${v.file}${v.line ? `:${v.line}` : ''})` : ''}: ${v.message}`)
+    .join('; ');
+  return maskSecrets(`PR 생성 전 게이트를 통과하지 못했어요 (${gates.blockingViolations.length}건): ${details || gates.summary}`).slice(0, 400);
+}
 
 export async function createWorkspacePr(
-  repoPath: string, opts: { title: string; body?: string; base?: string; draft?: boolean }, deps: { git?: GitRunner; gh?: GhRunner } = {},
+  repoPath: string, opts: CreatePrOptions, deps: { git?: GitRunner; gh?: GhRunner } = {},
 ): Promise<CreatePrResult> {
   const [git, gh] = [deps.git ?? defaultGitRunner, deps.gh ?? defaultGhRunner];
   const title = opts.title.trim();
@@ -310,6 +423,34 @@ export async function createWorkspacePr(
   if (!validBranch(base)) throw appErr(400, 'invalid_base', '대상 브랜치 이름을 확인해 주세요.');
   if (status.branch === base) throw appErr(400, 'same_branch', `현재 브랜치(${status.branch})와 대상 브랜치(${base})가 같아요.`);
 
+  let gates: CreatePrGateStatus;
+  if (opts.skipGates === true) {
+    gates = {
+      evaluated: false,
+      bypassed: true,
+      strict: opts.strict === true,
+      configSource: 'default',
+      passed: true,
+      blockingViolations: [],
+      advisoryWarnings: [],
+      waived: [],
+      protectedPaths: [],
+      secretFindings: [],
+      requiresOwnerApproval: false,
+      isUiChange: false,
+      summary: 'PR 게이트 검사를 건너뛰었어요(skipGates).',
+    };
+  } else {
+    gates = await evaluateWorkspacePrGates(
+      repoPath,
+      { base, strict: opts.strict === true, ...(opts.prePr ? { prePr: opts.prePr } : {}) },
+      { git },
+    );
+    if (!gates.passed) {
+      throw Object.assign(appErr(400, 'pre_pr_gate_blocked', formatGateBlockMessage(gates)), { gates });
+    }
+  }
+
   const body = (opts.body ?? '').trim();
   const args = ['pr', 'create', `--title=${title}`, `--body=${body || `${title}\n`}`, `--base=${base}`, ...(opts.draft ? ['--draft'] : [])];
   let stdout: string;
@@ -318,7 +459,7 @@ export async function createWorkspacePr(
     throw appErr(409, 'pr_create_failed', `PR을 만들지 못했어요: ${raw.slice(0, 240)}`);
   }
   const urlMatch = /https?:\/\/[^\s]+\/pull\/(\d+)/.exec(stdout);
-  return { number: urlMatch ? Number(urlMatch[1]) : 0, url: urlMatch?.[0] ?? stdout.trim().split('\n').at(-1)?.trim() ?? '', title, isDraft: opts.draft === true, branch: status.branch, base };
+  return { number: urlMatch ? Number(urlMatch[1]) : 0, url: urlMatch?.[0] ?? stdout.trim().split('\n').at(-1)?.trim() ?? '', title, isDraft: opts.draft === true, branch: status.branch, base, gates };
 }
 
 const fenceTag = (raw: string, tag: string, maxChars: number): string =>
