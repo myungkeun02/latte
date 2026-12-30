@@ -428,39 +428,37 @@ export class ChiefEngine {
     if (!stored || stored.state !== 'open') return 'gone';
 
     const card = stored.event;
+    if (Date.parse(card.expiresAt) <= this.nowFn().getTime()) {
+      this.store.closeCard(cardId, 'expired');
+      return 'gone';
+    }
     let state: Exclude<CardState, 'open'> = 'approved';
     let answerLabel = '';
     let reply = '';
-    const prAct = (kind: 'pr.merge' | 'pr.hold') => this.bridge.runAction(kind, { prUrl: card.prUrl, sessionId: card.devSession, workId: card.workId });
-    const permAct = (decision: 'approve' | 'deny') =>
-      this.bridge.runAction('attention.resolve', { attentionId: card.attentionId ?? card.cardId, sessionId: card.devSession, decision });
-
-    if ('decision' in body) {
+    const choice = 'decision' in body ? body.decision : 'option' in body ? body.option : undefined;
+    if (card.cardKind === 'pr_merge' && (choice === 'merge' || choice === 'hold'
+      || ('decision' in body && (choice === 'approve' || choice === 'deny')))) {
+      if (!card.prUrl || !card.devSession) throw new Error('PR decisions require a session and PR URL.');
+      const merge = choice === 'merge' || choice === 'approve';
+      await this.bridge.runAction(merge ? 'pr.merge' : 'pr.hold', { prUrl: card.prUrl, sessionId: card.devSession });
+      state = merge ? 'approved' : 'denied';
+      answerLabel = choice;
+      reply = merge ? `Merged PR (${card.prUrl}).` : `Held PR (${card.prUrl}) — left open for changes.`;
+    } else if (card.cardKind === 'permission' && (choice === 'approve' || choice === 'deny')) {
+      if (!card.attentionId) throw new Error('Permission decisions require an attention ID.');
+      await this.bridge.runAction('attention.resolve', { attentionId: card.attentionId, sessionId: card.devSession, decision: choice });
+      state = choice === 'approve' ? 'approved' : 'denied';
+      answerLabel = choice;
+      reply = choice === 'approve' ? 'Approved permission request.' : 'Denied request.';
+    } else if ('decision' in body) {
+      if (body.decision === 'merge' || body.decision === 'hold') throw new Error('PR decisions require a PR card.');
       answerLabel = body.decision;
-      if (body.decision === 'approve' || body.decision === 'merge') {
-        if (card.cardKind === 'pr_merge' && card.prUrl) { await prAct('pr.merge'); reply = `Merged PR (${card.prUrl}).`; }
-        else if (card.cardKind === 'permission' || card.attentionId) { await permAct('approve'); reply = 'Approved permission request.'; }
-        else reply = 'Approved.';
-      } else if (body.decision === 'deny' || body.decision === 'hold') {
-        state = 'denied';
-        if (card.cardKind === 'pr_merge' && card.prUrl) { await prAct('pr.hold'); reply = `Held PR (${card.prUrl}) — left open for changes.`; }
-        else if (card.cardKind === 'permission' || card.attentionId) { await permAct('deny'); reply = 'Denied request.'; }
-        else reply = 'Denied.';
-      } else {
-        state = 'edit';
-        reply = 'Marked for edits.';
-      }
+      state = body.decision === 'approve' ? 'approved' : body.decision === 'deny' ? 'denied' : 'edit';
+      reply = state === 'approved' ? 'Approved.' : state === 'denied' ? 'Denied.' : 'Marked for edits.';
     } else if ('option' in body) {
       answerLabel = redactSecrets(card.options?.find((o) => o.id === body.option)?.label ?? body.option);
-      if ((body.option === 'merge' || body.option === 'hold') && card.prUrl) {
-        const isMerge = body.option === 'merge';
-        state = isMerge ? 'approved' : 'denied';
-        await prAct(isMerge ? 'pr.merge' : 'pr.hold');
-        reply = `${isMerge ? 'Merged' : 'Held'} PR (${card.prUrl}).`;
-      } else {
-        if (card.devSession) await this.works.steerWork(card.devSession, `Developer chose: ${answerLabel}`);
-        reply = `Selected "${answerLabel}".`;
-      }
+      if (card.devSession) await this.works.steerWork(card.devSession, `Developer chose: ${answerLabel}`);
+      reply = `Selected "${answerLabel}".`;
     } else if ('select' in body) {
       answerLabel = redactSecrets(body.select.values.map(redactSecrets).join(', '));
       if (card.devSession) await this.works.steerWork(card.devSession, `Developer selected: ${answerLabel}`);
@@ -527,7 +525,7 @@ export class ChiefEngine {
     const projects = await this.bridge.listProjects().catch(() => []);
     if (projects.length) {
       parts.push(
-        `\nRegistered Projects:\n${projects.map((p) => `- ${p.id} (${p.name}): ${p.repoPath}${p.roleModels ? ` | models=${JSON.stringify(p.roleModels)}` : ''}${p.testCommand ? ` | test=\`${p.testCommand}\`` : ''}`).join('\n')}`,
+        `\nRegistered Projects:\n${projects.map((p) => `- ${p.id} (${p.name}): ${p.repoPath}${p.roles || p.roleModels ? ` | models=${JSON.stringify(p.roles ?? p.roleModels)}` : ''}${p.testCommand ? ` | test=\`${p.testCommand}\`` : ''}`).join('\n')}`,
       );
     }
 

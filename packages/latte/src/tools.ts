@@ -288,8 +288,8 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
   },
   defineTool(
     'dev.attention.resolve', false,
-    'Resolve (approve/deny) a pending DevStudio attention item by attentionId.',
-    z.object({ attentionId: s1(), decision: z.string().optional().default('approve') }),
+    'Resolve a notification by attentionId. For permission requests only, supply an explicit approve or deny decision.',
+    z.object({ attentionId: s1(), decision: z.enum(['approve', 'deny']).optional() }),
     (a, ctx) => ctx.bridge.runAction('attention.resolve', { attentionId: a.attentionId, decision: a.decision }),
   ),
   defineTool(
@@ -371,9 +371,12 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
       freeText: z.boolean().optional(),
       devSession: sOpt(),
       prUrl: sOpt(),
+      attentionId: sOpt(),
       remember: z.object({ label: s1().max(80), key: s1().max(80).optional(), value: s1().max(300).optional(), scope: z.enum(['global', 'project']).optional(), project: sOpt() }).optional(),
     }),
     async (a, ctx) => {
+      if (a.cardKind === 'permission' && !a.attentionId) throw new Error('Permission cards require an attention ID.');
+      if (a.cardKind === 'pr_merge' && (!a.devSession || !a.prUrl)) throw new Error('PR cards require a session and PR URL.');
       const topic = (a.topic ?? a.question.slice(0, 48)).trim().toLowerCase();
       if (ctx.store.wasAskedRecently(topic, ASK_DUPLICATE_WINDOW_MS, ctx.now())) return { skipped: true, reason: 'duplicate_topic', topic };
       ctx.store.recordAskedTopic(topic, a.question);
@@ -395,7 +398,7 @@ export const DEV_TOOLS: readonly ToolSpec[] = [
           type: 'card', cardId, cardKind: a.cardKind as DecisionCardKind, summary: redactSecrets(a.question),
           effects, effectLabels, expiresAt: new Date(ctx.now().getTime() + 24 * 3_600_000).toISOString(),
           options: normalizedOptions.length ? normalizedOptions : undefined,
-          freeText: a.freeText ?? a.cardKind !== 'permission', devSession: a.devSession, prUrl: a.prUrl, remember: a.remember,
+          freeText: a.freeText ?? a.cardKind !== 'permission', devSession: a.devSession, prUrl: a.prUrl, attentionId: a.attentionId, remember: a.remember,
         }) as CardEvent;
         ctx.emittedCards.push(event);
         return { emitted: 'card', cardId, topic };

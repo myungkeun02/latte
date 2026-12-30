@@ -4,7 +4,9 @@
  */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import {
+  COLLAB_CARD_RE,
   isAllowedRepoPath,
   type DevHub,
   type DevProjectStore,
@@ -155,7 +157,7 @@ const PERIOD_WINDOW_MS: Record<'5h' | '7d' | 'today', number> = {
 function mapSessionStatus(s: CoreSessionSummary): DevSessionStatus {
   if (s.waiting?.kind === 'permission') return 'waiting_permission';
   if (s.waiting?.kind === 'owner_ask' || s.waiting?.kind === 'proposal') return 'waiting_owner';
-  if (s.collab?.status === 'needs_owner') return 'blocked';
+  if (s.collab?.status === 'needs_owner') return s.collab.stage === 'approval' ? 'waiting_owner' : 'blocked';
   if (s.status === 'running' || s.status === 'reviewing') return 'running';
   return s.status === 'error' ? 'failed' : 'idle';
 }
@@ -174,7 +176,7 @@ function mapSummary(s: CoreSessionSummary): DevSessionSummary {
     status: mapSessionStatus(s),
     phase: s.collab?.stage,
     summary: s.lastLine || s.collab?.detail,
-    prUrl: s.pr?.url ?? s.collab?.prUrl,
+    prUrl: s.collab?.stage === 'approval' ? s.collab.prUrl : s.pr?.url ?? s.collab?.prUrl,
     ciStatus: checks && checks in CI_MAP ? CI_MAP[checks as keyof typeof CI_MAP] : 'none',
     updatedAt: s.updatedAt,
     createdAt: s.createdAt,
@@ -189,6 +191,77 @@ export interface HubLatteBridgeOptions {
   localHostId?: string;
   userHome?: string;
   extraRoots?: string[];
+}
+
+const collabInput = z.object({
+  sessionId: z.string().trim().min(1),
+  mode: z.enum(['discuss', 'ship']),
+  members: z.array(z.string().trim().min(1).max(120)).min(2).max(4),
+  task: z.string().trim().optional(),
+  steers: z.array(z.string()).default([]),
+});
+
+async function handleAttention(hub: DevHub, action: 'attention.resolve' | 'attention.snooze', body: Record<string, unknown>) {
+  const { items, snoozed } = await hub.attention();
+  const item = [...items, ...snoozed].find(i => i.id === body.attentionId);
+  if (!item || (body.sessionId !== undefined && body.sessionId !== item.sessionId)) {
+    throw new DaemonHttpError(409, 'stale_attention', 'Attention item is missing or belongs to another session.');
+  }
+  const target = { id: item.id, sessionId: item.sessionId, itemAt: item.at };
+  if (action === 'attention.snooze') {
+    const minutes = z.number().int().min(5).max(1440).parse(body.minutes);
+    return hub.act('attention', { ...target, op: 'snooze', minutes });
+  }
+  if (item.kind === 'permission') {
+    if (!item.refId || (body.decision !== 'approve' && body.decision !== 'deny')) {
+      throw new DaemonHttpError(400, 'invalid_decision', 'Permission requests require an explicit approve or deny decision.');
+    }
+    return hub.act('permission', {
+      sessionId: item.sessionId, permissionId: item.refId, decision: body.decision === 'approve' ? 'allow' : 'deny',
+    });
+  }
+  if (body.decision !== undefined || ['merge_approval', 'owner_ask', 'proposal', 'bot_trigger'].includes(item.kind)) {
+    throw new DaemonHttpError(400, 'invalid_decision', 'Use the matching approval or answer action for this item.');
+  }
+  return hub.act('attention', { ...target, op: 'resolve' });
+}
+
+const pendingApproval = z.object({
+  sessionId: z.string(), prUrl: z.string(), prNumber: z.number(), token: z.string().regex(/^[0-9a-f]{24}$/),
+});
+
+async function decidePr(hub: DevHub, decision: 'merge' | 'hold', body: Record<string, unknown>) {
+  const { sessionId, prUrl } = body;
+  const invalid = () => new DaemonHttpError(409, 'invalid_pr_approval', 'No matching pending PR approval for this session.');
+  if (typeof sessionId !== 'string' || !sessionId.trim() || typeof prUrl !== 'string') throw invalid();
+  const number = /^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/([1-9]\d*)$/.exec(prUrl)?.[1];
+  if (!number) throw invalid();
+
+  const { host, id, backend } = hub.route(sessionId);
+  const session = await hub.detail(sessionId, { peek: true, limit: 1 });
+  const collab = session?.collab;
+  if (session?.id !== hub.toGlobal(host, id) || collab?.kind !== 'ship' || collab.status !== 'needs_owner'
+    || collab.stage !== 'approval' || collab.prUrl !== prUrl || collab.prNumber !== Number(number)) throw invalid();
+
+  // Only trust Core's session-bound card or its unposted approval queue. A Latte card ID is unrelated.
+  let token: string | undefined;
+  if (collab.cardId) {
+    const card = COLLAB_CARD_RE.exec(`${collab.cardId}:${decision}`);
+    if (card?.[1] !== host) throw invalid();
+    token = card[2];
+  } else {
+    const { pending } = await backend.act('collabPending', {});
+    if (!Array.isArray(pending)) throw invalid();
+    const matches = pending.map(entry => pendingApproval.safeParse(entry).data)
+      .filter(p => p?.sessionId === id && p.prUrl === prUrl && p.prNumber === collab.prNumber);
+    if (matches.length !== 1) throw invalid();
+    token = matches[0]?.token;
+  }
+  if (!token) throw invalid();
+  // Core claims the approval once, checks expiry, and pins merge to the reviewed head.
+  const result = await hub.decideCollabApproval(host, token, decision);
+  if (!result.ok) throw new DaemonHttpError(409, 'pr_decision_failed', result.text);
+  return { ...result };
 }
 
 export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBridge {
@@ -232,8 +305,27 @@ export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBrid
     },
 
     async runAction(action: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
-      const res = await hub.act(action, body);
-      return (res && typeof res === 'object' ? res : { ok: true, result: res }) as Record<string, unknown>;
+      switch (action) {
+        case 'create':
+        case 'stop':
+          return hub.act(action, body);
+        case 'steer':
+          return hub.act('send', { sessionId: body.sessionId, prompt: body.text });
+        case 'collab': {
+          const { sessionId, mode, members, task, steers } = collabInput.parse(body);
+          const instruction = mode === 'discuss' ? 'Review the proposed plan.' : 'Implement and verify the plan.';
+          const prompt = [instruction, task, ...steers].filter(Boolean).join('\n');
+          return hub.act('send', { sessionId, prompt, collab: { kind: mode, members } });
+        }
+        case 'attention.resolve':
+        case 'attention.snooze':
+          return handleAttention(hub, action, body);
+        case 'pr.merge':
+        case 'pr.hold':
+          return decidePr(hub, action === 'pr.merge' ? 'merge' : 'hold', body);
+        default:
+          throw new DaemonHttpError(404, 'unknown_action', 'Unsupported Latte action.');
+      }
     },
 
     async getAttention(): Promise<DevAttentionItem[]> {
@@ -329,7 +421,9 @@ export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBrid
         name: p.name,
         repoPath: p.primaryRepo,
         host: p.host,
-        roleModels: p.roles ? Object.fromEntries(Object.entries(p.roles).filter((kv): kv is [string, string] => typeof kv[1] === 'string')) : undefined,
+        roles: structuredClone(p.roles),
+        worktree: p.worktree,
+        roleModels: { coordinator: p.roles.coordinator, lead: p.roles.coordinator, ...(p.roles.review[0] ? { review: p.roles.review[0] } : {}) },
         testCommand: p.testCommand,
         rules: p.notes ? [p.notes] : undefined,
       }));
