@@ -36,14 +36,14 @@ AI coding workflows today shatter across half a dozen terminals, separate vendor
 | ⚡ **Latte Control Tower** | A dedicated engineering chief-of-staff that monitors running sessions, open PRs, CI checks, and rate limits, answers inline on any Diff/PR/Session via `LatteAsk`, and supports on-device Apple Speech voice commands. |
 | 🧪 **Autonomous Browser & iOS Simulator QA** | Built-in right-side **Live iOS Simulator** (`xcrun simctl`) and **Browser Preview + Design Mode** (`aside` CLI / Chromium QA) let agents boot simulators, capture screenshots, test live DOM/UI, and verify visually before declaring done. |
 | 🗂️ **Familiar Session-First Workspace** | Clean developer sidebar with **Main-Session Working Rollup** (when subsessions work, the root session rises cleanly to the top; expand `>` to inspect nested worker trees), inline attached & generated image previews, built-in `FileViewer`, PTY terminal, and diff annotator. |
-| 📱 **Mac + iPhone Anywhere (Cloud Relay or Tailscale)** | Choose between **Cloud Relay** (zero-Tailscale 10-second QR pairing via `services/relay-push`) or direct **Tailscale** (auto-detected Tailnet HTTPS/IP) right in Settings — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
+| 📱 **Mac + iPhone Anywhere (Cloud Relay or Tailscale)** | Choose between **Cloud Relay** (QR pairing without Tailscale via `services/relay-push`) or direct **Tailscale** (auto-detected Tailnet HTTPS/IP) right in Settings — with Dynamic Island Live Activities, lock-screen `DEV_PERM` / `DEV_ASK` approvals, and remote WebSocket PTY terminals. |
 | 🔄 **Live Model Discovery & Safe CLI Updater** | Dynamically probes installed CLIs for their latest models and checks `claude`, `codex`, `opencode`, `gemini`, `agy`, and `aside`, updating all but `agy` (which updates through its own app) with allowlisted `execFile` calls, never `curl \| sh`. |
 
 ---
 
 ## 🧠 Built-In Multi-Model Cross-Review Harness
 
-**Latte** ships its orchestration and review rules in the runtime ([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts)) and turns them **on by default** for root sessions that run a coordinator-capable model. The coordinator plans the work and adds the review tasks; the runtime then picks a different vendor for each review, hides the author and counts the rounds. One click in the composer turns this off per session.
+**Latte** ships its orchestration and review rules in the runtime ([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts)) and turns them **on by default** for root sessions that run a coordinator-capable model. The coordinator plans the work and adds the review tasks; the runtime then moves each review to a different vendor when one is available, hides the author and counts the rounds. One click in the composer turns this off per session.
 
 ```mermaid
 flowchart TB
@@ -104,8 +104,8 @@ Each `orchestrate_plan` task has one role:
 
 ### Blind cross-vendor review
 
-- **Different vendor**: if a review task would run on the implementer's model family, Latte moves it to another available family. With only one vendor available, the coordinator is told to get an independent check or verify the work itself.
-- **Blind by default** (`blindReview: true`): model and vendor names, session IDs, worktree paths and co-author trailers are stripped from the implementer's report. Titles and slugs lose their model names, and a branch name that contains one is withheld. The task brief keeps requirements that mention a model and loses only what identifies the author. File names and PR links stay, so this does not stop a reviewer who looks up the author.
+- **Different vendor**: if a review task depends on work from its own model family, Latte moves it to another family when a suitable one is available. With only one vendor available, the coordinator is told to get an independent check or verify the work itself.
+- **Blind by default** (`blindReview: true`): model and vendor names, session IDs, worktree paths and co-author trailers are stripped from the implementer's report. Titles and slugs lose their model names, and a branch name that contains one is withheld. The task brief keeps requirements that mention a model and loses only authorship, session IDs, worktree paths and commit trailers. File names and PR links stay, so this does not stop a reviewer who looks up the author.
 - **Proven findings only**: reviewers are instructed to block only with a `repro:` and to list everything else as a non-blocking nit. This is a prompt contract: the runtime acts on the verdict and does not check the repro itself.
 - **2-round cap** (`maxReviewRounds`, 1–10): within a coordinator session, rounds are counted per feature or PR, and a `PASS` resets the count. When the cap is reached without a `PASS`, further reviews are blocked and the coordinator is told to bring you the decision.
 
@@ -124,7 +124,7 @@ These modules are exported from [`@ax-devstudio/core`](./packages/core/src/index
 
 ### Also built in
 
-- **Dynamic team recommendation**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts) asks installed CLIs for their models where they support it, falls back to a curated list, and assigns models across vendors.
+- **Dynamic team recommendation**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts) asks installed CLIs for their models where they support it and falls back to a curated list. [`harness.ts`](./packages/core/src/dev-studio/harness.ts) then recommends coordinator, UI, backend and review models across vendors.
 - **3-strike circuit breaker & auto-wake**: a failing worker is tried up to 3 times, rate-limit waits don't count, and Latte wakes the main session once with one report when all tasks settle.
 - **`ax` MCP server**: agents in normal (not plan or read-only) sessions get the same stdio tools across Claude, Codex, and ACP CLIs:
   - Orchestration: `orchestrate_plan`, `worker_status`, `worker_read`, `worker_send`, `propose_subsession`, `consult_agent`, `cleanup_children`, `wait_for_ci`
@@ -194,9 +194,9 @@ flowchart TB
 | | **Latte** | **[Orca](https://github.com/stablyai/orca)** |
 |---|---|---|
 | **App Stack** | **Native SwiftUI, no Electron** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, Widgets) | Electron desktop app for macOS, Windows and Linux, plus iOS and Android apps |
-| **Default Workflow** | **Auto-orchestration on by default**: give one task, and it is split across model families in git worktrees | One agent splits the work and starts worker agents in their own workspaces |
+| **Default Workflow** | **Auto-orchestration on by default**: give one task, and it is split across model families, by default in git worktrees | One agent splits the work and starts worker agents in their own workspaces |
 | **Repo Judgment** | **`.latte/` + `latte init`**: three principle docs shared by spec writers and reviewers, 8 KB cap | Bots keep `SOUL.md` and `MEMORY.md` in plain Markdown |
-| **Review** | **Blind cross-vendor review**, two verdict axes, repro required to block, 2-round cap, then you decide | Annotate diff lines and send feedback back to an agent |
+| **Review** | **Blind cross-vendor review**, two verdict axes, reviewers told to block only with a repro, 2-round cap, then you decide | Annotate diff lines and send feedback back to an agent |
 | **Gates & Merging** | **Shift-Left gates and the `Lander` merge queue**, as a core API you wire in | Sends failing checks and PR comments back to an agent to fix |
 | **Visual QA** | Live iOS Simulator + Browser / Design Mode with agent MCP tools (`sim_*`, `browser_qa`) | iOS Simulator / Android emulator + browser Design Mode |
 | **Remote Companion** | Self-hostable Cloud Relay or Tailscale, native iOS app with lock-screen approvals & Dynamic Island | Remote server, SSH hosts and cloud VMs, with iOS and Android apps |
@@ -244,11 +244,11 @@ apple/scripts/mac-install.sh
 open /Applications/Latte.app
 ```
 
-On first launch, **Latte** automatically starts the bundled local daemon, connects over `127.0.0.1`, discovers your installed AI CLIs and latest models, and greets you with a single-screen onboarding sheet.
+On first launch, **Latte** automatically starts the local daemon, connects over `127.0.0.1`, discovers your installed AI CLIs and latest models, and greets you with a single-screen onboarding sheet.
 
 ### 3. Pair Your iPhone / iPad (Optional)
 
-The daemon listens on `127.0.0.1` only, so a phone needs one of these two connections. Pick one in Settings, then click the QR icon (`⇧⌘P`) in the sidebar footer and scan it from the iOS app.
+By default the daemon listens only on `127.0.0.1`, so a phone needs one of these two connections. Pick one in Settings, then click the QR icon (`⇧⌘P`) in the sidebar footer and scan it from the iOS app.
 
 - **Tailscale**: Expose the daemon to your tailnet with `tailscale serve --bg http://127.0.0.1:47620`.
 - **Self-hosted Cloud Relay**: Deploy the relay with Docker Compose + Caddy or Fly.io as described in [`services/relay-push/README.md`](./services/relay-push/README.md), then connect your Mac:
@@ -257,7 +257,7 @@ The daemon listens on `127.0.0.1` only, so a phone needs one of these two connec
 # 1. Register your Mac (stores credentials in ~/.ax-devstudio/relay.json with mode 0600)
 node packages/daemon/dist/cli.js relay register --relay https://relay.example.com --token "$AX_RELAY_REG_TOKEN"
 
-# 2. Serve connected to the relay
+# 2. Serve connected to the relay (stop the daemon the app started first: same port)
 node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 ```
 

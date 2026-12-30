@@ -36,14 +36,14 @@ AI 코딩 환경은 금세 수십 개의 터미널 창, 서로 다른 벤더 CLI
 | ⚡ **Latte 통합 관제 타워** | 실행 중인 세션·열린 PR·CI 체크·토큰 한도를 통합 감시하고, 어떤 Diff·PR·세션에서도 `LatteAsk`로 즉시 맥락 질의가 가능하며 Apple 온디바이스 음성 입력을 지원합니다. |
 | 🧪 **자율 브라우저 · iOS 시뮬레이터 QA** | 우측 패널의 **라이브 iOS 시뮬레이터**(`xcrun simctl`)와 **브라우저 프리뷰 + Design Mode**(`aside` CLI / Chromium QA)를 통해 에이전트가 직접 시뮬레이터를 부팅하고 스크린샷·DOM을 검증한 뒤 작업을 마무리합니다. |
 | 🗂️ **익숙한 세션 중심 워크스페이스** | 하위 세션이 작업 중일 때 메인 세션만 상단 `작업 중`에 대표 표출하고 `>` 펼침으로 트리 구조를 확인하는 깔끔한 사이드바, 첨부·생성 이미지 인라인 미리보기, 내장 `FileViewer`, PTY 터미널, Diff 주석기를 제공합니다. |
-| 📱 **Mac + iPhone 원격 관제 (Cloud Relay · Tailscale 선택)** | 설정에서 **Cloud Relay**(Tailscale 없이 QR 10초 연결) 또는 **Tailscale**(Tailnet HTTPS/IP 자동 감지 직접 연결) 중 원하는 방식을 선택해 Dynamic Island 실시간 현황과 잠금화면 권한 승인(`DEV_PERM` / `DEV_ASK`)을 지원합니다. |
+| 📱 **Mac + iPhone 원격 관제 (Cloud Relay · Tailscale 선택)** | 설정에서 **Cloud Relay**(Tailscale 없이 QR로 연결) 또는 **Tailscale**(Tailnet HTTPS/IP 자동 감지 직접 연결) 중 원하는 방식을 선택해 Dynamic Island 실시간 현황과 잠금화면 권한 승인(`DEV_PERM` / `DEV_ASK`)을 지원합니다. |
 | 🔄 **실시간 최신 모델 탐색 & 안전 CLI 업데이터** | 설치된 CLI의 최신 모델을 동적으로 끌어오고 `claude`, `codex`, `opencode`, `gemini`, `agy`, `aside`의 버전을 확인합니다. 자체 앱으로 업데이트되는 `agy`를 뺀 나머지는 `curl \| sh` 없이 allowlist `execFile`로 업데이트합니다. |
 
 ---
 
 ## 🧠 기본 내장 멀티모델 교차 검수 하네스
 
-**Latte**는 오케스트레이션과 검수 규칙을 런타임([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts))에 내장하고, 코디네이터를 맡을 수 있는 모델로 연 루트 세션에 **기본 ON**으로 적용합니다. 코디네이터가 작업을 계획하고 검수 작업을 붙이면, 런타임이 검수마다 다른 회사 모델을 고르고, 작성자를 가리고, 회차를 셉니다. 컴포저의 `자동 멀티모델 협업` 스위치로 세션마다 한 번에 끌 수 있습니다.
+**Latte**는 오케스트레이션과 검수 규칙을 런타임([`harness.ts`](./packages/core/src/dev-studio/harness.ts), [`orchestration.ts`](./packages/core/src/dev-studio/orchestration.ts))에 내장하고, 코디네이터를 맡을 수 있는 모델로 연 루트 세션에 **기본 ON**으로 적용합니다. 코디네이터가 작업을 계획하고 검수 작업을 붙이면, 런타임이 쓸 수 있는 다른 회사 모델이 있으면 검수를 그쪽으로 옮기고, 작성자를 가리고, 회차를 셉니다. 컴포저의 `자동 멀티모델 협업` 스위치로 세션마다 한 번에 끌 수 있습니다.
 
 ```mermaid
 flowchart TB
@@ -104,8 +104,8 @@ flowchart TB
 
 ### 다른 회사 모델의 블라인드 교차 검수
 
-- **다른 회사 모델**: 검수 작업이 구현자와 같은 모델 계열에 배정되면 쓸 수 있는 다른 계열로 옮깁니다. 한 회사 모델만 쓸 수 있으면 코디네이터에게 독립 검토를 받거나 직접 검증하라고 지시합니다.
-- **기본이 블라인드** (`blindReview: true`): 구현자의 보고에서 모델·회사 이름, 세션 ID, worktree 경로, 공동 작성자 표기를 지웁니다. 제목과 슬러그에서는 모델 이름을 빼고, 모델 이름이 든 브랜치명은 전달하지 않습니다. 작업 브리프에서는 작성자를 드러내는 부분만 지우므로 모델을 언급하는 요구사항은 그대로 읽힙니다. 파일 이름과 PR 링크는 남기 때문에, 검수자가 작성자를 직접 찾아보는 것까지 막지는 못합니다.
+- **다른 회사 모델**: 검수 작업이 자신이 의존하는 구현 작업과 같은 모델 계열이면, 쓸 수 있는 적합한 다른 계열이 있을 때 그쪽으로 옮깁니다. 한 회사 모델만 쓸 수 있으면 코디네이터에게 독립 검토를 받거나 직접 검증하라고 지시합니다.
+- **기본이 블라인드** (`blindReview: true`): 구현자의 보고에서 모델·회사 이름, 세션 ID, worktree 경로, 공동 작성자 표기를 지웁니다. 제목과 슬러그에서는 모델 이름을 빼고, 모델 이름이 든 브랜치명은 전달하지 않습니다. 작업 브리프에서는 작성자 표시, 세션 ID, worktree 경로, 커밋 트레일러만 지우므로 모델을 언급하는 요구사항은 그대로 읽힙니다. 파일 이름과 PR 링크는 남기 때문에, 검수자가 작성자를 직접 찾아보는 것까지 막지는 못합니다.
 - **입증된 지적만 차단**: 검수자는 `repro:`가 있을 때만 차단하고 나머지는 막지 않는 참고 의견으로 적으라는 지시를 받습니다. 이는 프롬프트 계약이며, 런타임은 판정만 보고 repro 자체를 검사하지는 않습니다.
 - **최대 2회** (`maxReviewRounds`, 1–10): 한 코디네이터 세션 안에서 회차를 기능 또는 PR 단위로 세고, `PASS`가 나오면 초기화됩니다. `PASS` 없이 상한에 닿으면 추가 검수를 막고, 코디네이터가 사용자에게 결정을 요청하도록 지시합니다.
 
@@ -124,7 +124,7 @@ flowchart TB
 
 ### 그 밖의 내장 기능
 
-- **동적 팀 추천**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts)가 지원되는 CLI에서는 모델 목록을 직접 읽고 그 외에는 내장 목록을 써서, 여러 회사 모델에 나눠 배정합니다.
+- **동적 팀 추천**: [`model-catalog.ts`](./packages/core/src/dev-studio/model-catalog.ts)가 지원되는 CLI에서는 모델 목록을 직접 읽고 그 외에는 내장 목록을 씁니다. 이를 바탕으로 [`harness.ts`](./packages/core/src/dev-studio/harness.ts)가 코디네이터·UI·백엔드·검수 모델을 여러 회사에서 골라 추천합니다.
 - **3회 서킷 브레이커 & 자동 깨움**: 실패한 워커는 최대 3번까지 시도하고, 한도 대기는 실패로 세지 않습니다. 모든 작업이 끝나면 메인 세션을 한 번만 깨워 종합 보고를 전달합니다.
 - **`ax` MCP 서버**: 일반 세션(계획·읽기 전용 제외)의 에이전트는 Claude, Codex, ACP CLI 어디서나 같은 stdio 도구를 받습니다.
   - 오케스트레이션: `orchestrate_plan`, `worker_status`, `worker_read`, `worker_send`, `propose_subsession`, `consult_agent`, `cleanup_children`, `wait_for_ci`
@@ -194,9 +194,9 @@ flowchart TB
 | 비교 | **Latte** | **[Orca](https://github.com/stablyai/orca)** |
 |---|---|---|
 | **앱 아키텍처** | **네이티브 SwiftUI, Electron 없음** (macOS / iPadOS / iOS 26.1+, Liquid Glass, Dynamic Island, 위젯) | macOS·Windows·Linux용 Electron 데스크톱 앱 + iOS·Android 앱 |
-| **기본 워크플로우** | **자동 오케스트레이션 기본 ON**: 작업 1건을 여러 회사 모델의 git worktree 세션으로 분배 | 에이전트 하나가 작업을 나눠 각자의 워크스페이스에서 워커 에이전트를 실행 |
+| **기본 워크플로우** | **자동 오케스트레이션 기본 ON**: 작업 1건을 여러 회사 모델에 분배(기본은 git worktree) | 에이전트 하나가 작업을 나눠 각자의 워크스페이스에서 워커 에이전트를 실행 |
 | **저장소별 판단 기준** | **`.latte/` + `latte init`**: 명세 작성자와 검수자가 공유하는 원칙 문서 3개, 8KB 상한 | 봇이 `SOUL.md`, `MEMORY.md`를 일반 Markdown으로 보관 |
-| **검수** | **다른 회사 모델의 블라인드 교차 검수**: 2축 판정, 차단에는 repro 필수, 최대 2회 후 사용자가 결정 | diff 줄에 메모를 달아 에이전트에게 피드백 전달 |
+| **검수** | **다른 회사 모델의 블라인드 교차 검수**: 2축 판정, repro가 있을 때만 차단하도록 지시, 최대 2회 후 사용자가 결정 | diff 줄에 메모를 달아 에이전트에게 피드백 전달 |
 | **게이트와 병합** | **Shift-Left 게이트와 `Lander` 병합 큐**: 직접 연결해 쓰는 core API | 실패한 체크와 PR 코멘트를 에이전트에게 보내 수정 |
 | **시각적 QA** | 라이브 iOS 시뮬레이터 + 브라우저 / Design Mode, 에이전트 MCP 도구(`sim_*`, `browser_qa`) | iOS 시뮬레이터 / Android 에뮬레이터 + 브라우저 Design Mode |
 | **원격 연결** | 자체 호스팅 Cloud Relay 또는 Tailscale, 네이티브 iOS 앱의 잠금화면 승인 & Dynamic Island | 원격 서버, SSH 호스트, 클라우드 VM + iOS·Android 앱 |
@@ -244,11 +244,11 @@ apple/scripts/mac-install.sh
 open /Applications/Latte.app
 ```
 
-첫 실행 시 **Latte**가 번들된 로컬 데몬을 자동으로 띄워 `127.0.0.1`에 연결하고, 설치된 AI CLI와 최신 모델을 탐색한 뒤 단일 화면 온보딩으로 바로 시작할 수 있습니다.
+첫 실행 시 **Latte**가 로컬 데몬을 자동으로 띄워 `127.0.0.1`에 연결하고, 설치된 AI CLI와 최신 모델을 탐색한 뒤 단일 화면 온보딩으로 바로 시작할 수 있습니다.
 
 ### 3. iPhone / iPad 연결 (선택)
 
-데몬은 `127.0.0.1`에서만 연결을 받으므로 휴대폰은 아래 둘 중 하나로 연결해야 합니다. 설정에서 방식을 고른 뒤 사이드바 하단의 QR 아이콘(`⇧⌘P`)을 눌러 iOS 앱으로 스캔하세요.
+데몬은 기본적으로 `127.0.0.1`에서만 연결을 받으므로 휴대폰은 아래 둘 중 하나로 연결해야 합니다. 설정에서 방식을 고른 뒤 사이드바 하단의 QR 아이콘(`⇧⌘P`)을 눌러 iOS 앱으로 스캔하세요.
 
 - **Tailscale**: `tailscale serve --bg http://127.0.0.1:47620`으로 데몬을 내 tailnet에 노출합니다.
 - **자체 호스팅 Cloud Relay**: [`services/relay-push/README.md`](./services/relay-push/README.md)를 따라 Docker Compose + Caddy 또는 Fly.io로 Relay를 배포한 뒤 Mac을 연결합니다.
@@ -257,7 +257,7 @@ open /Applications/Latte.app
 # 1. 내 Mac 등록 (~/.ax-devstudio/relay.json, 권한 0600 저장)
 node packages/daemon/dist/cli.js relay register --relay https://relay.example.com --token "$AX_RELAY_REG_TOKEN"
 
-# 2. Relay에 연결해 데몬 실행
+# 2. Relay에 연결해 데몬 실행 (앱이 띄운 데몬이 같은 포트를 쓰므로 먼저 중지)
 node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 ```
 
