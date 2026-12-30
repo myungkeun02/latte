@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { defaultExec, type Exec, type ExecResult } from '../lib/exec.js';
 import { redactSecrets } from '../lib/redact.js';
 import { maskSecrets } from './instructions.js';
-import { LATTE_DIR, LATTE_PRINCIPLE_SPECS, LATTE_PRINCIPLES_TOTAL_MAX_BYTES, readConfinedText } from './latte-principles.js';
+import { confinedFileStat, LATTE_DIR, LATTE_PRINCIPLE_SPECS, LATTE_PRINCIPLES_TOTAL_MAX_BYTES, readConfinedText } from './latte-principles.js';
 import {
   classifyProtectedPaths,
   detectDiffSecrets,
@@ -79,6 +79,14 @@ const GatesSchema = z.strictObject({
       reason: z.string().min(10),
     })).default([]),
   }).prefault({}),
+  /** Exceptions for repository-specific preflight tools. These never waive the built-in invariants. */
+  preflight: z.strictObject({
+    waivers: z.array(z.strictObject({
+      rule: z.string().trim().min(1),
+      path: relPath,
+      reason: z.string().trim().min(1),
+    })).optional(),
+  }).optional(),
   /** Default verification commands for a change in this repo. Declarative: nothing here executes them. */
   verify: z.strictObject({ commands: z.array(z.string().min(1)).default([]) }).prefault({}),
 });
@@ -442,6 +450,8 @@ function diffLocations(diffText: string): Map<number, { file: string; line: numb
 
 export interface ShiftLeftGateOptions {
   repoRoot: string;
+  /** Reuse the configuration already loaded for this report, including any validation errors. */
+  gates?: LoadedLatteGates;
   /** Repo-relative changed paths, deletions included. */
   changedFiles: string[];
   /** Unified diff of the change, for the secret scan. */
@@ -486,7 +496,7 @@ async function principleSizeFindings(repoRoot: string, caps: LatteGatesConfig['p
   let total = 0;
   for (const { path: rel, maxBytes } of caps.files) {
     const file = `${LATTE_DIR}/${rel}`;
-    const size = await fs.lstat(path.join(repoRoot, file)).then((s) => s.size, () => 0);
+    const size = (await confinedFileStat(repoRoot, file))?.size ?? 0;
     total += size;
     if (size > maxBytes) findings.push({ rule: 'principles_over_cap', severity: 'error', file, message: `${size} bytes, cap ${maxBytes}: agents would get a truncated document` });
   }
@@ -498,7 +508,7 @@ async function principleSizeFindings(repoRoot: string, caps: LatteGatesConfig['p
 export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<ShiftLeftReport> {
   const changed = [...new Set(opts.changedFiles.map(normalize))];
   const diffText = opts.diffText ?? '';
-  const { config, errors } = await loadLatteGatesConfig(opts.repoRoot);
+  const { config, errors } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
   const code = checkCodeInvariants(opts.files ?? await readSourceFiles(opts.repoRoot, changed), config);
 
   const found: GateFinding[] = [
@@ -630,7 +640,7 @@ export async function verifyBugfixBaselineFailure(opts: BugfixBaselineOptions): 
 
     const named = commandPaths(opts.command);
     if (named.length) {
-      const present = async (commit: string) => (await git(opts.repoRoot, 'ls-tree', '-z', '--name-only', commit, ...named)).split('\0').filter(Boolean);
+      const present = async (commit: string) => (await git(opts.repoRoot, 'ls-tree', '-z', '--name-only', commit, '--', ...named)).split('\0').filter(Boolean);
       const onBase = new Set(await present(base));
       const missing = (await present(head)).filter((p) => !onBase.has(p)
         && !testPaths.some((c) => c === p || p.startsWith(`${c}/`) || c.startsWith(`${p}/`)));

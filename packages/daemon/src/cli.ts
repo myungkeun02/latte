@@ -23,6 +23,7 @@ import {
 import { createLatteHttpHandler, LatteService, LocalCliLlmExecutor } from '@ax-devstudio/latte';
 import { checkCliUpdates, MANAGED_CLI_IDS, updateAllCliTools, updateCliTool, type ManagedCliId } from './cli-updater.js';
 import { runDoctor } from './doctor.js';
+import { runLatteCheck, type CheckOptions } from './latte-check.js';
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import { registerMachine, RelayTunnelClient } from './relay-client.js';
@@ -154,7 +155,7 @@ function installShutdownHandlers(fn: () => Promise<void>, label?: string): void 
 
 export function createCli(): Command {
   const program = new Command()
-    .name('ax-devstudio')
+    .name(path.basename(process.argv[1] ?? '') === 'latte' ? 'latte' : 'ax-devstudio')
     .description('Open-source multi-AI coding orchestration daemon & CLI')
     .version('0.1.0');
 
@@ -409,6 +410,24 @@ export function createCli(): Command {
         ...res.skipped.map((f) => `  - kept  ${f} (already exists)`),
         res.created.length ? 'Next step: edit .latte/project-goals.md and commit .latte/.' : 'Nothing to do. Use --force to overwrite.',
       ].join('\n'));
+    });
+
+  /* ------------------------------ check --------------------------------- */
+  program
+    .command('check [dir]')
+    .description('Check .latte/ principles, gate configuration and source invariants (defaults to cwd)')
+    .option('--changed [baseRef]', 'Check tracked changes against a Git ref (default HEAD), including added lines for secrets')
+    .option('--strict', 'Fail on warnings as well as errors')
+    .option('--json', 'Output the report as JSON')
+    .action(async (dir: string | undefined, opts: CheckOptions) => {
+      try {
+        if (!await runLatteCheck(dir ?? process.cwd(), opts)) process.exitCode = 1;
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        if (opts.json) console.log(JSON.stringify({ passed: false, error }));
+        else console.error(error);
+        process.exitCode = 1;
+      }
     });
 
   /* ----------------------------- doctor --------------------------------- */

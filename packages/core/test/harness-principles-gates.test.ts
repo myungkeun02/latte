@@ -183,6 +183,36 @@ describe('loadLatteGatesConfig', () => {
     expect(config.invariants.rules.slice_before_mask).toEqual(DEFAULT_LATTE_GATES_CONFIG.invariants.rules.slice_before_mask);
   });
 
+  it('preserves optional preflight waivers without exempting code invariants', async () => {
+    const waivers = [
+      { rule: 'assets', path: 'App/Images.xcassets', reason: 'Generated icons' },
+      { rule: 'slice_before_mask', path: 'src/a.ts', reason: 'External check only' },
+    ];
+    for (const preflight of [{}, { waivers: [] }, { waivers }]) {
+      const repo = await repoWith({ '.latte/gates.json': gatesJson({ preflight }) });
+      const loaded = await loadLatteGatesConfig(repo);
+      expect(loaded).toMatchObject({ source: 'file', errors: [] });
+      expect(loaded.config.preflight).toEqual(preflight);
+      expect(checkCodeInvariants([{ path: 'src/a.ts', content: 'maskPii(s.slice(0, 2))' }], loaded.config).violations).toHaveLength(1);
+    }
+    expect(DEFAULT_LATTE_GATES_CONFIG.preflight).toBeUndefined();
+  });
+
+  it.each([
+    { waivres: [] },
+    { waivers: 'all' },
+    { waivers: [{ rule: 'assets', path: 'a' }] },
+    { waivers: [{ rule: 'assets', path: '../a', reason: 'Outside' }] },
+    { waivers: [{ rule: 'assets', path: 'a', reason: '  ' }] },
+    { waivers: [{ rule: '', path: 'a', reason: 'Generated' }] },
+    { waivers: [{ rule: 'assets', path: 'a', reason: 'Generated', ignore: true }] },
+  ])('rejects invalid preflight settings %j', async (preflight) => {
+    const repo = await repoWith({ '.latte/gates.json': gatesJson({ preflight }) });
+    const loaded = await loadLatteGatesConfig(repo);
+    expect(loaded.source).toBe('default');
+    expect(loaded.errors[0]).toMatch(/^preflight/);
+  });
+
   it.each([
     ['broken JSON', '{ nope'],
     ['a wrong version', '{"version":2}'],
@@ -334,6 +364,20 @@ describe('runShiftLeftGates', () => {
     expect(big.violations).toMatchObject([{ rule: 'principles_over_cap', file: '.latte/empirical-research.md' }]);
   });
 
+  it('counts only regular principle files reached without symlinks', async () => {
+    const outside = await repoWith({ '.latte/project-goals.md': 'x'.repeat(4096) });
+    const linked = await repoWith();
+    await fs.symlink(path.join(outside, '.latte'), path.join(linked, '.latte'));
+    const files = ['link.md', 'folder.md', 'nested/project-goals.md'].map((path) => ({ path, maxBytes: 1 }));
+    const local = await repoWith({ '.latte/gates.json': gatesJson({ principles: { files, maxTotalBytes: 1 } }) });
+    await fs.mkdir(path.join(local, '.latte/folder.md'));
+    await fs.symlink(path.join(outside, '.latte/project-goals.md'), path.join(local, '.latte/link.md'));
+    await fs.symlink(path.join(outside, '.latte'), path.join(local, '.latte/nested'));
+    for (const repoRoot of [linked, local]) {
+      expect((await runShiftLeftGates({ repoRoot, changedFiles: [] })).violations).toEqual([]);
+    }
+  });
+
   it('takes extra protected paths and their severity from the config', async () => {
     const repo = await repoWith({ '.latte/gates.json': gatesJson({ invariants: { rules: { protected_paths: { severity: 'error', extraPaths: ['deploy/', 'infra/main.tf'] } } } }) });
     const report = await runShiftLeftGates({ repoRoot: repo, changedFiles: ['deploy/a.sh', 'infra/main.tf', 'infra/main.tfvars', 'deployment/a.sh'] });
@@ -387,6 +431,7 @@ describe('verifyBugfixBaselineFailure', () => {
     const m = mock({ head: res(0), base: res(1, '1 failed') });
     const out = await verifyBugfixBaselineFailure({ repoRoot: await repoWith(), command: ['vitest', 'run', 't.test.ts'], testPaths: ['t.test.ts'], run: m.run });
     expect(out).toMatchObject({ ok: true, reason: 'verified' });
+    expect(m.calls.filter((c) => c.includes('ls-tree') && c.endsWith(' -- vitest run t.test.ts'))).toHaveLength(2);
     expect(m.calls.some((c) => c.endsWith(`checkout ${'a'.repeat(40)} -- t.test.ts`))).toBe(true);
     expect(removed(m.calls)).toBe(true);
   });

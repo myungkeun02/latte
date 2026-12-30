@@ -76,7 +76,7 @@ flowchart TB
     Synth -.-> Evidence
 ```
 
-> *orchestrate_plan 실행*은 별도 설정 없이 동작합니다. *core API* 함수는 구현·export·테스트까지 끝났지만 아직 데몬이 호출하지는 않으므로, 직접 스크립트나 CI에 연결해 씁니다. `.latte/`, `latte init`, 새 역할, 블라인드 검수는 `v0.2.0` 이후 `main`에 들어갔습니다. 지금 쓰려면 [소스에서 빌드](#방법-b-소스에서-직접-빌드)하세요.
+> *orchestrate_plan 실행*은 별도 설정 없이 동작합니다. Shift-Left 게이트는 `latte check`로 실행하거나 *core API*를 스크립트와 CI에 연결해 쓸 수 있습니다. `.latte/`, `latte init`, 새 역할, 블라인드 검수는 `v0.2.0` 이후 `main`에 들어갔습니다. 지금 쓰려면 [소스에서 빌드](#방법-b-소스에서-직접-빌드)하세요.
 
 ### 저장소별 판단 기준: `.latte/`와 `latte init`
 
@@ -90,6 +90,10 @@ flowchart TB
 | [`.latte/gates.json`](./.latte/gates.json) | Shift-Left 게이트가 기계적으로 검사하는 규칙 |
 
 문서 3개는 `orchestrate_plan` 실행의 `formalize`·`review` 작업 프롬프트에 들어갑니다. 로더는 총량을 8KB로 제한하고, 심볼릭 링크와 저장소 밖 경로를 거부하며, 시크릿을 먼저 가린 뒤 자릅니다. `latte init`은 `--force`를 주지 않으면 기존 파일을 그대로 둡니다.
+
+`latte check [dir]`은 원칙 문서의 용량 상한과 게이트 설정을 검증하고 JS/TS 소스를 검사합니다. 기본 경로는 현재 디렉터리입니다. Git 저장소에서는 추적 중인 소스와 무시 목록에 없는 미추적 소스를 검사합니다. `--changed [baseRef]`를 쓰면 기준 커밋(기본값 `HEAD`)과 비교해 추적 중인 파일의 변경분만 검사하며 보호 경로와 추가된 줄의 시크릿도 확인합니다. 새 파일은 먼저 `git add`로 등록하세요. 성공하면 종료 코드 0, 오류가 있으면 1을 반환합니다. `--strict`를 쓰면 경고도 실패로 처리합니다.
+
+외부 사전 검사 도구는 `.latte/gates.json`의 `preflight.waivers`에 예외를 저장할 수 있습니다. 각 항목에는 `{"rule":"assets","path":"App/Icons","reason":"빌드 시 자동 생성"}`처럼 규칙 이름, 저장소 상대 경로, 사유가 필요합니다. 이 예외는 Latte 내장 게이트에 영향을 주지 않습니다. 검사 중에 `verify.commands`는 실행하지 않습니다.
 
 ### 워커 역할
 
@@ -277,6 +281,10 @@ alias latte="node $PWD/packages/daemon/dist/cli.js"
 ```bash
 # 저장소에 .latte/ 생성 (원칙 문서 3개 + gates.json), 기존 파일은 유지
 latte init path/to/repo          # 옵션: --name <projectName>, --force, --json
+
+# 저장소 전체 검사 또는 기준 커밋 대비 변경분 검사
+latte check path/to/repo
+latte check --changed origin/main --strict --json
 
 # 설치된 AI CLI, 로그인, 버전, 로컬 세션 점검
 latte doctor                     # 옵션: --json, --no-scan

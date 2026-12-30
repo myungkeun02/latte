@@ -4,7 +4,7 @@
  * hard-capped. Repo content is untrusted input: reads stay inside the repo root, never follow symlinks, and are
  * secret-masked before they are clipped.
  */
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { redactSecrets } from '../lib/redact.js';
@@ -58,18 +58,30 @@ async function findGitRepoRoot(start: string): Promise<string> {
   }
 }
 
+/** Returns metadata only for a regular file reached without symlinks below the root. */
+export async function confinedFileStat(root: string, rel: string): Promise<Stats | null> {
+  const target = path.resolve(root, rel);
+  if (path.isAbsolute(rel) || target === path.resolve(root) || !withinPath(target, path.resolve(root))) return null;
+  try {
+    const stat = await fs.lstat(target);
+    if (!stat.isFile()) return null;
+    // equal real paths mean no symlinked directory in between, which also proves containment
+    const expected = path.join(await fs.realpath(root), path.relative(path.resolve(root), target));
+    if (await fs.realpath(target) !== expected) return null;
+    return stat;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Reads up to `maxBytes` of `root/rel`, or null when it is missing, not a regular file, reached through a symlink
  * (at any level below the root) or outside the root.
  */
 export async function readConfinedText(root: string, rel: string, maxBytes: number): Promise<string | null> {
+  if (!await confinedFileStat(root, rel)) return null;
   const target = path.resolve(root, rel);
-  if (path.isAbsolute(rel) || target === path.resolve(root) || !withinPath(target, path.resolve(root))) return null;
   try {
-    if (!(await fs.lstat(target)).isFile()) return null;
-    // equal real paths mean no symlinked directory in between, which also proves containment
-    const expected = path.join(await fs.realpath(root), path.relative(path.resolve(root), target));
-    if (await fs.realpath(target) !== expected) return null;
     const fh = await fs.open(target, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
     try {
       const size = Math.min((await fh.stat()).size, maxBytes + 1);
