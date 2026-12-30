@@ -84,6 +84,16 @@ export function constantTimeHexEqual(a: string, b: string): boolean {
   }
 }
 
+export class RegistryStorageError extends Error {
+  readonly kind: 'load' | 'persist';
+
+  constructor(kind: 'load' | 'persist', reason: string, options?: ErrorOptions) {
+    super(`Registry ${kind} failed: ${reason}`, options);
+    this.name = 'RegistryStorageError';
+    this.kind = kind;
+  }
+}
+
 export class RelayMachineRegistry {
   private readonly records = new Map<string, MachineRecord>();
   private readonly statePath?: string;
@@ -92,6 +102,9 @@ export class RelayMachineRegistry {
   private readonly log?: RelayLogger;
   private readonly persistDebounceMs: number;
   private storageError?: string;
+  private loadFailed = false;
+  private stateVersion = 0;
+  private persistedVersion = 0;
   private persistTimer?: NodeJS.Timeout;
   private pendingAsyncPersist = false;
   private activePersistPromise: Promise<void> | null = null;
@@ -129,7 +142,14 @@ export class RelayMachineRegistry {
   get(machineId: string): MachineRecord | undefined { return this.records.get(machineId.toLowerCase()); }
   size(): number { return this.records.size; }
 
+  private assertStorageWritable(): void {
+    if (this.statePath && this.loadFailed) {
+      throw new RegistryStorageError('load', this.storageError ?? 'registry state failed to load');
+    }
+  }
+
   register(input: RegisterMachineInput = {}): RegisteredMachineResult {
+    this.assertStorageWritable();
     if (this.records.size >= this.maxMachines) throw new Error(`Machine registry capacity reached (max ${this.maxMachines})`);
     const machineId = (input.machineId ?? generateMachineId()).toLowerCase();
     if (isReservedMachineId(machineId)) throw new Error(`Reserved machineId: ${machineId}`);
@@ -141,14 +161,34 @@ export class RelayMachineRegistry {
 
     const createdAt = this.now().toISOString();
     const meta = { ...(input.accountId ? { accountId: input.accountId } : {}), ...(input.label ? { label: input.label } : {}) };
+    const prevVersion = this.stateVersion;
     this.records.set(machineId, { machineId, secretHash: hashMachineSecret(machineSecret), ...meta, createdAt });
-    this.persistToDiskSync();
+    this.stateVersion++;
+    try {
+      this.persistToDiskSync();
+    } catch (err) {
+      this.records.delete(machineId);
+      this.stateVersion = prevVersion;
+      throw err;
+    }
     return { machineId, machineSecret, ...meta, createdAt };
   }
 
   delete(machineId: string): boolean {
-    if (!this.records.delete(machineId.toLowerCase())) return false;
-    this.persistToDiskSync();
+    this.assertStorageWritable();
+    const normalized = machineId.toLowerCase();
+    const existing = this.records.get(normalized);
+    if (!existing) return false;
+    const prevVersion = this.stateVersion;
+    this.records.delete(normalized);
+    this.stateVersion++;
+    try {
+      this.persistToDiskSync();
+    } catch (err) {
+      this.records.set(normalized, existing);
+      this.stateVersion = prevVersion;
+      throw err;
+    }
     return true;
   }
 
@@ -157,31 +197,43 @@ export class RelayMachineRegistry {
     nextSecret?: string,
     options?: RotateSecretOptions,
   ): RotatedMachineSecretResult | null {
+    this.assertStorageWritable();
     const normalized = machineId.toLowerCase();
-    const record = this.records.get(normalized);
-    if (!record) return null;
+    const existing = this.records.get(normalized);
+    if (!existing) return null;
     const machineSecret = nextSecret ?? generateMachineSecret();
     if (machineSecret.length < 16) throw new Error('machineSecret must be at least 16 characters');
 
     const nowDate = this.now();
     const graceWindowMs = Math.max(0, options?.graceWindowMs ?? DEFAULT_SECRET_ROTATION_GRACE_MS);
-    const oldHash = record.secretHash;
-    record.secretHash = hashMachineSecret(machineSecret);
+    const nextRecord: MachineRecord = {
+      ...existing,
+      secretHash: hashMachineSecret(machineSecret),
+    };
 
     if (graceWindowMs > 0) {
-      record.previousSecretHash = oldHash;
-      record.previousSecretExpiresAt = new Date(nowDate.getTime() + graceWindowMs).toISOString();
+      nextRecord.previousSecretHash = existing.secretHash;
+      nextRecord.previousSecretExpiresAt = new Date(nowDate.getTime() + graceWindowMs).toISOString();
     } else {
-      delete record.previousSecretHash;
-      delete record.previousSecretExpiresAt;
+      delete nextRecord.previousSecretHash;
+      delete nextRecord.previousSecretExpiresAt;
     }
 
-    this.persistToDiskSync();
+    const prevVersion = this.stateVersion;
+    this.records.set(normalized, nextRecord);
+    this.stateVersion++;
+    try {
+      this.persistToDiskSync();
+    } catch (err) {
+      this.records.set(normalized, existing);
+      this.stateVersion = prevVersion;
+      throw err;
+    }
     return {
       machineId: normalized,
       machineSecret,
       rotatedAt: nowDate.toISOString(),
-      ...(record.previousSecretExpiresAt ? { previousSecretExpiresAt: record.previousSecretExpiresAt } : {}),
+      ...(nextRecord.previousSecretExpiresAt ? { previousSecretExpiresAt: nextRecord.previousSecretExpiresAt } : {}),
     };
   }
 
@@ -204,6 +256,8 @@ export class RelayMachineRegistry {
     const record = this.records.get(machineId.toLowerCase());
     if (!record) return;
     record.lastSeenAt = this.now().toISOString();
+    if (this.loadFailed) return;
+    this.stateVersion++;
     this.schedulePersist();
   }
 
@@ -214,7 +268,7 @@ export class RelayMachineRegistry {
   }
 
   schedulePersist(): void {
-    if (!this.statePath) return;
+    if (!this.statePath || this.loadFailed) return;
     this.pendingAsyncPersist = true;
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => {
@@ -227,7 +281,9 @@ export class RelayMachineRegistry {
   async flush(): Promise<void> {
     if (this.persistTimer) { clearTimeout(this.persistTimer); this.persistTimer = undefined; }
     if (this.activePersistPromise) await this.activePersistPromise;
-    if (this.pendingAsyncPersist && this.statePath) await this.triggerAsyncPersist();
+    if (!this.loadFailed && this.statePath && (this.pendingAsyncPersist || this.persistedVersion < this.stateVersion)) {
+      await this.triggerAsyncPersist();
+    }
   }
 
   private serializeState(): string {
@@ -238,29 +294,48 @@ export class RelayMachineRegistry {
     return `${this.statePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   }
 
-  private recordStorageError(kind: 'load' | 'persist', err: unknown): void {
+  private recordStorageError(kind: 'load' | 'persist', err: unknown): string {
     const reason = err instanceof Error ? err.message : String(err);
     this.storageError = `${kind}_failed: ${reason}`;
     this.log?.({ level: 'error', event: `registry_${kind}_failed`, reason });
+    return reason;
   }
 
   private triggerAsyncPersist(): Promise<void> {
-    if (!this.statePath) return Promise.resolve();
+    if (!this.statePath || this.loadFailed) return Promise.resolve();
     if (this.activePersistPromise) {
       this.pendingAsyncPersist = true;
       return this.activePersistPromise;
     }
     this.activePersistPromise = (async () => {
-      while (this.pendingAsyncPersist) {
+      while (!this.loadFailed && (this.pendingAsyncPersist || this.persistedVersion < this.stateVersion)) {
         this.pendingAsyncPersist = false;
+        const snapshotVersion = this.stateVersion;
+        const payload = this.serializeState();
+        const tmp = this.tmpFilePath();
+        let handle: fsPromises.FileHandle | undefined;
         try {
           await fsPromises.mkdir(path.dirname(this.statePath!), { recursive: true, mode: 0o700 });
-          const tmp = this.tmpFilePath();
-          await fsPromises.writeFile(tmp, this.serializeState(), { encoding: 'utf8', mode: 0o600 });
-          await fsPromises.rename(tmp, this.statePath!);
+          handle = await fsPromises.open(tmp, 'wx', 0o600);
+          await handle.writeFile(payload, 'utf8');
+          await handle.sync();
+          await handle.close();
+          handle = undefined;
+
+          // Atomic rename runs synchronously on the main JS event loop so no sync
+          // register/rotate/delete can interleave between the version check and rename.
+          if (this.loadFailed || snapshotVersion !== this.stateVersion) {
+            await fsPromises.unlink(tmp).catch(() => undefined);
+            continue;
+          }
+          fs.renameSync(tmp, this.statePath!);
+          this.persistedVersion = snapshotVersion;
           this.storageError = undefined;
         } catch (err) {
+          if (handle) await handle.close().catch(() => undefined);
+          await fsPromises.unlink(tmp).catch(() => undefined);
           this.recordStorageError('persist', err);
+          break;
         }
       }
     })().finally(() => {
@@ -272,14 +347,24 @@ export class RelayMachineRegistry {
   private loadFromDisk(): void {
     if (!this.statePath) return;
     try {
-      if (!fs.existsSync(this.statePath)) return;
-      const parsed = JSON.parse(fs.readFileSync(this.statePath, 'utf8')) as { machines?: MachineRecord[] };
-      if (!Array.isArray(parsed.machines)) {
-        this.storageError = 'Registry state file missing machines array';
-        this.log?.({ level: 'error', event: 'registry_load_failed', reason: this.storageError });
+      let raw: string;
+      try {
+        raw = fs.readFileSync(this.statePath, 'utf8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          this.loadFailed = false;
+          this.storageError = undefined;
+          return;
+        }
+        throw err;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray((parsed as { machines?: unknown }).machines)) {
+        this.loadFailed = true;
+        this.recordStorageError('load', 'Registry state file missing machines array');
         return;
       }
-      for (const m of parsed.machines) {
+      for (const m of (parsed as { machines: MachineRecord[] }).machines) {
         if (m && isValidMachineId(m.machineId) && typeof m.secretHash === 'string' && SHA256_HEX_RE.test(m.secretHash)) {
           const hasValidPrev =
             typeof m.previousSecretHash === 'string' &&
@@ -292,29 +377,43 @@ export class RelayMachineRegistry {
             ...(hasValidPrev ? { previousSecretHash: m.previousSecretHash, previousSecretExpiresAt: m.previousSecretExpiresAt } : {}),
             ...(m.accountId ? { accountId: m.accountId } : {}),
             ...(m.label ? { label: m.label } : {}),
-            createdAt: m.createdAt,
+            createdAt: typeof m.createdAt === 'string' ? m.createdAt : this.now().toISOString(),
             ...(m.lastSeenAt ? { lastSeenAt: m.lastSeenAt } : {}),
           });
         }
       }
+      this.loadFailed = false;
       this.storageError = undefined;
     } catch (err) {
+      this.loadFailed = true;
       this.recordStorageError('load', err);
     }
   }
 
   private persistToDiskSync(): void {
     if (!this.statePath) return;
+    this.assertStorageWritable();
     if (this.persistTimer) { clearTimeout(this.persistTimer); this.persistTimer = undefined; }
     this.pendingAsyncPersist = false;
+    const targetVersion = this.stateVersion;
+    const payload = this.serializeState();
+    const tmp = this.tmpFilePath();
+    let fd: number | undefined;
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-      const tmp = this.tmpFilePath();
-      fs.writeFileSync(tmp, this.serializeState(), { encoding: 'utf8', mode: 0o600 });
+      fd = fs.openSync(tmp, 'wx', 0o600);
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
       fs.renameSync(tmp, this.statePath);
+      this.persistedVersion = targetVersion;
       this.storageError = undefined;
     } catch (err) {
-      this.recordStorageError('persist', err);
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      const reason = this.recordStorageError('persist', err);
+      throw new RegistryStorageError('persist', reason, { cause: err });
     }
   }
 }

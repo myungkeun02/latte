@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   createApnsService,
+  createHttp2ApnsTransport,
   parseRetryAfterSec,
   shouldClearApnsToken,
   type ApnsRawRequest,
@@ -442,5 +443,268 @@ describe('ApnsService', () => {
       'background:dev-wait:abc123',
     ]);
     apnsQueue.close();
+  });
+
+  it('enforces per-device and global APNs queue caps and allows dismiss to free queued alert slots', async () => {
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>((r) => { releaseFirst = r; });
+    let releaseSecondDevice!: () => void;
+    const secondBlocked = new Promise<void>((r) => { releaseSecondDevice = r; });
+    let firstStarted!: () => void;
+    const onFirstStarted = new Promise<void>((r) => { firstStarted = r; });
+    let secondStarted!: () => void;
+    const onSecondStarted = new Promise<void>((r) => { secondStarted = r; });
+
+    const dispatched: Array<{ token: string; kind: string; collapseId?: string }> = [];
+    const apns = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      dryRun: true,
+      maxQueuePerDevice: 2,
+      maxTotalQueued: 3,
+      mockHandler: async (_raw, push) => {
+        dispatched.push({ token: push.token, kind: push.kind, collapseId: push.collapseId });
+        if (push.token === 'dev-cap-A-12345678' && dispatched.length === 1) {
+          firstStarted();
+          await firstBlocked;
+        } else if (push.token === 'dev-cap-B-12345678') {
+          secondStarted();
+          await secondBlocked;
+        }
+        return { status: 200, apnsId: `id-${dispatched.length}` };
+      },
+    });
+
+    // 1. Fill device A to maxQueuePerDevice=2 (1 in-flight + 1 queued)
+    const pA1 = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-cap-A-12345678',
+      environment: 'production',
+      collapseId: 'keep-me',
+      alert: { title: 'A1', body: 'In flight' },
+    });
+    await onFirstStarted;
+
+    const pA2 = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-cap-A-12345678',
+      environment: 'production',
+      collapseId: 'cancel-me',
+      alert: { title: 'A2', body: 'Queued' },
+    });
+
+    // 3rd push to device A hits per-device cap -> immediate 429 PushQueueFull
+    const pA3Rejected = await apns.sendPush({
+      kind: 'alert',
+      token: 'dev-cap-A-12345678',
+      environment: 'production',
+      alert: { title: 'A3', body: 'Overflow' },
+    });
+    expect(pA3Rejected).toMatchObject({
+      ok: false,
+      status: 429,
+      reason: 'PushQueueFull',
+      shouldClearToken: false,
+      retryAfterSec: 1,
+    });
+
+    // 2. Device B takes the 3rd global slot (total=3 == maxTotalQueued)
+    const pB1 = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-cap-B-12345678',
+      environment: 'production',
+      alert: { title: 'B1', body: 'Other device' },
+    });
+    await onSecondStarted;
+
+    // 3. Device C hits global cap -> immediate 429 PushQueueFull
+    const pC1Rejected = await apns.sendPush({
+      kind: 'alert',
+      token: 'dev-cap-C-12345678',
+      environment: 'production',
+      alert: { title: 'C1', body: 'Global overflow' },
+    });
+    expect(pC1Rejected).toMatchObject({
+      ok: false,
+      status: 429,
+      reason: 'PushQueueFull',
+      shouldClearToken: false,
+      retryAfterSec: 1,
+    });
+
+    // 4. Dismiss targeting queued alert A2 frees A2's slot FIRST so dismiss is accepted even when full
+    const pDismiss = apns.sendPush({
+      kind: 'background',
+      token: 'dev-cap-A-12345678',
+      environment: 'production',
+      collapseId: 'cancel-me',
+      data: { action: 'dismiss', collapseId: 'cancel-me' },
+    });
+    expect(await pA2).toMatchObject({ ok: true, status: 204, reason: 'CancelledByDismiss' });
+
+    releaseFirst();
+    releaseSecondDevice();
+    const [rA1, rB1, rDismiss] = await Promise.all([pA1, pB1, pDismiss]);
+    expect(rA1.ok).toBe(true);
+    expect(rB1.ok).toBe(true);
+    expect(rDismiss.ok).toBe(true);
+    expect(dispatched).toEqual([
+      { token: 'dev-cap-A-12345678', kind: 'alert', collapseId: 'keep-me' },
+      { token: 'dev-cap-B-12345678', kind: 'alert', collapseId: undefined },
+      { token: 'dev-cap-A-12345678', kind: 'background', collapseId: 'cancel-me' },
+    ]);
+    expect(apns.getQueueStats?.()).toEqual({ queued: 0, devices: 0 });
+    apns.close();
+  });
+
+  it('wakes an active alert sleeping in 429 backoff immediately when a matching dismiss arrives', async () => {
+    let calls = 0;
+    let firstAttemptDone!: () => void;
+    const onFirstAttempt = new Promise<void>((r) => { firstAttemptDone = r; });
+
+    const apns = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      dryRun: true,
+      retryBaseDelayMs: 30_000,
+      maxRetryAfterMs: 30_000,
+      mockHandler: (_raw, push) => {
+        calls++;
+        if (push.kind === 'alert') {
+          firstAttemptDone();
+          return { status: 429, reason: 'TooManyRequests', retryAfterSec: 30 };
+        }
+        return { status: 200, apnsId: 'dismiss-ok' };
+      },
+    });
+
+    const startedMs = Date.now();
+    const pAlert = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-wake-token-12345678',
+      environment: 'production',
+      collapseId: 'wait-wake-1',
+      alert: { title: 'Slow', body: '429 sleeping' },
+    });
+    await onFirstAttempt;
+    await new Promise((r) => setTimeout(r, 15));
+
+    const pDismiss = apns.sendPush({
+      kind: 'background',
+      token: 'dev-wake-token-12345678',
+      environment: 'production',
+      collapseId: 'wait-wake-1',
+      data: { action: 'dismiss', collapseId: 'wait-wake-1' },
+    });
+
+    const [alertRes, dismissRes] = await Promise.all([pAlert, pDismiss]);
+    expect(Date.now() - startedMs).toBeLessThan(2_000);
+    expect(alertRes).toMatchObject({ ok: true, status: 204, reason: 'CancelledByDismiss' });
+    expect(dismissRes).toMatchObject({ ok: true, status: 200, apnsId: 'dismiss-ok' });
+    expect(calls).toBe(2); // 1 initial 429 alert + 1 dismiss; NO retry after dismiss!
+    apns.close();
+  });
+
+  it('settles queued pushes with 503 ServiceClosed on close(), blocks post-close sends, and prevents retries after close()', async () => {
+    let releaseActive!: () => void;
+    const activeBlocked = new Promise<void>((r) => { releaseActive = r; });
+    let activeStarted!: () => void;
+    const onActiveStarted = new Promise<void>((r) => { activeStarted = r; });
+    let sleepStarted!: () => void;
+    const onSleepStarted = new Promise<void>((r) => { sleepStarted = r; });
+
+    const dispatched: string[] = [];
+    const apns = createApnsService({
+      bundleId: 'dev.axstudio.app',
+      dryRun: true,
+      retryBaseDelayMs: 30_000,
+      maxRetryAfterMs: 30_000,
+      transport: {
+        async send(req) {
+          dispatched.push(req.path);
+          if (req.path.includes('dev-close-A')) {
+            activeStarted();
+            await activeBlocked;
+            // Simulate transport teardown during close() -> must NOT trigger immediate retry!
+            return { status: 0, reason: 'TransportError' };
+          }
+          if (req.path.includes('dev-close-B')) {
+            sleepStarted();
+            return { status: 429, reason: 'TooManyRequests', retryAfterSec: 30 };
+          }
+          return { status: 200, apnsId: 'unexpected' };
+        },
+        close() {
+          releaseActive();
+        },
+      },
+    });
+
+    // 1. In-flight push on device A + 2 queued pushes behind it
+    const pA1 = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-close-A-12345678',
+      environment: 'production',
+      alert: { title: 'A1', body: 'Active' },
+    });
+    await onActiveStarted;
+
+    const pA2Queued = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-close-A-12345678',
+      environment: 'production',
+      alert: { title: 'A2', body: 'Queued 1' },
+    });
+    const pA3Queued = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-close-A-12345678',
+      environment: 'production',
+      alert: { title: 'A3', body: 'Queued 2' },
+    });
+
+    // 2. Push on device B sleeping in 429 backoff
+    const pB1Sleeping = apns.sendPush({
+      kind: 'alert',
+      token: 'dev-close-B-12345678',
+      environment: 'production',
+      alert: { title: 'B1', body: 'Sleeping' },
+    });
+    await onSleepStarted;
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Close service -> queued jobs settle immediately as 503 ServiceClosed, active jobs do not retry
+    apns.close();
+
+    const [rA1, rA2, rA3, rB1] = await Promise.all([pA1, pA2Queued, pA3Queued, pB1Sleeping]);
+    expect(rA2).toMatchObject({ ok: false, status: 503, reason: 'ServiceClosed', shouldClearToken: false });
+    expect(rA3).toMatchObject({ ok: false, status: 503, reason: 'ServiceClosed', shouldClearToken: false });
+    expect(rA1).toMatchObject({ ok: false, status: 503, reason: 'ServiceClosed', shouldClearToken: false });
+    expect(rB1).toMatchObject({ ok: false, status: 503, reason: 'ServiceClosed', shouldClearToken: false });
+
+    // Queued jobs and retries were NEVER dispatched
+    expect(dispatched).toEqual([
+      '/3/device/dev-close-A-12345678',
+      '/3/device/dev-close-B-12345678',
+    ]);
+
+    // Post-close sendPush fails immediately with 503 ServiceClosed without calling transport
+    const afterClose = await apns.sendPush({
+      kind: 'alert',
+      token: 'dev-close-C-12345678',
+      environment: 'production',
+      alert: { title: 'C1', body: 'After close' },
+    });
+    expect(afterClose).toMatchObject({ ok: false, status: 503, reason: 'ServiceClosed', shouldClearToken: false });
+    expect(dispatched).toHaveLength(2);
+    expect(apns.getQueueStats?.()).toEqual({ queued: 0, devices: 0 });
+
+    // Closed HTTP/2 transport refuses new sends without opening a new session
+    const h2 = createHttp2ApnsTransport();
+    h2.close();
+    const h2Res = await h2.send({
+      host: '127.0.0.1',
+      path: '/3/device/test',
+      headers: {},
+      body: '{}',
+    });
+    expect(h2Res).toEqual({ status: 503, reason: 'ServiceClosed' });
   });
 });

@@ -1,3 +1,4 @@
+import { DEFAULT_APNS_MAX_QUEUE_PER_DEVICE, DEFAULT_APNS_MAX_TOTAL_QUEUED } from './apns.js';
 import {
   CHUNK_SIZE_BYTES,
   DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE,
@@ -35,6 +36,8 @@ export interface RelayPushConfig {
     maxHttpStreamsPerMachine: number;
     maxWsStreamsPerMachine: number;
     maxConcurrentPushesPerMachine: number;
+    apnsMaxQueuePerDevice: number;
+    apnsMaxTotalQueued: number;
     httpStreamIdleTimeoutMs: number;
     clientWsPingIntervalMs: number;
     clientWsPongTimeoutMs: number;
@@ -73,6 +76,8 @@ const LIMIT_ENV_MAP: Record<keyof RelayPushConfig['limits'], [string, number]> =
   maxHttpStreamsPerMachine: ['RELAY_MAX_HTTP_STREAMS_PER_MACHINE', DEFAULT_MAX_HTTP_STREAMS_PER_MACHINE],
   maxWsStreamsPerMachine: ['RELAY_MAX_WS_STREAMS_PER_MACHINE', DEFAULT_MAX_WS_STREAMS_PER_MACHINE],
   maxConcurrentPushesPerMachine: ['RELAY_MAX_CONCURRENT_PUSHES_PER_MACHINE', 16],
+  apnsMaxQueuePerDevice: ['RELAY_APNS_MAX_QUEUE_PER_DEVICE', DEFAULT_APNS_MAX_QUEUE_PER_DEVICE],
+  apnsMaxTotalQueued: ['RELAY_APNS_MAX_TOTAL_QUEUED', DEFAULT_APNS_MAX_TOTAL_QUEUED],
   httpStreamIdleTimeoutMs: ['RELAY_HTTP_STREAM_IDLE_TIMEOUT_MS', 60_000],
   clientWsPingIntervalMs: ['RELAY_CLIENT_WS_PING_INTERVAL_MS', 30_000],
   clientWsPongTimeoutMs: ['RELAY_CLIENT_WS_PONG_TIMEOUT_MS', 10_000],

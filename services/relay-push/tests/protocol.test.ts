@@ -1,8 +1,9 @@
 import type http from 'node:http';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadConfigFromEnv } from '../src/config.js';
 import {
   decodeTunnelFrame,
@@ -246,6 +247,137 @@ describe('RelayMachineRegistry', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('fails closed on corrupt state file without overwriting disk or clearing storageError', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reg-corrupt-'));
+    const statePath = path.join(tmpDir, 'machines.json');
+    const corruptContent = '{"version":1,"machines":[{"broken';
+    fs.writeFileSync(statePath, corruptContent, 'utf8');
+
+    try {
+      const reg = new RelayMachineRegistry({
+        statePath,
+        seedMachines: [{ machineId: 'mac-seed01', machineSecret: 'seed-secret-1234567890' }],
+        persistDebounceMs: 10,
+      });
+      expect(reg.isHealthy()).toBe(false);
+      expect(reg.getStorageError()).toContain('load_failed');
+
+      // Mutations must fail closed instead of overwriting the damaged state file
+      expect(() => reg.register({ machineId: 'mac-new01' })).toThrow();
+      expect(reg.get('mac-new01')).toBeUndefined();
+      expect(() => reg.rotateSecret('mac-seed01')).toThrow();
+      expect(() => reg.delete('mac-seed01')).toThrow();
+      expect(reg.get('mac-seed01')).toBeDefined();
+
+      // Debounced touchLastSeen / flush must also never overwrite the corrupt file
+      reg.touchLastSeen('mac-seed01');
+      await reg.flush();
+
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(corruptContent);
+      expect(reg.isHealthy()).toBe(false);
+      expect(reg.getStorageError()).toContain('load_failed');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rolls back register, rotateSecret, and delete in memory when disk persistence fails', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reg-ro-'));
+    const subDir = path.join(tmpDir, 'state');
+    const statePath = path.join(subDir, 'machines.json');
+
+    try {
+      const reg = new RelayMachineRegistry({ statePath });
+      const m1 = reg.register({ machineId: 'mac-dur01' });
+      const beforeDisk = fs.readFileSync(statePath, 'utf8');
+
+      // Make directory read-only so creating temp files fails with EACCES
+      fs.chmodSync(subDir, 0o500);
+
+      // 1. register must throw and roll back memory
+      expect(() => reg.register({ machineId: 'mac-dur02' })).toThrow();
+      expect(reg.get('mac-dur02')).toBeUndefined();
+      expect(reg.size()).toBe(1);
+      expect(reg.isHealthy()).toBe(false);
+      expect(reg.getStorageError()).toContain('persist_failed');
+
+      // 2. rotateSecret must throw and preserve original secret hash in memory
+      expect(() => reg.rotateSecret('mac-dur01', 'new-secret-value-123456', { graceWindowMs: 0 })).toThrow();
+      expect(reg.verify('mac-dur01', m1.machineSecret)).toBe(true);
+      expect(reg.verify('mac-dur01', 'new-secret-value-123456')).toBe(false);
+
+      // 3. delete must throw and keep existing record in memory
+      expect(() => reg.delete('mac-dur01')).toThrow();
+      expect(reg.get('mac-dur01')).toBeDefined();
+      expect(reg.verify('mac-dur01', m1.machineSecret)).toBe(true);
+
+      // Disk state remains untouched and no stray .tmp files were left behind
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(beforeDisk);
+      expect(fs.readdirSync(subDir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+
+      // Recover once writable again
+      fs.chmodSync(subDir, 0o700);
+      const m2 = reg.register({ machineId: 'mac-dur02' });
+      expect(m2.machineId).toBe('mac-dur02');
+      expect(reg.isHealthy()).toBe(true);
+      expect(reg.getStorageError()).toBeUndefined();
+    } finally {
+      try { fs.chmodSync(subDir, 0o700); } catch { /* ignore */ }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents a stale in-flight async lastSeenAt persist from overwriting a newer sync mutation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-reg-race-'));
+    const statePath = path.join(tmpDir, 'machines.json');
+
+    let openEntered!: () => void;
+    const onOpenEntered = new Promise<void>((r) => { openEntered = r; });
+    let releaseOpen!: () => void;
+    const openGate = new Promise<void>((r) => { releaseOpen = r; });
+
+    const origOpen = fsPromises.open.bind(fsPromises);
+    let intercepted = false;
+    const openSpy = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (!intercepted) {
+        intercepted = true;
+        openEntered();
+        await openGate;
+      }
+      return origOpen(...args);
+    });
+
+    try {
+      const reg = new RelayMachineRegistry({ statePath, persistDebounceMs: 0 });
+      const m1 = reg.register({ machineId: 'mac-race01' });
+
+      // Start async persist for touchLastSeen (snapshot S1 captured before fsPromises.open)
+      reg.touchLastSeen('mac-race01');
+      const flushPromise = reg.flush();
+      await onOpenEntered;
+
+      // Synchronous mutations write newer snapshot S2 while S1 async persist is paused mid-flight
+      const m2 = reg.register({ machineId: 'mac-race02' });
+      const rotated = reg.rotateSecret('mac-race01', undefined, { graceWindowMs: 0 });
+      expect(rotated).not.toBeNull();
+
+      // Release stale async persist S1 -> must discard its tmp file and NOT overwrite S2
+      releaseOpen();
+      await flushPromise;
+
+      const reloaded = new RelayMachineRegistry({ statePath });
+      expect(reloaded.size()).toBe(2);
+      expect(reloaded.verify('mac-race02', m2.machineSecret)).toBe(true);
+      expect(reloaded.verify('mac-race01', rotated!.machineSecret)).toBe(true);
+      expect(reloaded.verify('mac-race01', m1.machineSecret)).toBe(false);
+      expect(fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      openSpy.mockRestore();
+      releaseOpen();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Config & Proxy Trust', () => {
@@ -259,10 +391,14 @@ describe('Config & Proxy Trust', () => {
       RELAY_ALLOW_OPEN_REGISTRATION: 'true',
       RELAY_MAX_MACHINES: '250',
       RELAY_METRICS_TOKEN: 'metrics-tok',
+      RELAY_APNS_MAX_QUEUE_PER_DEVICE: '12',
+      RELAY_APNS_MAX_TOTAL_QUEUED: '256',
     });
     expect(prodExplicit.allowOpenRegistration).toBe(true);
     expect(prodExplicit.limits.maxMachines).toBe(250);
     expect(prodExplicit.metricsToken).toBe('metrics-tok');
+    expect(prodExplicit.limits.apnsMaxQueuePerDevice).toBe(12);
+    expect(prodExplicit.limits.apnsMaxTotalQueued).toBe(256);
 
     const devDefaults = loadConfigFromEnv({ NODE_ENV: 'development' });
     expect(devDefaults.allowOpenRegistration).toBe(true);
