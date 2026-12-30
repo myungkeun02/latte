@@ -457,6 +457,7 @@ export function createCli(): Command {
   evalCmd
     .command('ablation')
     .description('Run an async skill ablation experiment (loo | additive | blind-fanout)')
+    .allowExcessArguments(false)
     .option('--mode <mode>', 'Ablation mode (loo | additive | blind-fanout)', 'loo')
     .option('--driver <driver>', 'Execution driver (mock | cli)', 'mock')
     .option('--cli-cmd <command>', 'External CLI executable when --driver cli')
@@ -503,6 +504,7 @@ export function createCli(): Command {
   evalCmd
     .command('bench')
     .description('Run the 12-case empirical skill benchmark suite')
+    .allowExcessArguments(false)
     .option('--driver <driver>', 'Execution driver (mock | cli)', 'mock')
     .option('--cli-cmd <command>', 'External CLI executable when --driver cli')
     .option('--cli-arg <arg>', 'Repeatable argument forwarded to --cli-cmd', (val: string, acc: string[]) => [...acc, val], [] as string[])
@@ -545,6 +547,7 @@ export function createCli(): Command {
   evalCmd
     .command('diff <baseline> <candidate>')
     .description('Diff two eval JSON reports for CI regression detection')
+    .allowExcessArguments(false)
     .option('--tolerance <delta>', 'Allowed pass-rate drop tolerance before flagging regression (0..1)', '0')
     .option('--fail-on-regression', 'Exit 1 when regressions are detected')
     .option('--out <file>', 'Write secret-masked JSON diff artifact (mode 0600)')

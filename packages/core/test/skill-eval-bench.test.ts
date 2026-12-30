@@ -722,5 +722,16 @@ describe('Async skill-eval-bench execution engine', () => {
     expect(improvedDiff.armRegressions).toEqual([]);
     expect(improvedDiff.improvements).toHaveLength(12);
     expect(improvedDiff.summary).toContain('CLEAN');
+
+    // 4) Dropped rule arm with all cases still present: report removedArms, not removedCases
+    const armCases = selectSkillBenchFixtures({ categories: ['evidence-gate'] });
+    const armRules = DEFAULT_SKILL_RULES.filter((r) => r.id === 'rule:evidence-gate' || r.id === 'rule:shift-left-gates');
+    const baseArm = await runSkillAblationSuite({ mode: 'additive', cases: armCases, rules: armRules, trials: 1 });
+    const droppedArm = await runSkillAblationSuite({ mode: 'additive', cases: armCases, rules: armRules.slice(0, 1), trials: 1 });
+    const droppedArmDiff = diffEvalReports(baseArm, droppedArm);
+    expect(droppedArmDiff.hasRegressions).toBe(true);
+    expect(droppedArmDiff.removedArms).toEqual(['with:rule:shift-left-gates']);
+    expect(droppedArmDiff.removedCases).toEqual([]);
+    expect(droppedArmDiff.summary).toContain('0 removed');
   });
 });
