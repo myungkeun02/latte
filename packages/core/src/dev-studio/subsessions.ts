@@ -48,6 +48,8 @@ export function inferWorkerRole(input: { role?: unknown; id?: string; title?: st
   const explicit = trimStr(input.role).toLowerCase();
   if (explicit === 'review' || explicit === 'reviewer') return 'review';
   if (explicit === 'implement' || explicit === 'impl' || explicit === 'worker') return 'implement';
+  if (explicit === 'formalize' || explicit === 'formalizer') return 'formalize';
+  if (explicit === 'perf' || explicit === 'perf-demon' || explicit === 'perf_demon' || explicit === 'benchmark') return 'perf';
   return (input.id && REVIEW_ID_RE.test(input.id)) || (input.title && REVIEW_TITLE_RE.test(input.title)) ? 'review' : 'implement';
 }
 
@@ -799,7 +801,7 @@ export class SubsessionDesk {
 
     const proposal: DevSubsessionProposal = {
       id: `sp-${crypto.randomUUID().slice(0, 8)}`, title, brief, model: childModel(args.ai, turn.model ?? ''),
-      worktree: args.worktree !== false, ...(feature ? { feature } : {}), ...(role === 'review' ? { role } : {}),
+      worktree: args.worktree !== false, ...(feature ? { feature } : {}), ...(role !== 'implement' ? { role } : {}),
       ...(branch ? { branch } : {}), state: 'pending', at: new Date().toISOString(),
     };
     (turn.proposals ??= []).push(proposal);

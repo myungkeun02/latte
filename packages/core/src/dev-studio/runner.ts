@@ -830,6 +830,7 @@ export class DevRunner {
     const loaded = await this.load(sessionId);
     if (!loaded) return false;
     const overlay = loaded.overlay, model = resolveDevModel(overlay?.model || loaded.summary.model);
+    if (overlay?.workerRole === 'formalize') return false;
     if (model.vendor === 'agy' || model.vendor === 'deepseek' || model.vendor === 'kimi' || (model.vendor === 'codex' && this.deps.codexEnabled === false)) return false;
     const repoPath = overlay?.repoPath || loaded.summary.repoPath || '';
     if (!repoPath || !isAllowedRepoPath(repoPath, this.userHome, this.deps.extraRoots ?? []) || !fsSync.existsSync(repoPath)) return false;
@@ -1061,7 +1062,7 @@ export class DevRunner {
           const freshPrompt = resumeId ? buildTurnPrompt({ ...base, resumed: false }) : undefined;
           const res = await this.runOne(input.sessionId, model, runPrompt, {
             repoPath, controller, images: paths, resumeId, mirrored: !!resumeId && resumeId === loaded.externalId,
-            ...(pluginHit.matched && pluginHit.command.readOnly ? { readOnly: true } : {}),
+            ...(overlay?.workerRole === 'formalize' || (pluginHit.matched && pluginHit.command.readOnly) ? { readOnly: true } : {}),
             ...(freshPrompt ? { freshPrompt } : {}), ...(projectBlockHash && !slash ? { projectBlockHash } : {}), ...(automatedRun ? { automated: true } : {}),
           });
           lastText = res.text; lastOk = res.ok; lastAborted = res.aborted === true; lastTurnId = res.turn.id; lastModelId = model.id; lastTurnToolText = toolOutputText(res.turn);

@@ -16,7 +16,7 @@ import { slugify } from './runner.js';
 import { computeDiff, deleteStudioSession, gitCmd, isAllowedRepoPath, parseDiffFiles } from './scanner.js';
 import { inspectWorktree, isAxWorktreePath, removeSessionWorktree } from './worktree-cleanup.js';
 import {
-  resolveDevModel,
+  DEV_VENDORS, resolveDevModel,
   type DevDiff, type DevFanoutCompare, type DevFanoutCompareVariant,
   type DevFanoutGroup, type DevFanoutSummary, type DevFanoutVariant, type DevSessionSummary,
 } from './types.js';
@@ -189,6 +189,129 @@ export interface FanoutPickResult {
   mergedCommit?: string; appliedHunks?: number; discarded: string[]; discardSkipped: { sessionId: string; reason: string }[];
 }
 
+export interface BlindFanoutPacket {
+  groupId: string;
+  prompt: string;
+  rubric: string;
+  variants: {
+    label: string;
+    status: DevFanoutVariant['status'];
+    diffStat: string;
+    files: DevDiff['files'];
+    patch: string;
+    truncated: boolean;
+    summarySnippet: string;
+  }[];
+}
+
+export interface BlindFanoutComparison {
+  packet: BlindFanoutPacket;
+  /** Retain locally until the reviewer has returned scores. */
+  revealMap: Record<string, Pick<DevFanoutVariant, 'sessionId' | 'model' | 'branch'>>;
+}
+
+// Horizontal separators only: a match must never span diff lines.
+const modelAliases = [
+  /(?:glm|minimax(?:[ ._\t-]*m)?|kimi(?:[ ._\t-]*k)?|qwen|grok)[ ._\t-]*\d+(?:[._-]\d+)?(?:[ ._\t-]+(?:pro|max|flash))?/,
+  /gpt[ ._\t-]*\d+(?:[._-]\d+)?(?:[ ._\t-]+(?:astra|luna|mini|nano|codex|pro))?/,
+  /gemini[ ._\t-]*\d+(?:[._-]\d+)?(?:[ ._\t-]+(?:pro|flash|neon|carbon|helium|hydrogen|ultra|high|medium|low|xhigh))*/,
+  /(?:claude[ ._\t-]*)?(?:opus|sonnet|haiku)[ ._\t-]*\d+(?:[._-]\d+)?(?:[ ._\t-]+(?:high|medium|low|xhigh))?/,
+  /deepseek[ ._\t-]*(?:v?\d+(?:[._-]\d+)?[ ._\t-]*)?(?:flash|pro|chat|reasoner)/,
+].map(pattern => pattern.source);
+
+function blindLiterals(values: Set<string>): string[] {
+  const literals = [...values].filter(Boolean).flatMap(value => [value, encodeURIComponent(value)]);
+  return [...new Set(literals)].sort((a, b) => b.length - a.length)
+    .map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+}
+
+/** Project onto an allowlist. Any variant's output may quote another worker's identity. */
+export function buildBlindFanoutPacket(compare: DevFanoutCompare, opts?: { seed?: string }): BlindFanoutComparison {
+  const { group, variants } = compare;
+  const identities = new Set<string>();
+  const names = new Set<string>();
+  const genericNames = new Set<string>([
+    ...DEV_VENDORS, 'GLM', 'MiniMax', 'Anthropic', 'OpenAI', 'Google', 'Antigravity', 'Moonshot', 'xAI', 'Alibaba',
+    'Opus', 'Sonnet', 'Haiku', 'GPT', 'Neon', '클로드', '코덱스', '제미나이', '오푸스', '소넷', '하이쿠',
+  ]);
+  const models = new Set<string>();
+  function addLabel(label: string) {
+    for (const value of [label, ...label.split(/[·:/]/)]) {
+      const part = value.trim();
+      if (!part || part === 'default') continue;
+      // Bare family names such as GPT must not preempt a versioned alias.
+      if (/^[a-z]+$/i.test(part)) genericNames.add(part);
+      else names.add(part);
+    }
+  }
+  for (const v of [...group.variants, ...variants.map(item => item.variant)]) {
+    models.add(v.model);
+    identities.add(v.sessionId);
+    identities.add(v.branch);
+    identities.add(v.worktreePath);
+    const slug = path.basename(v.worktreePath);
+    if (slug.length >= 4) identities.add(slug);
+  }
+  for (const { session, diff } of variants) {
+    if (diff.git?.branch) identities.add(diff.git.branch);
+    if (!session) continue;
+    models.add(session.model);
+    for (const model of session.participants ?? []) models.add(model);
+    identities.add(session.id);
+    identities.add(session.repoPath);
+    if (session.branch) identities.add(session.branch);
+    const header = /^\[([^\]]+)\]/.exec(session.title);
+    if (header) addLabel(header[1]!);
+  }
+  const exactModels = new Set(models);
+  for (const model of models) {
+    const { label } = resolveDevModel(model);
+    addLabel(model);
+    addLabel(label);
+    exactModels.add(label);
+    const id = model.split(/[:/]/).at(-1);
+    if (id && /\d/.test(id)) exactModels.add(id);
+  }
+  // Match paths before embedded model names. Bound model names to keep code identifiers intact.
+  const identifiers = blindLiterals(identities);
+  const matcher = (patterns: string[]) => new RegExp(
+    `(?<![A-Za-z0-9_])(?:${[...identifiers, ...patterns].join('|')})(?![A-Za-z0-9_])`, 'gi');
+  const signals = matcher([...blindLiterals(names), ...modelAliases, ...blindLiterals(genericNames)]);
+  const codeSignals = matcher([...blindLiterals(exactModels), ...modelAliases]);
+  // Only unprefixed metadata qualifies. A leading '+', '-' or space belongs to the diff.
+  const clean = (text: string) => text
+    .replace(/^(?:author|commit|committer|co-authored-by|signed-off-by|from):[^\r\n]*/gim, '[…]')
+    .replace(signals, '[…]');
+  // In code, a generic vendor alias such as "cursor" can be a real variable.
+  const cleanPatch = (patch: string) => patch.split('\n').map(line =>
+    /^[+ -]/.test(line) && !/^(?:---|\+\+\+) /.test(line)
+      ? line[0] + line.slice(1).replace(codeSignals, '[…]')
+      : clean(line)).join('\n');
+
+  const seed = opts?.seed ?? group.id;
+  const shuffled = variants.map((item, i) => ({
+    item, key: crypto.createHash('sha256').update(`${seed}:${i}`).digest('hex'),
+  })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const revealMap: BlindFanoutComparison['revealMap'] = {};
+  const packet: BlindFanoutPacket = {
+    groupId: clean(group.id),
+    prompt: clean(group.prompt),
+    rubric: 'Score each variant 0–5 for correctness, regression risk and test coverage. Cite patch evidence and rank by label.',
+    variants: shuffled.map(({ item: { variant, session, diff } }, i) => {
+      const label = `Variant ${String.fromCharCode(65 + i)}`;
+      const { sessionId, model, branch, status } = variant;
+      revealMap[label] = { sessionId, model, branch };
+      return {
+        label, status, diffStat: clean(diff.stat),
+        files: diff.files.map(({ path, status, additions, deletions }) => ({ path: clean(path), status, additions, deletions })),
+        patch: cleanPatch(diff.patch), truncated: diff.truncated,
+        summarySnippet: clean(session?.lastLine || session?.title?.replace(/^\[[^\]]+\]\s*/, '') || '').slice(0, 500),
+      };
+    }),
+  };
+  return { packet, revealMap };
+}
+
 export class FanoutDesk {
   private groups: DevFanoutGroup[] = [];
   private loaded = false;
@@ -353,6 +476,10 @@ export class FanoutDesk {
       return { variant, ...(session ? { session } : {}), diff };
     }));
     return { group: structuredClone(group), variants };
+  }
+
+  async blindCompare(groupId: string, opts?: { seed?: string }): Promise<BlindFanoutComparison> {
+    return buildBlindFanoutPacket(await this.compare(groupId), opts);
   }
 
   private async cleanDiscardVariant(group: DevFanoutGroup, v: DevFanoutVariant, force: boolean): Promise<{ ok: boolean; reason?: string }> {
