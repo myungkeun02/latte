@@ -708,5 +708,19 @@ describe('Async skill-eval-bench execution engine', () => {
     expect(droppedDiff.hasRegressions).toBe(true);
     expect(droppedDiff.removedCases).toHaveLength(11);
     expect(droppedDiff.summary).toContain('REGRESSION');
+
+    // 3) Different primary arm names (`no-rules` -> `bench`): pure improvement must be CLEAN, 0 removed
+    const noRulesBench = await runSkillBenchSuite({
+      cases: SKILL_EVAL_FIXTURES,
+      activeRules: [],
+      trials: 1,
+    });
+    const improvedDiff = diffEvalReports(noRulesBench, fullBench);
+    expect(improvedDiff.hasRegressions).toBe(false);
+    expect(improvedDiff.removedCases).toEqual([]);
+    expect(improvedDiff.removedArms).toEqual([]);
+    expect(improvedDiff.armRegressions).toEqual([]);
+    expect(improvedDiff.improvements).toHaveLength(12);
+    expect(improvedDiff.summary).toContain('CLEAN');
   });
 });

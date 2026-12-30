@@ -443,9 +443,14 @@ export function createCli(): Command {
   const evalCmd = program
     .command('eval')
     .description('Run empirical skill ablation suites, benchmark suites, and CI report diffs')
+    .allowExcessArguments(true)
     .exitOverride()
-    .action(() => {
-      console.error('Error [CLI_ARG_ERROR]: Missing eval subcommand. Expected one of: ablation, bench, diff');
+    .action((_opts: unknown, cmd: Command) => {
+      if (cmd.args.length > 0) {
+        console.error(`error: unknown command '${cmd.args[0]}'`);
+      } else {
+        console.error('Error [CLI_ARG_ERROR]: Missing eval subcommand. Expected one of: ablation, bench, diff');
+      }
       process.exitCode = 2;
     });
 

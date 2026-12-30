@@ -1620,15 +1620,49 @@ export function diffEvalReports(
   }
 
   const primaryComparison = compareArmCases(basePrimaryArm, candPrimaryArm, tolerance);
-  const allArmIds = [...new Set([...Object.keys(baseline.arms), ...Object.keys(candidate.arms)])].sort();
   const arms: EvalArmDiff[] = [];
   const armRegressions: string[] = [];
   const removedArms: string[] = [];
   const removedCasesSet = new Set<string>(primaryComparison.removedCases);
 
-  for (const armId of allArmIds) {
-    const bArm = baseline.arms[armId];
-    const cArm = candidate.arms[armId];
+  // Pair baseline's primary arm with candidate's primary arm FIRST (even when their arm IDs differ,
+  // e.g. `bench --no-rules` ("no-rules") vs `bench` ("bench")), before comparing remaining non-primary arms.
+  const primaryArmLabel = baseline.baselineArmId === candidate.baselineArmId
+    ? baseline.baselineArmId
+    : `${baseline.baselineArmId} -> ${candidate.baselineArmId}`;
+  const primaryDelta = Number((candPrimaryArm.passAt1 - basePrimaryArm.passAt1).toFixed(6));
+  const primaryRegressed =
+    primaryDelta < -tolerance ||
+    primaryComparison.regressions.length > 0 ||
+    primaryComparison.removedCases.length > 0;
+  let primaryStatus: EvalArmDiff['status'] = 'unchanged';
+  if (primaryRegressed) {
+    primaryStatus = 'regressed';
+    armRegressions.push(primaryArmLabel);
+  } else if (primaryDelta > tolerance || primaryComparison.improvements.length > 0) {
+    primaryStatus = 'improved';
+  }
+  arms.push({
+    armId: primaryArmLabel,
+    status: primaryStatus,
+    baselinePassAt1: basePrimaryArm.passAt1,
+    candidatePassAt1: candPrimaryArm.passAt1,
+    deltaPassAt1: primaryDelta,
+    baselineTokens: basePrimaryArm.tokens,
+    candidateTokens: candPrimaryArm.tokens,
+    deltaTokens: candPrimaryArm.tokens - basePrimaryArm.tokens,
+    regressions: primaryComparison.regressions,
+    removedCases: primaryComparison.removedCases,
+    improvements: primaryComparison.improvements,
+  });
+
+  const remainingBaseArmIds = new Set(Object.keys(baseline.arms).filter((id) => id !== baseline.baselineArmId));
+  const remainingCandArmIds = new Set(Object.keys(candidate.arms).filter((id) => id !== candidate.baselineArmId));
+  const remainingArmIds = [...new Set([...remainingBaseArmIds, ...remainingCandArmIds])].sort();
+
+  for (const armId of remainingArmIds) {
+    const bArm = remainingBaseArmIds.has(armId) ? baseline.arms[armId] : undefined;
+    const cArm = remainingCandArmIds.has(armId) ? candidate.arms[armId] : undefined;
     if (bArm && !cArm) {
       removedArms.push(armId);
       for (const cs of bArm.cases) removedCasesSet.add(cs.caseId);

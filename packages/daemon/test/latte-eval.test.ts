@@ -263,14 +263,22 @@ describe('latte eval CLI (ablation, bench, diff)', () => {
     // Removed cases (12 -> 1)
     const fullBench = path.join(dir, 'bench-full.json');
     const oneBench = path.join(dir, 'bench-one.json');
+    const noRulesBench = path.join(dir, 'bench-none-full.json');
     await runCliInProcess('eval', 'bench', '--trials', '1', '--out', fullBench);
+    await runCliInProcess('eval', 'bench', '--no-rules', '--trials', '1', '--out', noRulesBench);
     await runCliInProcess('eval', 'bench', '--trials', '1', '--cases', 'lander-exact-sha-and-batch-bisect', '--out', oneBench);
     const dropDiff = await runCliInProcess('eval', 'diff', fullBench, oneBench, '--fail-on-regression');
     expect(dropDiff.code).toBe(1);
     expect(dropDiff.stdout).toContain('REGRESSION');
+
+    // Pure improvement across different primary arm names (`no-rules` -> `bench`) must be CLEAN exit 0
+    const improveDiff = await runCliInProcess('eval', 'diff', noRulesBench, fullBench, '--fail-on-regression');
+    expect(improveDiff.code).toBe(0);
+    expect(improveDiff.stdout).toContain('CLEAN');
+    expect(improveDiff.stdout).not.toContain('REGRESSION');
   });
 
-  it('enforces CLI NIT polish: bare latte eval exits 2, empty --min-pass-rate exits 2, deduplicates --rules, prints driver', async () => {
+  it('enforces CLI NIT polish: bare latte eval exits 2, unknown eval subcommand reports unknown command, empty --min-pass-rate exits 2, deduplicates --rules, prints driver', async () => {
     // 1) bare `latte eval` exits 2 (in-process + subprocess)
     const bare = await runCliInProcess('eval');
     expect(bare.code).toBe(2);
@@ -280,6 +288,17 @@ describe('latte eval CLI (ablation, bench, diff)', () => {
       timeout: 30_000,
     }).catch((err: { code?: number }) => err);
     expect((bareSub as { code?: number }).code).toBe(2);
+
+    // 1b) `latte eval bogus` reports `unknown command 'bogus'` with exit 2
+    const bogus = await runCliInProcess('eval', 'bogus');
+    expect(bogus.code).toBe(2);
+    expect(bogus.stderr).toContain("unknown command 'bogus'");
+    const bogusSub = await execFileAsync(process.execPath, ['--import', 'tsx', cliPath, 'eval', 'bogus'], {
+      cwd: pkgRoot,
+      timeout: 30_000,
+    }).catch((err: { code?: number; stderr?: string }) => err);
+    expect((bogusSub as { code?: number }).code).toBe(2);
+    expect((bogusSub as { stderr?: string }).stderr).toContain("unknown command 'bogus'");
 
     // 2) empty --min-pass-rate "" exits 2
     const emptyRate = await runCliInProcess('eval', 'bench', '--min-pass-rate', '');
