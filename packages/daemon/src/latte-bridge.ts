@@ -329,7 +329,9 @@ export function createHubLatteBridge(opts: HubLatteBridgeOptions): DevStudioBrid
         name: p.name,
         repoPath: p.primaryRepo,
         host: p.host,
-        roleModels: p.roles ? Object.fromEntries(Object.entries(p.roles).filter((kv): kv is [string, string] => typeof kv[1] === 'string')) : undefined,
+        roles: structuredClone(p.roles),
+        worktree: p.worktree,
+        roleModels: { coordinator: p.roles.coordinator, lead: p.roles.coordinator, ...(p.roles.review[0] ? { review: p.roles.review[0] } : {}) },
         testCommand: p.testCommand,
         rules: p.notes ? [p.notes] : undefined,
       }));

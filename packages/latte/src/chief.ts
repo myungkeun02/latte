@@ -527,7 +527,7 @@ export class ChiefEngine {
     const projects = await this.bridge.listProjects().catch(() => []);
     if (projects.length) {
       parts.push(
-        `\nRegistered Projects:\n${projects.map((p) => `- ${p.id} (${p.name}): ${p.repoPath}${p.roleModels ? ` | models=${JSON.stringify(p.roleModels)}` : ''}${p.testCommand ? ` | test=\`${p.testCommand}\`` : ''}`).join('\n')}`,
+        `\nRegistered Projects:\n${projects.map((p) => `- ${p.id} (${p.name}): ${p.repoPath}${p.roles || p.roleModels ? ` | models=${JSON.stringify(p.roles ?? p.roleModels)}` : ''}${p.testCommand ? ` | test=\`${p.testCommand}\`` : ''}`).join('\n')}`,
       );
     }
 

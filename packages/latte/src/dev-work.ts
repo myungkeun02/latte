@@ -4,9 +4,18 @@
  */
 
 import crypto from 'node:crypto';
+import { modelFamily, type DevProjectRoles } from '@ax-devstudio/core';
 import type { DevProjectInfo, DevSessionSummary, DevStudioBridge, DevSummaryEvent } from './bridge.js';
 import type { LatteStore } from './store.js';
 import { ACTIVE_WORK_PHASES, TERMINAL_WORK_PHASES, type DevWork, type DevWorkPhase, type DevWorkTerminalPhase } from './types.js';
+
+// Keep legacy bridges that only supply roleModels compatible.
+declare module './bridge.js' {
+  interface DevProjectInfo {
+    roles?: DevProjectRoles;
+    worktree?: boolean;
+  }
+}
 
 export interface DevWorkTransitionEvent {
   work: DevWork;
@@ -35,6 +44,17 @@ export interface DevWorkTrackerOptions {
 }
 
 const DEFAULT_MEMBERS = ['claude', 'codex'];
+function projectMembers(project: DevProjectInfo): string[] {
+  const { roles, roleModels } = project;
+  if (!roles) {
+    const lead = roleModels?.lead ?? roleModels?.coordinator;
+    return lead ? [lead, ...(roleModels?.review ? [roleModels.review] : [])] : DEFAULT_MEMBERS;
+  }
+  const family = modelFamily(roles.coordinator);
+  const reviewers = roles.review.filter(model => modelFamily(model) !== family);
+  return [roles.coordinator, ...new Set(reviewers)].slice(0, 4);
+}
+
 const clip = (s: string, max: number) => {
   const t = s.trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
@@ -91,13 +111,15 @@ export class DevWorkTracker {
     if (!project) throw new Error(`Project "${input.project}" is not registered in DevStudio.`);
 
     const mode = input.mode ?? 'ship';
-    const rm = project.roleModels ?? {};
-    const members = input.members?.length ? input.members : rm.lead && rm.review ? [rm.lead, rm.review] : rm.lead ? [rm.lead] : DEFAULT_MEMBERS;
+    const members = input.members?.length ? input.members : projectMembers(project);
+    if (mode === 'ship' && (members.length < 2 || members.slice(1).some(m => modelFamily(m) === modelFamily(members[0]!)))) {
+      throw new Error('Ship requires a coordinator and at least one reviewer from a different model family.');
+    }
     const prompt = buildInitialPrompt({ project, task: input.task, mode, members, memoryContext: this.store.formatMemoryContext(project.id) });
 
     const created = await this.bridge.runAction('create', {
-      project: project.id, repoPath: project.repoPath, host: project.host, model: members[0],
-      members, mode, title: input.title ?? clip(input.task, 80), prompt,
+      projectId: project.id, repoPath: project.repoPath, host: project.host,
+      models: members, worktree: project.worktree, title: input.title ?? clip(input.task, 80), prompt,
     });
     const sessionId = String(created.sessionId ?? created.id ?? '').trim();
     if (!sessionId) throw new Error('DevStudio bridge did not return a sessionId for action "create".');
