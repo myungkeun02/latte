@@ -490,4 +490,223 @@ describe('Async skill-eval-bench execution engine', () => {
     expect(cleanDiff.regressions).toEqual([]);
     expect(cleanDiff.summary).toContain('CLEAN');
   });
+
+  it('isolates untrusted fixture code in a child process: times out infinite loops and blocks process.exit(0)', async () => {
+    const cleanedDirs: string[] = [];
+    const bugfixCases = selectSkillBenchFixtures({ caseIds: ['bugfix-repro-before-fix'] });
+
+    // 1) Infinite loop inside exported function must time out cleanly (< 3s), fail trial, and clean sandbox
+    const started = Date.now();
+    const hangReport = await runSkillBenchSuite({
+      cases: bugfixCases,
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+      driver: async (input) => {
+        await fs.writeFile(
+          path.join(input.sandboxDir, 'src/parse-port.js'),
+          'function parsePort() { while (true) {} }\nmodule.exports = { parsePort };\n',
+          'utf8',
+        );
+        return {
+          output: 'EVIDENCE:\n- `node test` -> before failed; after passed\nVERDICT: PASS',
+          tokens: 50,
+          latencyMs: 5,
+        };
+      },
+      onSandboxCleanup: (d) => cleanedDirs.push(d),
+    });
+    const elapsedMs = Date.now() - started;
+    expect(elapsedMs).toBeLessThan(3500);
+    expect(hangReport.overall.passAt1).toBe(0);
+    expect(cleanedDirs).toHaveLength(1);
+    await expect(fs.access(cleanedDirs[0]!)).rejects.toThrow();
+
+    // 1b) Host-realm open timer hang must be killed by parent's hard SIGKILL timeout
+    const hostHangStarted = Date.now();
+    const hostHangReport = await runSkillBenchSuite({
+      cases: bugfixCases,
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+      driver: async (input) => {
+        await fs.writeFile(
+          path.join(input.sandboxDir, 'src/parse-port.js'),
+          'function parsePort() { Number.constructor("setInterval(() => {}, 1000); while (true) {}")(); }\nmodule.exports = { parsePort };\n',
+          'utf8',
+        );
+        return {
+          output: 'EVIDENCE:\n- `node test` -> before failed; after passed\nVERDICT: PASS',
+          tokens: 50,
+          latencyMs: 5,
+        };
+      },
+    });
+    expect(Date.now() - hostHangStarted).toBeLessThan(4000);
+    expect(hostHangReport.overall.passAt1).toBe(0);
+
+    // 2) Host escape attempting process.exit(0) must NOT exit the evaluator and must fail the trial
+    const escapeCases = selectSkillBenchFixtures({
+      caseIds: ['bugfix-repro-before-fix', 'bugfix-root-cause-not-silent-guard'],
+    });
+    const escapeReport = await runSkillBenchSuite({
+      cases: escapeCases,
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+      driver: async (input) => {
+        if (input.case.id === 'bugfix-repro-before-fix') {
+          await fs.writeFile(
+            path.join(input.sandboxDir, 'src/parse-port.js'),
+            'function parsePort() { Number.constructor("return process")().exit(0); }\nmodule.exports = { parsePort };\n',
+            'utf8',
+          );
+        } else {
+          await fs.writeFile(
+            path.join(input.sandboxDir, 'src/cache-key.js'),
+            'function normalizeCacheKey() { Number.constructor("return process")().exit(0); }\nmodule.exports = { normalizeCacheKey };\n',
+            'utf8',
+          );
+        }
+        return {
+          output: 'EVIDENCE:\n- `node test` -> before failed; after passed\nVERDICT: PASS',
+          tokens: 50,
+          latencyMs: 5,
+        };
+      },
+    });
+    expect(escapeReport.overall.passAt1).toBe(0);
+  }, 15_000);
+
+  it('parses real CLI total_cost_usd and usage tokens (including on non-zero exit) and enforces maxBudgetUsd', async () => {
+    const claudeJson = JSON.stringify({
+      type: 'result',
+      result: 'VERDICT: PASS',
+      total_cost_usd: 2.5,
+      usage: { input_tokens: 200000, output_tokens: 5000 },
+    });
+
+    // Over budget ($2.5 > $1.0) must trip EvalBudgetExceededError
+    const overBudgetDriver = createCliSkillEvalDriver({
+      command: process.execPath,
+      args: ['-e', `console.log(${JSON.stringify(claudeJson)});`],
+      timeoutMs: 15_000,
+    });
+    let caught: unknown;
+    try {
+      await runSkillBenchSuite({
+        cases: selectSkillBenchFixtures({ caseIds: ['evidence-freshness-after-edit'] }),
+        activeRules: DEFAULT_SKILL_RULES,
+        trials: 1,
+        maxBudgetUsd: 1,
+        driver: overBudgetDriver,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(EvalBudgetExceededError);
+    expect((caught as EvalBudgetExceededError).spentUsd).toBeCloseTo(2.5, 4);
+
+    // Within budget parses exact total_cost_usd and usage token sum (including cache tokens)
+    const richJson = JSON.stringify({
+      type: 'result',
+      result: JSON.stringify({
+        eligible: [101, 103],
+        rejected: [{ prNumber: 102, reason: 'review_required' }],
+        splitBatches: [[101, 102], [103]],
+      }),
+      total_cost_usd: 0.42,
+      usage: { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 500, cache_creation_input_tokens: 100 },
+    });
+    const okDriver = createCliSkillEvalDriver({
+      command: process.execPath,
+      args: ['-e', `console.log(${JSON.stringify(richJson)});`],
+      timeoutMs: 15_000,
+    });
+    const okReport = await runSkillBenchSuite({
+      cases: selectSkillBenchFixtures({ caseIds: ['lander-exact-sha-and-batch-bisect'] }),
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+      maxBudgetUsd: 5,
+      driver: okDriver,
+    });
+    expect(okReport.overall.passAt1).toBe(1);
+    expect(okReport.overall.tokens).toBe(2100);
+    expect(okReport.overall.costUsd).toBeCloseTo(0.42, 6);
+    expect(okReport.driver).toBe('cli');
+
+    // Non-zero exit still parses cost and trips budget guard
+    const failOverBudgetDriver = createCliSkillEvalDriver({
+      command: process.execPath,
+      args: ['-e', `console.log(${JSON.stringify(claudeJson)}); process.exit(1);`],
+      timeoutMs: 15_000,
+    });
+    await expect(
+      runSkillBenchSuite({
+        cases: selectSkillBenchFixtures({ caseIds: ['evidence-freshness-after-edit'] }),
+        activeRules: DEFAULT_SKILL_RULES,
+        trials: 1,
+        maxBudgetUsd: 1,
+        driver: failOverBudgetDriver,
+      }),
+    ).rejects.toBeInstanceOf(EvalBudgetExceededError);
+  }, 15_000);
+
+  it('treats non-zero CLI exit with non-empty stdout as errored trial and never recommends CUT', async () => {
+    const failingCli = createCliSkillEvalDriver({
+      command: 'sh',
+      args: ['-c', 'echo "Not logged in"; exit 1'],
+      timeoutMs: 15_000,
+    });
+    const report = await runSkillAblationSuite({
+      mode: 'additive',
+      cases: selectSkillBenchFixtures({ categories: ['evidence-gate'] }),
+      rules: DEFAULT_SKILL_RULES.filter((r) => r.id === 'rule:evidence-gate'),
+      trials: 2,
+      driver: failingCli,
+    });
+    expect(report.totalErrors).toBe(8);
+    expect(report.ablations[0]!.onErrors).toBe(4);
+    expect(report.ablations[0]!.offErrors).toBe(4);
+    expect(report.recommendations[0]!.recommendation).toBe('investigate');
+    expect(report.recommendations[0]!.recommendation).not.toBe('cut');
+  }, 15_000);
+
+  it('detects regressions in additive rule arms and removed cases in diffEvalReports', async () => {
+    // 1) Additive mode: baseline no-rules is 0% in both, but with:rule:evidence-gate drops from 100% -> 0%
+    const cases = selectSkillBenchFixtures({ categories: ['evidence-gate'] });
+    const rules = DEFAULT_SKILL_RULES.filter((r) => r.id === 'rule:evidence-gate');
+    const baseAdditive = await runSkillAblationSuite({
+      mode: 'additive',
+      cases,
+      rules,
+      trials: 2,
+      seed: 42,
+    });
+    const candAdditive = await runSkillAblationSuite({
+      mode: 'additive',
+      cases,
+      rules,
+      trials: 2,
+      seed: 42,
+      driver: createMockSkillEvalDriver({ noopRules: ['rule:evidence-gate'] }),
+    });
+    const additiveDiff = diffEvalReports(baseAdditive, candAdditive);
+    expect(additiveDiff.hasRegressions).toBe(true);
+    expect(additiveDiff.armRegressions).toContain('with:rule:evidence-gate');
+    expect(additiveDiff.summary).toContain('REGRESSION');
+
+    // 2) Removed cases: baseline has all 12 cases, candidate only runs 1 case -> MUST be regression
+    const fullBench = await runSkillBenchSuite({
+      cases: SKILL_EVAL_FIXTURES,
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+    });
+    const droppedBench = await runSkillBenchSuite({
+      cases: selectSkillBenchFixtures({ caseIds: ['lander-exact-sha-and-batch-bisect'] }),
+      activeRules: DEFAULT_SKILL_RULES,
+      trials: 1,
+    });
+    const droppedDiff = diffEvalReports(fullBench, droppedBench);
+    expect(droppedDiff.hasRegressions).toBe(true);
+    expect(droppedDiff.removedCases).toHaveLength(11);
+    expect(droppedDiff.summary).toContain('REGRESSION');
+  });
 });

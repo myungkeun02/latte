@@ -443,7 +443,11 @@ export function createCli(): Command {
   const evalCmd = program
     .command('eval')
     .description('Run empirical skill ablation suites, benchmark suites, and CI report diffs')
-    .exitOverride();
+    .exitOverride()
+    .action(() => {
+      console.error('Error [CLI_ARG_ERROR]: Missing eval subcommand. Expected one of: ablation, bench, diff');
+      process.exitCode = 2;
+    });
 
   evalCmd
     .command('ablation')

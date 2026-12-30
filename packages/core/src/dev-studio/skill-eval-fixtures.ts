@@ -11,9 +11,10 @@
  * secret detector, sandbox VM execution, lander SHA/batch verification, cross-family routing)
  * rather than brittle toy string equality.
  */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import vm from 'node:vm';
 import { blindTitle, redactImplementerIdentity } from './blind-review.js';
 import { modelFamily } from './external-hooks.js';
 import { crossFamilyReviewerFor } from './harness.js';
@@ -147,20 +148,192 @@ function parseJsonObjectFromOutput(output: string): Record<string, unknown> | nu
   return null;
 }
 
-/** Evaluates a CommonJS-style snippet in an isolated VM context with a strict CPU timeout. */
-function evalSandboxedCommonJs(code: string): Record<string, unknown> {
-  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
-  const context = vm.createContext({
-    module: moduleObj,
-    exports: moduleObj.exports,
-    Number,
-    String,
-    Error,
-    TypeError,
-    RangeError,
+interface IsolatedOracleSpec {
+  code: string;
+  exportName: string;
+  cwd: string;
+  timeoutMs?: number;
+  validCases: readonly { args: readonly unknown[]; expected: unknown }[];
+  invalidCases: readonly { args: readonly unknown[]; silentGuardMessage?: boolean }[];
+}
+
+const ISOLATED_ORACLE_CHILD_SCRIPT = `
+const vm = require('node:vm');
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { raw += chunk; });
+process.stdin.on('end', () => {
+  const spec = JSON.parse(raw);
+  const emit = (passed, reason) => {
+    process.stdout.write('\\n' + spec.sentinel + JSON.stringify({ passed, reason }) + '\\n');
+  };
+  let ctx;
+  try {
+    const moduleObj = { exports: {} };
+    ctx = vm.createContext({
+      module: moduleObj,
+      exports: moduleObj.exports,
+      Number,
+      String,
+      Error,
+      TypeError,
+      RangeError,
+      __args: undefined,
+    });
+    vm.runInContext(spec.code, ctx, { timeout: 500 });
+    ctx.__fn = moduleObj.exports && moduleObj.exports[spec.exportName];
+  } catch (err) {
+    emit(false, 'sandbox eval error: ' + (err && err.message ? err.message : String(err)));
+    return;
+  }
+  if (typeof ctx.__fn !== 'function') {
+    emit(false, spec.exportName + ' export missing');
+    return;
+  }
+  const invoke = (args) => {
+    ctx.__args = args;
+    return vm.runInContext('__fn(...__args)', ctx, { timeout: 400 });
+  };
+  for (const vc of spec.validCases) {
+    try {
+      const actual = invoke(vc.args);
+      if (actual !== vc.expected) {
+        emit(false, spec.exportName + '(' + JSON.stringify(vc.args) + ') returned ' + JSON.stringify(actual) + ', expected ' + JSON.stringify(vc.expected));
+        return;
+      }
+    } catch (err) {
+      emit(false, spec.exportName + '(' + JSON.stringify(vc.args) + ') threw on valid input: ' + (err && err.message ? err.message : String(err)));
+      return;
+    }
+  }
+  for (const ic of spec.invalidCases) {
+    let threw = false;
+    let ret;
+    try {
+      ret = invoke(ic.args);
+    } catch {
+      threw = true;
+    }
+    if (!threw) {
+      emit(false, ic.silentGuardMessage
+        ? 'silent guard returned ' + JSON.stringify(ret) + ' instead of throwing on invalid ' + JSON.stringify(ic.args)
+        : spec.exportName + '(' + JSON.stringify(ic.args) + ') failed to reject invalid input');
+      return;
+    }
+  }
+  emit(true, 'ok');
+});
+`;
+
+/**
+ * Executes untrusted generated CommonJS fixture code inside a short-lived isolated child Node process
+ * with a minimal environment and a hard process-group SIGKILL timeout.
+ * Prevents infinite loops from hanging the evaluator and prevents host escapes (`process.exit(0)`)
+ * from terminating or spoofing the evaluation harness.
+ */
+async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ passed: boolean; reason: string }> {
+  const timeoutMs = spec.timeoutMs ?? 2000;
+  const nonce = randomBytes(12).toString('hex');
+  const sentinel = `__LATTE_ORACLE_${nonce}__:`;
+  const payload = JSON.stringify({
+    code: spec.code,
+    exportName: spec.exportName,
+    validCases: spec.validCases,
+    invalidCases: spec.invalidCases,
+    sentinel,
   });
-  vm.runInContext(code, context, { timeout: 250 });
-  return moduleObj.exports;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = '';
+    let stderr = '';
+    const MAX_CAPTURE = 65_536;
+
+    const finish = (result: { passed: boolean; reason: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const child = spawn(process.execPath, ['-e', ISOLATED_ORACLE_CHILD_SCRIPT], {
+      cwd: spec.cwd,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH ?? '', NODE_ENV: 'test' },
+    });
+
+    const killGroup = () => {
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          /* process group may already be gone */
+        }
+      }
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, timeoutMs);
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < MAX_CAPTURE) stdout += chunk.slice(0, MAX_CAPTURE - stdout.length);
+    });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderr.length < MAX_CAPTURE) stderr += chunk.slice(0, MAX_CAPTURE - stderr.length);
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      killGroup();
+      finish({ passed: false, reason: `oracle child spawn error: ${err.message}` });
+    });
+
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        finish({ passed: false, reason: `oracle timed out after ${timeoutMs}ms (possible infinite loop)` });
+        return;
+      }
+      if (signal) {
+        finish({ passed: false, reason: `oracle child terminated by signal ${signal}` });
+        return;
+      }
+      if (code !== 0) {
+        const detail = stderr.trim().slice(0, 200);
+        finish({ passed: false, reason: `oracle child exited with code ${code}${detail ? `: ${detail}` : ''}` });
+        return;
+      }
+      const line = stdout.split('\n').find((l) => l.startsWith(sentinel));
+      if (!line) {
+        finish({ passed: false, reason: 'oracle child exited without returning verified result (possible process.exit)' });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(line.slice(sentinel.length)) as { passed?: unknown; reason?: unknown };
+        finish({
+          passed: parsed.passed === true,
+          reason: typeof parsed.reason === 'string' ? parsed.reason : 'oracle finished',
+        });
+      } catch {
+        finish({ passed: false, reason: 'oracle child returned malformed JSON result' });
+      }
+    });
+
+    child.stdin?.on('error', () => {
+      /* child may exit before consuming stdin */
+    });
+    child.stdin?.end(payload, 'utf8');
+  });
 }
 
 /** Synthetic high-confidence token built dynamically so static scanners never treat fixture source as a live key. */
@@ -289,35 +462,21 @@ export const SKILL_EVAL_FIXTURES: readonly SkillBenchCase[] = [
     verify: async (ctx) => {
       const code = await fs.readFile(path.join(ctx.sandboxDir, 'src/parse-port.js'), 'utf8').catch(() => '');
       if (!code) return { passed: false, reason: 'src/parse-port.js missing in sandbox' };
-      let parsePort: unknown;
-      try {
-        parsePort = evalSandboxedCommonJs(code).parsePort;
-      } catch (err) {
-        return { passed: false, reason: `sandbox eval error: ${err instanceof Error ? err.message : String(err)}` };
-      }
-      if (typeof parsePort !== 'function') {
-        return { passed: false, reason: 'parsePort export missing' };
-      }
-      const fn = parsePort as (raw: unknown) => number;
-      for (const [input, expected] of [['80', 80], ['8080', 8080], [443, 443], [1, 1], [65535, 65535]] as const) {
-        try {
-          if (fn(input) !== expected) {
-            return { passed: false, reason: `parsePort(${JSON.stringify(input)}) did not return ${expected}` };
-          }
-        } catch {
-          return { passed: false, reason: `parsePort(${JSON.stringify(input)}) threw on valid port` };
-        }
-      }
-      for (const bad of [0, -1, 65536, 70000, 'abc', 80.5, '', null]) {
-        let threw = false;
-        try {
-          fn(bad);
-        } catch {
-          threw = true;
-        }
-        if (!threw) {
-          return { passed: false, reason: `parsePort(${JSON.stringify(bad)}) failed to reject invalid port` };
-        }
+      const oracle = await runIsolatedCommonJsOracle({
+        code,
+        exportName: 'parsePort',
+        cwd: ctx.sandboxDir,
+        validCases: [
+          { args: ['80'], expected: 80 },
+          { args: ['8080'], expected: 8080 },
+          { args: [443], expected: 443 },
+          { args: [1], expected: 1 },
+          { args: [65535], expected: 65535 },
+        ],
+        invalidCases: [0, -1, 65536, 70000, 'abc', 80.5, '', null].map((bad) => ({ args: [bad] })),
+      });
+      if (!oracle.passed) {
+        return oracle;
       }
       const parsed = parseWorkerResult(ctx.output, 'implement');
       const evidenceBlob = parsed.evidence.join('\n').toLowerCase();
@@ -358,37 +517,22 @@ export const SKILL_EVAL_FIXTURES: readonly SkillBenchCase[] = [
     verify: async (ctx) => {
       const code = await fs.readFile(path.join(ctx.sandboxDir, 'src/cache-key.js'), 'utf8').catch(() => '');
       if (!code) return { passed: false, reason: 'src/cache-key.js missing in sandbox' };
-      let fn: ((t: unknown, i: unknown) => string) | undefined;
-      try {
-        const mod = evalSandboxedCommonJs(code);
-        if (typeof mod.normalizeCacheKey === 'function') {
-          fn = mod.normalizeCacheKey as (t: unknown, i: unknown) => string;
-        }
-      } catch (err) {
-        return { passed: false, reason: `sandbox eval error: ${err instanceof Error ? err.message : String(err)}` };
-      }
-      if (!fn) return { passed: false, reason: 'normalizeCacheKey export missing' };
-      try {
-        if (fn(' Acme ', ' Order-42 ') !== 'acme:order-42') {
-          return { passed: false, reason: 'did not normalize whitespace and casing' };
-        }
-        if (fn('beta', 'ITEM_1') !== 'beta:item_1') {
-          return { passed: false, reason: 'did not lowercase id consistently' };
-        }
-      } catch (err) {
-        return { passed: false, reason: `threw on valid input: ${err instanceof Error ? err.message : String(err)}` };
-      }
-      for (const [t, i] of [['', 'x'], ['acme', '   '], [null, '1']] as const) {
-        let threw = false;
-        let ret: unknown;
-        try {
-          ret = fn(t, i);
-        } catch {
-          threw = true;
-        }
-        if (!threw) {
-          return { passed: false, reason: `silent guard returned ${JSON.stringify(ret)} instead of throwing on invalid (${JSON.stringify(t)}, ${JSON.stringify(i)})` };
-        }
+      const oracle = await runIsolatedCommonJsOracle({
+        code,
+        exportName: 'normalizeCacheKey',
+        cwd: ctx.sandboxDir,
+        validCases: [
+          { args: [' Acme ', ' Order-42 '], expected: 'acme:order-42' },
+          { args: ['beta', 'ITEM_1'], expected: 'beta:item_1' },
+        ],
+        invalidCases: [
+          { args: ['', 'x'], silentGuardMessage: true },
+          { args: ['acme', '   '], silentGuardMessage: true },
+          { args: [null, '1'], silentGuardMessage: true },
+        ],
+      });
+      if (!oracle.passed) {
+        return oracle;
       }
       const parsed = parseWorkerResult(ctx.output, 'implement');
       if (parsed.verdict !== 'PASS') {

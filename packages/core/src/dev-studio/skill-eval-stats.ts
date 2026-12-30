@@ -297,6 +297,9 @@ export interface AblationRuleStatsInput {
   onTotal?: number;
   offPasses?: number;
   offTotal?: number;
+  /** Number of errored trials (e.g. non-zero CLI exit or runtime error) in each arm. */
+  onErrors?: number;
+  offErrors?: number;
 }
 
 export interface RecommendAblationV2Options {
@@ -378,8 +381,13 @@ export function recommendAblationCutsV2(
 
     let recommendation: AblationRecommendationV2['recommendation'];
     let reason: string;
+    const onErrors = item.onErrors ?? 0;
+    const offErrors = item.offErrors ?? 0;
 
-    if (item.n10 > 0 || regressedCaseIds.length > 0) {
+    if (onErrors > 0 || offErrors > 0) {
+      recommendation = 'investigate';
+      reason = `driver/runtime errors detected (onErrors=${onErrors}, offErrors=${offErrors}); cannot recommend cut/keep`;
+    } else if (item.n10 > 0 || regressedCaseIds.length > 0) {
       recommendation = 'investigate';
       reason = `regressions detected (n10=${item.n10}, cases=${regressedCaseIds.length})`;
     } else if (lift <= 0) {

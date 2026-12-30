@@ -211,4 +211,96 @@ describe('latte eval CLI (ablation, bench, diff)', () => {
     expect(outcome.exitCode).toBe(0);
     expect(outcome.data?.overall.passAt1).toBe(1);
   });
+
+  it('exits 1 and never recommends CUT when CLI driver exits non-zero with stdout', async () => {
+    const outPath = path.join(dir, 'cli-err.json');
+    const res = await runCliInProcess(
+      'eval', 'ablation',
+      '--mode', 'additive',
+      '--driver', 'cli',
+      '--cli-cmd', 'sh',
+      '--cli-arg', '-c',
+      '--cli-arg', 'echo "Not logged in"; exit 1',
+      '--trials', '1',
+      '--categories', 'evidence-gate',
+      '--rules', 'rule:evidence-gate',
+      '--out', outPath,
+    );
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain('driver=cli');
+    expect(res.stdout).toContain('INVESTIGATE');
+    expect(res.stdout).not.toContain('CUT');
+    const saved = JSON.parse(await fs.readFile(outPath, 'utf8'));
+    expect(saved.driver).toBe('cli');
+    expect(saved.totalErrors).toBeGreaterThan(0);
+    expect(saved.recommendations[0].recommendation).toBe('investigate');
+  });
+
+  it('exits 1 on eval diff --fail-on-regression for additive rule arm regressions and removed cases', async () => {
+    const baseAdd = path.join(dir, 'add-base.json');
+    const candAdd = path.join(dir, 'add-cand.json');
+    const baseRes = await runCliInProcess(
+      'eval', 'ablation', '--mode', 'additive', '--trials', '1',
+      '--categories', 'evidence-gate', '--rules', 'rule:evidence-gate', '--out', baseAdd,
+    );
+    expect(baseRes.code).toBe(0);
+    // Simulate additive regression on with:rule:evidence-gate via noopRules
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await runLatteEvalAblation({
+      mode: 'additive',
+      trials: 1,
+      categories: 'evidence-gate',
+      rules: 'rule:evidence-gate',
+      out: candAdd,
+      driverImpl: createMockSkillEvalDriver({ noopRules: ['rule:evidence-gate'] }),
+    });
+    vi.restoreAllMocks();
+
+    const addDiff = await runCliInProcess('eval', 'diff', baseAdd, candAdd, '--fail-on-regression');
+    expect(addDiff.code).toBe(1);
+    expect(addDiff.stdout).toContain('REGRESSION');
+
+    // Removed cases (12 -> 1)
+    const fullBench = path.join(dir, 'bench-full.json');
+    const oneBench = path.join(dir, 'bench-one.json');
+    await runCliInProcess('eval', 'bench', '--trials', '1', '--out', fullBench);
+    await runCliInProcess('eval', 'bench', '--trials', '1', '--cases', 'lander-exact-sha-and-batch-bisect', '--out', oneBench);
+    const dropDiff = await runCliInProcess('eval', 'diff', fullBench, oneBench, '--fail-on-regression');
+    expect(dropDiff.code).toBe(1);
+    expect(dropDiff.stdout).toContain('REGRESSION');
+  });
+
+  it('enforces CLI NIT polish: bare latte eval exits 2, empty --min-pass-rate exits 2, deduplicates --rules, prints driver', async () => {
+    // 1) bare `latte eval` exits 2 (in-process + subprocess)
+    const bare = await runCliInProcess('eval');
+    expect(bare.code).toBe(2);
+    const cliPath = path.join(pkgRoot, 'src/cli.ts');
+    const bareSub = await execFileAsync(process.execPath, ['--import', 'tsx', cliPath, 'eval'], {
+      cwd: pkgRoot,
+      timeout: 30_000,
+    }).catch((err: { code?: number }) => err);
+    expect((bareSub as { code?: number }).code).toBe(2);
+
+    // 2) empty --min-pass-rate "" exits 2
+    const emptyRate = await runCliInProcess('eval', 'bench', '--min-pass-rate', '');
+    expect(emptyRate.code).toBe(2);
+
+    // 3) duplicate --rules a,a deduplicated cleanly & driver printed in table and JSON
+    const dedup = await runCliInProcess(
+      'eval', 'ablation',
+      '--mode', 'loo',
+      '--trials', '1',
+      '--categories', 'evidence-gate',
+      '--rules', 'rule:evidence-gate,rule:evidence-gate',
+      '--json',
+    );
+    expect(dedup.code).toBe(0);
+    const parsed = JSON.parse(dedup.stdout);
+    expect(parsed.driver).toBe('mock');
+    expect(parsed.ablations).toHaveLength(1);
+
+    const benchTable = await runCliInProcess('eval', 'bench', '--trials', '1', '--cases', 'lander-exact-sha-and-batch-bisect');
+    expect(benchTable.code).toBe(0);
+    expect(benchTable.stdout).toContain('driver=mock');
+  }, 30_000);
 });

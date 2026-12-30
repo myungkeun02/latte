@@ -73,9 +73,12 @@ export interface SkillEvalDriverOutput {
   costUsd?: number;
   tools?: readonly DevTool[];
   exitCode?: number;
+  error?: string;
 }
 
-export type SkillEvalDriver = (input: SkillEvalDriverInput) => Promise<SkillEvalDriverOutput>;
+export type SkillEvalDriver = ((input: SkillEvalDriverInput) => Promise<SkillEvalDriverOutput>) & {
+  driverName?: string;
+};
 
 export interface SkillEvalTrialRecord {
   caseId: string;
@@ -83,6 +86,8 @@ export interface SkillEvalTrialRecord {
   armId: string;
   trialIndex: number;
   passed: boolean;
+  errored: boolean;
+  error?: string;
   reason: string;
   promptBytes: number;
   tokens: number;
@@ -96,6 +101,7 @@ export interface SkillEvalCaseSummary {
   category: SkillBenchCategory;
   trials: number;
   passes: number;
+  errors: number;
   passAt1: number;
   passAllK: number;
   passAnyK: number;
@@ -112,6 +118,7 @@ export interface SkillEvalArmReport {
   activeRuleIds: string[];
   trials: number;
   casesCount: number;
+  errors: number;
   passAt1: number;
   passAllK: number;
   passAnyK: number;
@@ -144,6 +151,8 @@ export interface SkillEvalRuleAblationReport {
   offPassAllK: number;
   onPassAnyK: number;
   offPassAnyK: number;
+  onErrors: number;
+  offErrors: number;
   lift: number;
   n01: number;
   n10: number;
@@ -186,12 +195,14 @@ export interface SkillEvalSuiteReport {
   schemaVersion: 2;
   kind: 'ablation' | 'bench';
   mode: SkillAblationMode | 'bench';
+  driver: string;
   generatedAt: string;
   seed: number;
   trials: number;
   concurrency: number;
   maxBudgetUsd: number;
   totalSpentUsd: number;
+  totalErrors: number;
   executionOrder: string[];
   baselineArmId: string;
   arms: Record<string, SkillEvalArmReport>;
@@ -202,6 +213,7 @@ export interface SkillEvalSuiteReport {
     passAt1: number;
     passAllK: number;
     passAnyK: number;
+    errors: number;
     wilson: WilsonInterval;
     promptBytes: number;
     tokens: number;
@@ -230,6 +242,8 @@ export interface RunSkillAblationSuiteOptions {
   useGitWorktree?: boolean;
   /** Driver executing each trial. Defaults to `createMockSkillEvalDriver()`. */
   driver?: SkillEvalDriver;
+  /** Optional driver label recorded in report metadata (`mock`, `cli`, `custom`, ...). */
+  driverName?: string;
   /** Recommendation tuning for `recommendAblationCutsV2`. */
   recommendOptions?: RecommendAblationV2Options;
   /** Injectable command runner for git worktree lifecycle (testing). */
@@ -640,7 +654,7 @@ export function createMockSkillEvalDriver(options: MockDriverOptions = {}): Skil
   const tokensPerRule = options.tokensPerRule ?? 90;
   const latencyMs = options.latencyMs ?? 12;
 
-  return async (input) => {
+  const driver: SkillEvalDriver = async (input) => {
     const activeIds = new Set(input.activeRules.map((r) => r.id));
     const regressed = input.activeRules.some((r) => (regressionMap[r.id] ?? []).includes(input.case.id));
     const effectiveMatch = input.case.targetRules.some((tr) => activeIds.has(tr) && !noopSet.has(tr));
@@ -664,6 +678,85 @@ export function createMockSkillEvalDriver(options: MockDriverOptions = {}): Skil
       exitCode: 0,
     };
   };
+  driver.driverName = 'mock';
+  return driver;
+}
+
+function asNonNegNumber(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : undefined;
+}
+
+function parseCliJsonPayload(rawStdout: string): Record<string, unknown> | null {
+  if (!rawStdout) return null;
+  if (rawStdout.startsWith('{') && rawStdout.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(rawStdout) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* fall through to NDJSON scan */
+    }
+  }
+  const lines = rawStdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.startsWith('{') || !line.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if ('result' in obj || 'output' in obj || 'total_cost_usd' in obj || 'costUsd' in obj || 'cost_usd' in obj || 'usage' in obj) {
+          return obj;
+        }
+      }
+    } catch {
+      /* ignore non-JSON line */
+    }
+  }
+  return null;
+}
+
+function extractCliTokens(parsed: Record<string, unknown>): number | undefined {
+  const direct = asNonNegNumber(parsed.tokens);
+  if (direct !== undefined) return direct;
+  const usage = parsed.usage;
+  if (usage && typeof usage === 'object' && !Array.isArray(usage)) {
+    const u = usage as Record<string, unknown>;
+    const inTok = asNonNegNumber(u.input_tokens);
+    const outTok = asNonNegNumber(u.output_tokens);
+    const cacheRead = asNonNegNumber(u.cache_read_input_tokens) ?? 0;
+    const cacheCreate = asNonNegNumber(u.cache_creation_input_tokens) ?? 0;
+    if (inTok !== undefined || outTok !== undefined) {
+      return (inTok ?? 0) + (outTok ?? 0) + cacheRead + cacheCreate;
+    }
+    const total = asNonNegNumber(u.total_tokens);
+    if (total !== undefined) return total;
+    const promptTok = asNonNegNumber(u.prompt_tokens);
+    const compTok = asNonNegNumber(u.completion_tokens);
+    if (promptTok !== undefined || compTok !== undefined) {
+      return (promptTok ?? 0) + (compTok ?? 0);
+    }
+  }
+  return undefined;
+}
+
+function extractCliCostUsd(parsed: Record<string, unknown>): number | undefined {
+  const top =
+    asNonNegNumber(parsed.total_cost_usd) ??
+    asNonNegNumber(parsed.costUsd) ??
+    asNonNegNumber(parsed.cost_usd);
+  if (top !== undefined) return top;
+  const usage = parsed.usage;
+  if (usage && typeof usage === 'object' && !Array.isArray(usage)) {
+    const u = usage as Record<string, unknown>;
+    return (
+      asNonNegNumber(u.total_cost_usd) ??
+      asNonNegNumber(u.costUsd) ??
+      asNonNegNumber(u.cost_usd)
+    );
+  }
+  return undefined;
 }
 
 export interface CliSkillEvalDriverOptions {
@@ -694,7 +787,7 @@ export function createCliSkillEvalDriver(options: CliSkillEvalDriverOptions): Sk
   const promptMode = options.promptMode ?? 'stdin';
   const timeoutMs = options.timeoutMs ?? 120_000;
 
-  return async (input) => {
+  const driver: SkillEvalDriver = async (input) => {
     const startedAt = Date.now();
     const baseArgs = [...(options.args ?? [])];
     const args = promptMode === 'arg'
@@ -716,36 +809,32 @@ export function createCliSkillEvalDriver(options: CliSkillEvalDriverOptions): Sk
     });
 
     const latencyMs = Math.max(0, Date.now() - startedAt);
-    if (res.timedOut) {
-      throw new Error(`CLI driver timed out after ${timeoutMs}ms on case ${input.case.id}`);
-    }
     const rawStdout = res.stdout.trim();
     let output = rawStdout;
     let tokens = Math.max(1, Math.ceil((input.promptBytes + Buffer.byteLength(rawStdout, 'utf8')) / 4));
     let costUsd: number | undefined;
     let tools: DevTool[] | undefined;
 
-    if (rawStdout.startsWith('{') && rawStdout.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(rawStdout) as Record<string, unknown>;
-        if (typeof parsed.output === 'string') output = parsed.output;
-        else if (typeof parsed.result === 'string') output = parsed.result;
-        if (typeof parsed.tokens === 'number' && Number.isFinite(parsed.tokens) && parsed.tokens >= 0) {
-          tokens = parsed.tokens;
-        }
-        if (typeof parsed.costUsd === 'number' && Number.isFinite(parsed.costUsd) && parsed.costUsd >= 0) {
-          costUsd = parsed.costUsd;
-        }
-        if (Array.isArray(parsed.tools)) {
-          tools = parsed.tools as DevTool[];
-        }
-      } catch {
-        /* plain text stdout */
+    // Always parse JSON telemetry (including total_cost_usd & usage) even on non-zero exit
+    const parsed = parseCliJsonPayload(rawStdout);
+    if (parsed) {
+      if (typeof parsed.output === 'string') output = parsed.output;
+      else if (typeof parsed.result === 'string') output = parsed.result;
+      const parsedTokens = extractCliTokens(parsed);
+      if (parsedTokens !== undefined) tokens = parsedTokens;
+      const parsedCost = extractCliCostUsd(parsed);
+      if (parsedCost !== undefined) costUsd = parsedCost;
+      if (Array.isArray(parsed.tools)) {
+        tools = parsed.tools as DevTool[];
       }
     }
 
-    if (res.code !== 0 && !output) {
-      throw new Error(`CLI driver exited ${res.code}: ${maskSensitiveText(res.stderr).slice(0, 400)}`);
+    let error: string | undefined;
+    if (res.timedOut) {
+      error = `CLI driver timed out after ${timeoutMs}ms on case ${input.case.id}`;
+    } else if (res.code !== 0) {
+      const detail = maskSensitiveText((res.stderr || rawStdout).trim()).slice(0, 300);
+      error = `CLI driver exited ${res.code}${detail ? `: ${detail}` : ''}`;
     }
 
     return {
@@ -755,9 +844,12 @@ export function createCliSkillEvalDriver(options: CliSkillEvalDriverOptions): Sk
       latencyMs,
       ...(costUsd !== undefined ? { costUsd } : {}),
       ...(tools ? { tools } : {}),
-      exitCode: res.code,
+      exitCode: res.timedOut ? (res.code || 124) : res.code,
+      ...(error ? { error } : {}),
     };
   };
+  driver.driverName = 'cli';
+  return driver;
 }
 
 // ---------------------------------------------------------------------------
@@ -819,6 +911,7 @@ function summarizeArm(
   const caseSummaries: SkillEvalCaseSummary[] = [];
   const suiteMatrix: boolean[][] = [];
   let totalPasses = 0;
+  let totalErrors = 0;
   let totalTrials = 0;
   let totalPromptBytes = 0;
   let totalTokens = 0;
@@ -830,12 +923,14 @@ function summarizeArm(
     const bools = rows.map((r) => r.passed);
     suiteMatrix.push(bools);
     const passes = bools.filter(Boolean).length;
+    const errors = rows.filter((r) => r.errored).length;
     const tokens = rows.reduce((s, r) => s + r.tokens, 0);
     const promptBytes = rows.reduce((s, r) => s + r.promptBytes, 0);
     const latencyMs = rows.reduce((s, r) => s + r.latencyMs, 0);
     const costUsd = rows.reduce((s, r) => s + r.costUsd, 0);
 
     totalPasses += passes;
+    totalErrors += errors;
     totalTrials += rows.length;
     totalPromptBytes += promptBytes;
     totalTokens += tokens;
@@ -847,6 +942,7 @@ function summarizeArm(
       category: c.category,
       trials: rows.length,
       passes,
+      errors,
       passAt1: passAt1(bools),
       passAllK: passAllK(bools),
       passAnyK: passAnyK(bools),
@@ -883,6 +979,7 @@ function summarizeArm(
     activeRuleIds,
     trials: trialsCount,
     casesCount: cases.length,
+    errors: totalErrors,
     passAt1: passAt1(suiteMatrix),
     passAllK: passAllK(suiteMatrix),
     passAnyK: passAnyK(suiteMatrix),
@@ -944,6 +1041,7 @@ async function executeArms(params: {
   repoRoot?: string;
   useGitWorktree?: boolean;
   driver: SkillEvalDriver;
+  driverName: string;
   recommendOptions?: RecommendAblationV2Options;
   exec: Exec;
   onSandboxCleanup?: (sandboxDir: string) => void;
@@ -1023,6 +1121,30 @@ async function executeArms(params: {
           throw new EvalBudgetExceededError(spentUsd, params.maxBudgetUsd);
         }
 
+        const maskedPreview = maskSensitiveText(
+          params.mode === 'blind-fanout' ? redactImplementerIdentity(res.output) : res.output,
+        ).slice(0, 240);
+
+        const driverFailed = Boolean(res.error) || (res.exitCode !== undefined && res.exitCode !== 0);
+        if (driverFailed) {
+          const errMsg = maskSensitiveText(res.error ?? `driver exited with code ${res.exitCode}`);
+          return {
+            caseId: job.testCase.id,
+            category: job.testCase.category,
+            armId: job.arm.armId,
+            trialIndex: job.trialIndex,
+            passed: false,
+            errored: true,
+            error: errMsg,
+            reason: errMsg,
+            promptBytes: metricsBytes,
+            tokens: res.tokens,
+            latencyMs: res.latencyMs,
+            costUsd: Number(trialCostUsd.toFixed(6)),
+            outputPreview: maskedPreview,
+          };
+        }
+
         const verification = await job.testCase.verify({
           caseId: job.testCase.id,
           category: job.testCase.category,
@@ -1033,16 +1155,13 @@ async function executeArms(params: {
           files: job.testCase.files,
         });
 
-        const maskedPreview = maskSensitiveText(
-          params.mode === 'blind-fanout' ? redactImplementerIdentity(res.output) : res.output,
-        ).slice(0, 240);
-
         return {
           caseId: job.testCase.id,
           category: job.testCase.category,
           armId: job.arm.armId,
           trialIndex: job.trialIndex,
           passed: verification.passed === true,
+          errored: false,
           reason: maskSensitiveText(verification.reason),
           promptBytes: metricsBytes,
           tokens: res.tokens,
@@ -1123,6 +1242,8 @@ async function executeArms(params: {
         onTotal: onArm.wilson.total,
         offPasses: offArm.wilson.successes,
         offTotal: offArm.wilson.total,
+        onErrors: onArm.errors,
+        offErrors: offArm.errors,
       },
       params.recommendOptions,
     );
@@ -1138,6 +1259,8 @@ async function executeArms(params: {
       offPassAllK: offArm.passAllK,
       onPassAnyK: onArm.passAnyK,
       offPassAnyK: offArm.passAnyK,
+      onErrors: onArm.errors,
+      offErrors: offArm.errors,
       lift: onArm.passAt1 - offArm.passAt1,
       n01: contingency.n01,
       n10: contingency.n10,
@@ -1190,16 +1313,19 @@ async function executeArms(params: {
   }
 
   const primaryArm = arms[params.baselineArmId]!;
+  const totalErrors = allRecords.filter((r) => r.errored).length;
   const report: SkillEvalSuiteReport = {
     schemaVersion: 2,
     kind: params.kind,
     mode: params.mode,
+    driver: params.driverName,
     generatedAt: new Date().toISOString(),
     seed: params.seed,
     trials: params.trials,
     concurrency: params.concurrency,
     maxBudgetUsd: params.maxBudgetUsd,
     totalSpentUsd: Number(spentUsd.toFixed(6)),
+    totalErrors,
     executionOrder,
     baselineArmId: params.baselineArmId,
     arms,
@@ -1210,6 +1336,7 @@ async function executeArms(params: {
       passAt1: primaryArm.passAt1,
       passAllK: primaryArm.passAllK,
       passAnyK: primaryArm.passAnyK,
+      errors: primaryArm.errors,
       wilson: primaryArm.wilson,
       promptBytes: primaryArm.promptBytes,
       tokens: primaryArm.tokens,
@@ -1226,13 +1353,23 @@ async function executeArms(params: {
  */
 export async function runSkillAblationSuite(options: RunSkillAblationSuiteOptions): Promise<SkillEvalSuiteReport> {
   const cases = options.cases ?? SKILL_EVAL_FIXTURES;
-  const rules = options.rules ?? DEFAULT_SKILL_RULES;
+  const rawRules = options.rules ?? DEFAULT_SKILL_RULES;
+  // Deduplicate rules by id preserving first-seen order
+  const seenRuleIds = new Set<string>();
+  const rules: SkillRuleSpec[] = [];
+  for (const r of rawRules) {
+    if (!seenRuleIds.has(r.id)) {
+      seenRuleIds.add(r.id);
+      rules.push(r);
+    }
+  }
   const trials = options.trials ?? 3;
   const seed = options.seed ?? 42;
   const concurrency = options.concurrency ?? 4;
   const maxBudgetUsd = options.maxBudgetUsd ?? 5;
   const defaultCostPer1kTokensUsd = options.defaultCostPer1kTokensUsd ?? 0.003;
   const driver = options.driver ?? createMockSkillEvalDriver();
+  const driverName = options.driverName ?? driver.driverName ?? 'custom';
   const exec = options.exec ?? defaultExec;
 
   const armsPlan: ArmPlan[] = [];
@@ -1289,6 +1426,7 @@ export async function runSkillAblationSuite(options: RunSkillAblationSuiteOption
     repoRoot: options.repoRoot,
     useGitWorktree: options.useGitWorktree,
     driver,
+    driverName,
     recommendOptions: options.recommendOptions,
     exec,
     onSandboxCleanup: options.onSandboxCleanup,
@@ -1302,6 +1440,8 @@ export async function runSkillBenchSuite(options: RunSkillBenchOptions = {}): Pr
   const cases = options.cases ?? SKILL_EVAL_FIXTURES;
   const activeRules = options.activeRules ?? DEFAULT_SKILL_RULES;
   const armId = activeRules.length === 0 ? 'no-rules' : 'bench';
+  const driver = options.driver ?? createMockSkillEvalDriver();
+  const driverName = options.driverName ?? driver.driverName ?? 'custom';
 
   return executeArms({
     kind: 'bench',
@@ -1317,7 +1457,8 @@ export async function runSkillBenchSuite(options: RunSkillBenchOptions = {}): Pr
     defaultCostPer1kTokensUsd: options.defaultCostPer1kTokensUsd ?? 0.003,
     repoRoot: options.repoRoot,
     useGitWorktree: options.useGitWorktree,
-    driver: options.driver ?? createMockSkillEvalDriver(),
+    driver,
+    driverName,
     recommendOptions: options.recommendOptions,
     exec: options.exec ?? defaultExec,
     onSandboxCleanup: options.onSandboxCleanup,
@@ -1349,6 +1490,20 @@ export interface EvalRuleDiff {
   deltaLift: number | null;
 }
 
+export interface EvalArmDiff {
+  armId: string;
+  status: 'regressed' | 'improved' | 'unchanged' | 'added' | 'removed';
+  baselinePassAt1: number | null;
+  candidatePassAt1: number | null;
+  deltaPassAt1: number | null;
+  baselineTokens: number | null;
+  candidateTokens: number | null;
+  deltaTokens: number | null;
+  regressions: string[];
+  removedCases: string[];
+  improvements: string[];
+}
+
 export interface EvalReportDiff {
   schemaVersion: 2;
   tolerance: number;
@@ -1365,43 +1520,35 @@ export interface EvalReportDiff {
     deltaLatencyMs: number;
   };
   regressions: string[];
+  removedCases: string[];
+  armRegressions: string[];
+  removedArms: string[];
   improvements: string[];
+  arms: EvalArmDiff[];
   cases: EvalCaseDiff[];
   rules: EvalRuleDiff[];
   summary: string;
 }
 
-/**
- * Compares two `SkillEvalSuiteReport` artifacts for CI regression detection.
- */
-export function diffEvalReports(
-  baseline: SkillEvalSuiteReport,
-  candidate: SkillEvalSuiteReport,
-  options: { tolerance?: number } = {},
-): EvalReportDiff {
-  const tolerance = options.tolerance ?? 0;
-  if (!Number.isFinite(tolerance) || tolerance < 0 || tolerance > 1) {
-    throw new RangeError(`tolerance must be in [0, 1] (received ${tolerance})`);
-  }
-
-  const baseArm = baseline.arms[baseline.baselineArmId];
-  const candArm = candidate.arms[candidate.baselineArmId];
-  if (!baseArm || !candArm) {
-    throw new Error('Cannot diff eval reports: missing primary arm summary');
-  }
-
+function compareArmCases(
+  baseArm: SkillEvalArmReport,
+  candArm: SkillEvalArmReport,
+  tolerance: number,
+): { cases: EvalCaseDiff[]; regressions: string[]; removedCases: string[]; improvements: string[] } {
   const baseCases = new Map(baseArm.cases.map((c) => [c.caseId, c]));
   const candCases = new Map(candArm.cases.map((c) => [c.caseId, c]));
   const allCaseIds = [...new Set([...baseCases.keys(), ...candCases.keys()])].sort();
 
   const cases: EvalCaseDiff[] = [];
   const regressions: string[] = [];
+  const removedCases: string[] = [];
   const improvements: string[] = [];
 
   for (const caseId of allCaseIds) {
     const b = baseCases.get(caseId);
     const c = candCases.get(caseId);
     if (b && !c) {
+      removedCases.push(caseId);
       cases.push({
         caseId,
         category: b.category,
@@ -1448,6 +1595,97 @@ export function diffEvalReports(
       });
     }
   }
+  return { cases, regressions, removedCases, improvements };
+}
+
+/**
+ * Compares two `SkillEvalSuiteReport` artifacts across ALL arms and cases for CI regression detection.
+ * Flags regressions in any rule arm (including `with:<rule>` in additive mode, `all-rules`/`without:<rule>` in LOO,
+ * and `only:<rule>` in blind-fanout) as well as any removed cases or removed arms.
+ */
+export function diffEvalReports(
+  baseline: SkillEvalSuiteReport,
+  candidate: SkillEvalSuiteReport,
+  options: { tolerance?: number } = {},
+): EvalReportDiff {
+  const tolerance = options.tolerance ?? 0;
+  if (!Number.isFinite(tolerance) || tolerance < 0 || tolerance > 1) {
+    throw new RangeError(`tolerance must be in [0, 1] (received ${tolerance})`);
+  }
+
+  const basePrimaryArm = baseline.arms[baseline.baselineArmId];
+  const candPrimaryArm = candidate.arms[candidate.baselineArmId];
+  if (!basePrimaryArm || !candPrimaryArm) {
+    throw new Error('Cannot diff eval reports: missing primary arm summary');
+  }
+
+  const primaryComparison = compareArmCases(basePrimaryArm, candPrimaryArm, tolerance);
+  const allArmIds = [...new Set([...Object.keys(baseline.arms), ...Object.keys(candidate.arms)])].sort();
+  const arms: EvalArmDiff[] = [];
+  const armRegressions: string[] = [];
+  const removedArms: string[] = [];
+  const removedCasesSet = new Set<string>(primaryComparison.removedCases);
+
+  for (const armId of allArmIds) {
+    const bArm = baseline.arms[armId];
+    const cArm = candidate.arms[armId];
+    if (bArm && !cArm) {
+      removedArms.push(armId);
+      for (const cs of bArm.cases) removedCasesSet.add(cs.caseId);
+      arms.push({
+        armId,
+        status: 'removed',
+        baselinePassAt1: bArm.passAt1,
+        candidatePassAt1: null,
+        deltaPassAt1: null,
+        baselineTokens: bArm.tokens,
+        candidateTokens: null,
+        deltaTokens: null,
+        regressions: [],
+        removedCases: bArm.cases.map((c) => c.caseId),
+        improvements: [],
+      });
+    } else if (!bArm && cArm) {
+      arms.push({
+        armId,
+        status: 'added',
+        baselinePassAt1: null,
+        candidatePassAt1: cArm.passAt1,
+        deltaPassAt1: null,
+        baselineTokens: null,
+        candidateTokens: cArm.tokens,
+        deltaTokens: null,
+        regressions: [],
+        removedCases: [],
+        improvements: [],
+      });
+    } else if (bArm && cArm) {
+      const cmp = compareArmCases(bArm, cArm, tolerance);
+      for (const rc of cmp.removedCases) removedCasesSet.add(rc);
+      const delta = Number((cArm.passAt1 - bArm.passAt1).toFixed(6));
+      const armRegressed = delta < -tolerance || cmp.regressions.length > 0 || cmp.removedCases.length > 0;
+      let status: EvalArmDiff['status'] = 'unchanged';
+      if (armRegressed) {
+        status = 'regressed';
+        armRegressions.push(armId);
+      } else if (delta > tolerance || cmp.improvements.length > 0) {
+        status = 'improved';
+      }
+      arms.push({
+        armId,
+        status,
+        baselinePassAt1: bArm.passAt1,
+        candidatePassAt1: cArm.passAt1,
+        deltaPassAt1: delta,
+        baselineTokens: bArm.tokens,
+        candidateTokens: cArm.tokens,
+        deltaTokens: cArm.tokens - bArm.tokens,
+        regressions: cmp.regressions,
+        removedCases: cmp.removedCases,
+        improvements: cmp.improvements,
+      });
+    }
+  }
 
   const baseRules = new Map(baseline.ablations.map((a) => [a.ruleId, a]));
   const candRules = new Map(candidate.ablations.map((a) => [a.ruleId, a]));
@@ -1473,10 +1711,17 @@ export function diffEvalReports(
   const deltaCostUsd = Number((candidate.overall.costUsd - baseline.overall.costUsd).toFixed(6));
   const deltaLatencyMs = candidate.overall.latencyMs - baseline.overall.latencyMs;
 
-  const hasRegressions = regressions.length > 0 || deltaPassAt1 < -tolerance;
+  const removedCases = [...removedCasesSet].sort();
+  const hasRegressions =
+    primaryComparison.regressions.length > 0 ||
+    removedCases.length > 0 ||
+    armRegressions.length > 0 ||
+    removedArms.length > 0 ||
+    deltaPassAt1 < -tolerance;
+
   const summary = hasRegressions
-    ? `REGRESSION: pass@1 ${(deltaPassAt1 * 100).toFixed(1)}% (${regressions.length} regressed, ${improvements.length} improved)`
-    : `CLEAN: pass@1 ${deltaPassAt1 >= 0 ? '+' : ''}${(deltaPassAt1 * 100).toFixed(1)}% (${improvements.length} improved, 0 regressed)`;
+    ? `REGRESSION: pass@1 ${(deltaPassAt1 * 100).toFixed(1)}% (${primaryComparison.regressions.length} regressed, ${removedCases.length} removed, ${armRegressions.length + removedArms.length} arm regressions, ${primaryComparison.improvements.length} improved)`
+    : `CLEAN: pass@1 ${deltaPassAt1 >= 0 ? '+' : ''}${(deltaPassAt1 * 100).toFixed(1)}% (${primaryComparison.improvements.length} improved, 0 regressed)`;
 
   return sanitizeEvalArtifact({
     schemaVersion: 2,
@@ -1493,9 +1738,13 @@ export function diffEvalReports(
       deltaCostUsd,
       deltaLatencyMs,
     },
-    regressions,
-    improvements,
-    cases,
+    regressions: primaryComparison.regressions,
+    removedCases,
+    armRegressions,
+    removedArms,
+    improvements: primaryComparison.improvements,
+    arms,
+    cases: primaryComparison.cases,
     rules,
     summary,
   });

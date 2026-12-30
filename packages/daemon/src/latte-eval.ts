@@ -102,9 +102,9 @@ export interface EvalCommandOutcome<T = unknown> {
 // ---------------------------------------------------------------------------
 
 function parseIntArg(raw: string | number | undefined, fallback: number, name: string, min: number, max: number): number {
-  if (raw === undefined || raw === '') return fallback;
+  if (raw === undefined) return fallback;
   const str = String(raw).trim();
-  if (!/^-?\d+$/.test(str)) {
+  if (!str || !/^-?\d+$/.test(str)) {
     throw new EvalCliArgError(`Invalid ${name}: expected integer in [${min}, ${max}], got "${raw}"`);
   }
   const n = Number(str);
@@ -122,8 +122,13 @@ function parseFloatArg(
   max: number,
   exclusiveBounds = false,
 ): number {
-  if (raw === undefined || raw === '') return fallback;
-  const n = Number(String(raw).trim());
+  if (raw === undefined) return fallback;
+  const str = String(raw).trim();
+  if (!str) {
+    const range = exclusiveBounds ? `(${min}, ${max})` : `[${min}, ${max}]`;
+    throw new EvalCliArgError(`Invalid ${name}: expected number in ${range}, got ""`);
+  }
+  const n = Number(str);
   const outOfRange = exclusiveBounds ? (n <= min || n >= max) : (n < min || n > max);
   if (!Number.isFinite(n) || outOfRange) {
     const range = exclusiveBounds ? `(${min}, ${max})` : `[${min}, ${max}]`;
@@ -134,7 +139,15 @@ function parseFloatArg(
 
 function parseCsvList(raw: string | undefined): string[] | undefined {
   if (!raw?.trim()) return undefined;
-  const items = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      items.push(trimmed);
+    }
+  }
   return items.length > 0 ? items : undefined;
 }
 
@@ -188,16 +201,18 @@ function resolveDriver(opts: {
   cliCmd?: string;
   cliArgs?: string[];
   driverImpl?: SkillEvalDriver;
-}): SkillEvalDriver {
-  if (opts.driverImpl) return opts.driverImpl;
+}): { driver: SkillEvalDriver; driverName: string } {
+  if (opts.driverImpl) {
+    return { driver: opts.driverImpl, driverName: opts.driverImpl.driverName ?? 'custom' };
+  }
   const kind = (opts.driver ?? 'mock').trim().toLowerCase();
-  if (kind === 'mock') return createMockSkillEvalDriver();
+  if (kind === 'mock') return { driver: createMockSkillEvalDriver(), driverName: 'mock' };
   if (kind === 'cli') {
     const cmd = opts.cliCmd?.trim();
     if (!cmd) {
       throw new EvalCliArgError('--driver cli requires --cli-cmd <command>');
     }
-    return createCliSkillEvalDriver({ command: cmd, args: opts.cliArgs });
+    return { driver: createCliSkillEvalDriver({ command: cmd, args: opts.cliArgs }), driverName: 'cli' };
   }
   throw new EvalCliArgError(`Invalid --driver "${opts.driver}". Expected one of: mock, cli`);
 }
@@ -243,8 +258,9 @@ function renderTable(headers: readonly string[], rows: readonly (readonly string
 }
 
 export function formatAblationTable(report: SkillEvalSuiteReport): string {
+  const errTag = report.totalErrors > 0 ? ` · errors=${report.totalErrors}` : '';
   const header = [
-    `Latte Skill Ablation (${report.mode}) · trials=${report.trials} · seed=${report.seed} · spent=$${report.totalSpentUsd.toFixed(4)}/$${report.maxBudgetUsd.toFixed(2)}`,
+    `Latte Skill Ablation (${report.mode}) · driver=${report.driver} · trials=${report.trials} · seed=${report.seed} · spent=$${report.totalSpentUsd.toFixed(4)}/$${report.maxBudgetUsd.toFixed(2)}${errTag}`,
     `Primary (${report.baselineArmId}): pass@1=${pct(report.overall.passAt1)} pass^k=${pct(report.overall.passAllK)} pass@k=${pct(report.overall.passAnyK)} 95%CI=[${pct(report.overall.wilson.lower)}, ${pct(report.overall.wilson.upper)}]`,
   ].join('\n');
 
@@ -255,6 +271,7 @@ export function formatAblationTable(report: SkillEvalSuiteReport): string {
     signedPct(a.lift),
     a.mcnemar.pValue.toFixed(4),
     `${a.n01}/${a.n10}`,
+    `${a.onErrors}/${a.offErrors}`,
     String(a.tokensDelta >= 0 ? `+${a.tokensDelta}` : a.tokensDelta),
     a.recommendation.liftPer1kTokens !== null ? a.recommendation.liftPer1kTokens.toFixed(3) : 'n/a',
     `${a.bytesSaved}B`,
@@ -262,7 +279,7 @@ export function formatAblationTable(report: SkillEvalSuiteReport): string {
   ]);
 
   const table = renderTable(
-    ['Rule', 'On@1', 'Off@1', 'Lift', 'McNemar p', 'n01/n10', 'TokΔ', 'Lift/1kT', 'Bytes', 'Action'],
+    ['Rule', 'On@1', 'Off@1', 'Lift', 'McNemar p', 'n01/n10', 'Err', 'TokΔ', 'Lift/1kT', 'Bytes', 'Action'],
     rows,
   );
 
@@ -285,8 +302,9 @@ export function formatAblationTable(report: SkillEvalSuiteReport): string {
 
 export function formatBenchTable(report: SkillEvalSuiteReport): string {
   const primary = report.arms[report.baselineArmId]!;
+  const errTag = report.totalErrors > 0 ? ` · errors=${report.totalErrors}` : '';
   const header = [
-    `Latte Skill Bench · arm=${report.baselineArmId} · cases=${primary.casesCount} · trials=${report.trials} · seed=${report.seed}`,
+    `Latte Skill Bench · driver=${report.driver} · arm=${report.baselineArmId} · cases=${primary.casesCount} · trials=${report.trials} · seed=${report.seed}${errTag}`,
     `Overall: pass@1=${pct(primary.passAt1)} pass^k=${pct(primary.passAllK)} pass@k=${pct(primary.passAnyK)} 95%CI=[${pct(primary.wilson.lower)}, ${pct(primary.wilson.upper)}] · tokens=${primary.tokens} · cost=$${primary.costUsd.toFixed(4)}`,
   ].join('\n');
 
@@ -314,23 +332,38 @@ export function formatDiffTable(diff: EvalReportDiff): string {
     `Overall: ${pct(diff.overall.baselinePassAt1)} -> ${pct(diff.overall.candidatePassAt1)} (${signedPct(diff.overall.deltaPassAt1)}) · tokensΔ=${diff.overall.deltaTokens >= 0 ? '+' : ''}${diff.overall.deltaTokens} · costΔ=$${diff.overall.deltaCostUsd.toFixed(4)}`,
   ].join('\n');
 
-  const changed = diff.cases.filter((c) => c.status !== 'unchanged');
-  if (changed.length === 0) {
-    return maskSensitiveText(`${header}\n\nNo case-level pass rate changes.`);
+  const sections: string[] = [header];
+  const changedArms = diff.arms.filter((a) => a.status !== 'unchanged');
+  if (changedArms.length > 0) {
+    const armRows = changedArms.map((a) => [
+      a.armId,
+      a.baselinePassAt1 !== null ? pct(a.baselinePassAt1) : '-',
+      a.candidatePassAt1 !== null ? pct(a.candidatePassAt1) : '-',
+      a.deltaPassAt1 !== null ? signedPct(a.deltaPassAt1) : '-',
+      String(a.regressions.length),
+      String(a.removedCases.length),
+      a.status.toUpperCase(),
+    ]);
+    sections.push('', renderTable(['Arm', 'Base@1', 'Cand@1', 'Delta', 'Regr', 'Rem', 'Status'], armRows));
   }
-  const rows = changed.map((c) => [
-    c.caseId,
-    c.category,
-    c.baselinePassAt1 !== null ? pct(c.baselinePassAt1) : '-',
-    c.candidatePassAt1 !== null ? pct(c.candidatePassAt1) : '-',
-    c.deltaPassAt1 !== null ? signedPct(c.deltaPassAt1) : '-',
-    c.status.toUpperCase(),
-  ]);
-  return maskSensitiveText([
-    header,
-    '',
-    renderTable(['Case', 'Category', 'Base@1', 'Cand@1', 'Delta', 'Status'], rows),
-  ].join('\n'));
+
+  const changedCases = diff.cases.filter((c) => c.status !== 'unchanged');
+  if (changedCases.length > 0) {
+    const rows = changedCases.map((c) => [
+      c.caseId,
+      c.category,
+      c.baselinePassAt1 !== null ? pct(c.baselinePassAt1) : '-',
+      c.candidatePassAt1 !== null ? pct(c.candidatePassAt1) : '-',
+      c.deltaPassAt1 !== null ? signedPct(c.deltaPassAt1) : '-',
+      c.status.toUpperCase(),
+    ]);
+    sections.push('', renderTable(['Case', 'Category', 'Base@1', 'Cand@1', 'Delta', 'Status'], rows));
+  }
+
+  if (changedArms.length === 0 && changedCases.length === 0) {
+    sections.push('', 'No arm-level or case-level pass rate changes.');
+  }
+  return maskSensitiveText(sections.join('\n'));
 }
 
 // ---------------------------------------------------------------------------
@@ -353,7 +386,7 @@ export async function runLatteEvalAblation(opts: EvalAblationCliOptions): Promis
     if (cases.length === 0) {
       throw new EvalCliArgError('Filter matched 0 benchmark cases');
     }
-    const driver = resolveDriver(opts);
+    const { driver, driverName } = resolveDriver(opts);
 
     const report = await runSkillAblationSuite({
       mode,
@@ -366,6 +399,7 @@ export async function runLatteEvalAblation(opts: EvalAblationCliOptions): Promis
       repoRoot: opts.repo ? path.resolve(opts.repo) : undefined,
       useGitWorktree: Boolean(opts.worktree),
       driver,
+      driverName,
       recommendOptions: { alpha, maxTokenOverhead },
     });
 
@@ -376,6 +410,14 @@ export async function runLatteEvalAblation(opts: EvalAblationCliOptions): Promis
       console.log(JSON.stringify(sanitizeEvalArtifact(report), null, 2));
     } else {
       console.log(formatAblationTable(report));
+    }
+
+    if (report.totalErrors > 0) {
+      const error = `${report.totalErrors} trial(s) failed with driver/runtime errors`;
+      if (!opts.json) {
+        console.error(`Error [EVAL_DRIVER_ERROR]: ${error}`);
+      }
+      return { exitCode: 1, data: report, error };
     }
 
     const hasRegression = report.ablations.some((a) => a.n10 > 0 || a.regressedCaseIds.length > 0);
@@ -402,7 +444,7 @@ export async function runLatteEvalBench(opts: EvalBenchCliOptions): Promise<Eval
     if (cases.length === 0) {
       throw new EvalCliArgError('Filter matched 0 benchmark cases');
     }
-    const driver = resolveDriver(opts);
+    const { driver, driverName } = resolveDriver(opts);
 
     const report = await runSkillBenchSuite({
       cases,
@@ -414,6 +456,7 @@ export async function runLatteEvalBench(opts: EvalBenchCliOptions): Promise<Eval
       repoRoot: opts.repo ? path.resolve(opts.repo) : undefined,
       useGitWorktree: Boolean(opts.worktree),
       driver,
+      driverName,
     });
 
     if (opts.out) {
@@ -423,6 +466,14 @@ export async function runLatteEvalBench(opts: EvalBenchCliOptions): Promise<Eval
       console.log(JSON.stringify(sanitizeEvalArtifact(report), null, 2));
     } else {
       console.log(formatBenchTable(report));
+    }
+
+    if (report.totalErrors > 0) {
+      const error = `${report.totalErrors} trial(s) failed with driver/runtime errors`;
+      if (!opts.json) {
+        console.error(`Error [EVAL_DRIVER_ERROR]: ${error}`);
+      }
+      return { exitCode: 1, data: report, error };
     }
 
     const failedGate = minPassRate !== undefined && report.overall.passAt1 < minPassRate;
