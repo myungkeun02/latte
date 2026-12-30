@@ -36,7 +36,7 @@ import {
 import { createHubLatteBridge } from './latte-bridge.js';
 import { DevAlertMonitor, LiveActivityMonitor, RelayPushClient } from './push-delegate.js';
 import { registerMachine, RelayTunnelClient } from './relay-client.js';
-import { createDaemonServer, DEFAULT_DAEMON_PORT } from './server.js';
+import { createDaemonServer, DEFAULT_DAEMON_PORT, readDaemonPackageVersion } from './server.js';
 import {
   AppDeviceStore,
   DaemonSettingsStore,
@@ -166,7 +166,7 @@ export function createCli(): Command {
   const program = new Command()
     .name(path.basename(process.argv[1] ?? '') === 'latte' ? 'latte' : 'ax-devstudio')
     .description('Open-source multi-AI coding orchestration daemon & CLI')
-    .version('0.1.0');
+    .version(readDaemonPackageVersion());
 
   /* ----------------------------- serve ---------------------------------- */
   program

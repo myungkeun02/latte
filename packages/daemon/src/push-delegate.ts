@@ -10,6 +10,7 @@ import { atomicWriteJson, type AppDeviceStore } from './storage.js';
 const APPLE_EPOCH_OFFSET = 978_307_200;
 const REG_TTL_MS = 8 * 3600_000;
 const MAX_ACTIVITY_REGS = 64;
+export const DEFAULT_PUSH_HTTP_TIMEOUT_MS = 10_000;
 
 const sha1Short = (s: string) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
 
@@ -58,12 +59,14 @@ export interface RelayPushClientOptions {
   tunnel?: RelayTunnelClient;
   devices?: AppDeviceStore;
   fetchImpl?: typeof fetch;
+  httpTimeoutMs?: number;
   getNotificationPrefs?: () => NotificationPreferences;
   onLog?: (line: string) => void;
 }
 
 export class RelayPushClient {
   private readonly fetchImpl: typeof fetch;
+  private readonly httpTimeoutMs: number;
   private tunnel?: RelayTunnelClient;
   private relayUrl?: string;
   private machineId?: string;
@@ -71,6 +74,10 @@ export class RelayPushClient {
 
   constructor(private readonly opts: RelayPushClientOptions) {
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.httpTimeoutMs =
+      opts.httpTimeoutMs !== undefined && Number.isFinite(opts.httpTimeoutMs) && opts.httpTimeoutMs > 0
+        ? opts.httpTimeoutMs
+        : DEFAULT_PUSH_HTTP_TIMEOUT_MS;
     this.tunnel = opts.tunnel;
     this.relayUrl = opts.relayUrl;
     this.machineId = opts.machineId;
@@ -144,9 +151,11 @@ export class RelayPushClient {
       try {
         result = await this.tunnel.sendPushOverTunnel(payload);
       } catch (err) {
-        result = await this.dispatchHttp(payload).catch(() => ({
-          ok: false, status: 503, reason: err instanceof Error ? err.message : 'tunnel_push_failed', shouldClearToken: false,
-        }));
+        const httpRes = await this.dispatchHttp(payload);
+        result =
+          !httpRes.ok && httpRes.reason === 'relay_not_configured'
+            ? { ok: false, status: 503, reason: err instanceof Error ? err.message : 'tunnel_push_failed', shouldClearToken: false }
+            : httpRes;
       }
     } else {
       result = await this.dispatchHttp(payload);
@@ -161,19 +170,88 @@ export class RelayPushClient {
     if (!this.relayUrl || !this.machineId || !this.machineSecret) {
       return { ok: false, status: 503, reason: 'relay_not_configured', shouldClearToken: false };
     }
-    const res = await this.fetchImpl(`${this.relayUrl.trim().replace(/\/+$/, '')}/v1/push/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.machineSecret}`, 'X-Machine-Id': this.machineId },
-      body: JSON.stringify({ ...payload, machineId: this.machineId }),
-    });
-    const parsed = (await res.json().catch(() => ({}))) as Partial<RelayPushResult>;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`http_push_timeout (${this.httpTimeoutMs}ms)`));
+    }, this.httpTimeoutMs);
+    timer.unref?.();
+
+    let res: Response;
+    let rawText: string;
+    try {
+      res = await this.fetchImpl(`${this.relayUrl.trim().replace(/\/+$/, '')}/v1/push/send`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.machineSecret}`,
+          'X-Machine-Id': this.machineId,
+        },
+        body: JSON.stringify({ ...payload, machineId: this.machineId }),
+        signal: controller.signal,
+      });
+      rawText = await res.text();
+    } catch (err) {
+      if (timedOut || (err instanceof Error && err.name === 'TimeoutError')) {
+        return { ok: false, status: 504, reason: 'http_push_timeout', shouldClearToken: false };
+      }
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return { ok: false, status: 503, reason: 'http_push_aborted', shouldClearToken: false };
+      }
+      const detail = err instanceof Error && err.message ? err.message : 'network_error';
+      return { ok: false, status: 503, reason: `http_push_error:${detail}`, shouldClearToken: false };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    let parsed: Record<string, unknown> | null = null;
+    let parseFailed = false;
+    try {
+      const json: unknown = JSON.parse(rawText);
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        parsed = json as Record<string, unknown>;
+      } else {
+        parseFailed = true;
+      }
+    } catch {
+      parseFailed = true;
+    }
+
+    if (!res.ok) {
+      const serverReason =
+        typeof parsed?.reason === 'string' && parsed.reason.trim()
+          ? parsed.reason.trim()
+          : typeof parsed?.error === 'string' && parsed.error.trim()
+            ? parsed.error.trim()
+            : undefined;
+      const status = typeof parsed?.status === 'number' && Number.isFinite(parsed.status) ? parsed.status : res.status;
+      return {
+        ok: false,
+        status,
+        reason: serverReason ? `http_${res.status}:${serverReason}` : `http_${res.status}`,
+        shouldClearToken: Boolean(parsed?.shouldClearToken),
+        ...(typeof parsed?.retryAfterSec === 'number' && Number.isFinite(parsed.retryAfterSec)
+          ? { retryAfterSec: parsed.retryAfterSec }
+          : {}),
+      };
+    }
+
+    if (parseFailed || !parsed) {
+      return { ok: false, status: 502, reason: 'invalid_json_response', shouldClearToken: false };
+    }
+
+    const parsedStatus = typeof parsed.status === 'number' && Number.isFinite(parsed.status) ? parsed.status : res.status;
     return {
-      ok: Boolean(parsed.ok ?? res.ok),
-      status: Number(parsed.status ?? res.status),
+      ok: typeof parsed.ok === 'boolean' ? parsed.ok : res.ok,
+      status: parsedStatus,
       shouldClearToken: Boolean(parsed.shouldClearToken),
       ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
       ...(typeof parsed.apnsId === 'string' ? { apnsId: parsed.apnsId } : {}),
       ...(typeof parsed.dryRun === 'boolean' ? { dryRun: parsed.dryRun } : {}),
+      ...(typeof parsed.retryAfterSec === 'number' && Number.isFinite(parsed.retryAfterSec)
+        ? { retryAfterSec: parsed.retryAfterSec }
+        : {}),
     };
   }
 }

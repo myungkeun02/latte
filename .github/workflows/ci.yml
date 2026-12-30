@@ -42,6 +42,9 @@ jobs:
       - name: Run tests
         run: pnpm test
 
+      - name: Test release CLI launcher
+        run: bash scripts/test-release-launcher.sh
+
       - name: Security audit (high+)
         continue-on-error: true
         run: pnpm audit --audit-level=high

@@ -155,4 +155,23 @@ describe('gate reports', () => {
       expect(JSON.parse(stdout)).toMatchObject({ passed: false, error: expect.any(String) });
     }
   });
+
+  it('preserves full-scan coverage telemetry for truncated and skipped files in JSON output', async () => {
+    await git('init', '-q');
+    const outside = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'latte-check-outside-')));
+    try {
+      await fs.writeFile(path.join(outside, 'external.ts'), 'export const external = 1;\n');
+      await write('src/ok.ts', 'export const ok = 1;\n');
+      await write('src/oversized.ts', `// ${'a'.repeat(4 * 1024 * 1024 + 64)}\n`);
+      await fs.symlink(path.join(outside, 'external.ts'), path.join(dir, 'src/linked.ts'));
+      const { code, stdout } = await check(dir, '--json');
+      expect(code).toBe(0);
+      expect(JSON.parse(stdout)).toMatchObject({
+        passed: true,
+        coverage: { scannedFiles: 2, truncatedFiles: 1, skippedFiles: 1 },
+      });
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
 });

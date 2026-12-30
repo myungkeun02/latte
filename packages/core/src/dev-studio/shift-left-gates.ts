@@ -463,10 +463,21 @@ export interface ShiftLeftGateOptions {
   diffText?: string;
   /** Files to scan instead of reading `changedFiles` from the repo. */
   files?: readonly { path: string; content: string }[];
+  /** Optional pre-computed file coverage counters when `files` came from `readSourceFilesWithCoverage`. */
+  fileCoverage?: ShiftLeftScanCoverage;
   /** `files` is every source file of the repo, so a waiver that matched nothing is out of date. */
   fullScan?: boolean;
   /** Also evaluate the pre-PR gates (CI, cross-vendor review, visual evidence) with these inputs. */
   prePr?: Omit<PrePrGateRequest, 'changedFiles' | 'diffText'>;
+}
+
+export interface ShiftLeftScanCoverage {
+  /** Checked source files read and scanned by the invariant rules. */
+  scannedFiles: number;
+  /** Subset of scanned files exceeding the 4 MiB cap and truncated before scanning. */
+  truncatedFiles: number;
+  /** Checked source files skipped (missing, unreadable, non-regular, symlinked, or outside repo). */
+  skippedFiles: number;
 }
 
 export interface ShiftLeftReport {
@@ -480,20 +491,53 @@ export interface ShiftLeftReport {
   secretFindings: SecretFinding[];
   isUiChange: boolean;
   prePr?: PrePrGateResult;
+  /** Transparent file-scanning coverage counters (non-breaking optional telemetry). */
+  coverage?: ShiftLeftScanCoverage;
   /** One Korean line. */
   summary: string;
 }
 
-const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+export const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+
+export interface ReadSourceFilesResult {
+  files: { path: string; content: string }[];
+  coverage: ShiftLeftScanCoverage;
+}
+
+/**
+ * Reads checked source files among `paths` and returns coverage counters:
+ * missing, symlinked, outside-repo, non-regular, or unreadable files increment `skippedFiles`;
+ * files exceeding `MAX_SOURCE_BYTES` (4 MiB) are scanned up to the cap and increment `truncatedFiles`.
+ */
+export async function readSourceFilesWithCoverage(
+  repoRoot: string,
+  paths: readonly string[],
+): Promise<ReadSourceFilesResult> {
+  const files: { path: string; content: string }[] = [];
+  const coverage: ShiftLeftScanCoverage = { scannedFiles: 0, truncatedFiles: 0, skippedFiles: 0 };
+  for (const p of new Set(paths.filter(isCheckedSource).map(normalize))) {
+    const stat = await confinedFileStat(repoRoot, p);
+    if (!stat) {
+      coverage.skippedFiles++;
+      continue;
+    }
+    const content = await readConfinedText(repoRoot, p, MAX_SOURCE_BYTES);
+    if (content === null) {
+      coverage.skippedFiles++;
+      continue;
+    }
+    files.push({ path: p, content });
+    coverage.scannedFiles++;
+    if (stat.size > MAX_SOURCE_BYTES) {
+      coverage.truncatedFiles++;
+    }
+  }
+  return { files, coverage };
+}
 
 /** Reads the checked source files among `paths`; missing files and symlinks are left out. */
 export async function readSourceFiles(repoRoot: string, paths: readonly string[]): Promise<{ path: string; content: string }[]> {
-  const out: { path: string; content: string }[] = [];
-  for (const p of new Set(paths.filter(isCheckedSource).map(normalize))) {
-    const content = await readConfinedText(repoRoot, p, MAX_SOURCE_BYTES);
-    if (content !== null) out.push({ path: p, content });
-  }
-  return out;
+  return (await readSourceFilesWithCoverage(repoRoot, paths)).files;
 }
 
 async function principleSizeFindings(repoRoot: string, caps: LatteGatesConfig['principles']): Promise<GateFinding[]> {
@@ -514,7 +558,25 @@ export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<Shi
   const changed = [...new Set(opts.changedFiles.map(normalize))];
   const diffText = opts.diffText ?? '';
   const { config, errors, source } = opts.gates ?? await loadLatteGatesConfig(opts.repoRoot);
-  const code = checkCodeInvariants(opts.files ?? await readSourceFiles(opts.repoRoot, changed), config);
+  let scannedFilesList: readonly { path: string; content: string }[];
+  let coverage: ShiftLeftScanCoverage;
+  if (opts.files !== undefined) {
+    const filtered: { path: string; content: string }[] = [];
+    const computed: ShiftLeftScanCoverage = { scannedFiles: 0, truncatedFiles: 0, skippedFiles: 0 };
+    for (const f of opts.files) {
+      const normalized = normalize(f.path);
+      if (!isCheckedSource(normalized)) continue;
+      filtered.push({ path: normalized, content: f.content });
+      computed.scannedFiles++;
+    }
+    scannedFilesList = filtered;
+    coverage = opts.fileCoverage ? { ...opts.fileCoverage } : computed;
+  } else {
+    const read = await readSourceFilesWithCoverage(opts.repoRoot, changed);
+    scannedFilesList = read.files;
+    coverage = read.coverage;
+  }
+  const code = checkCodeInvariants(scannedFilesList, config);
 
   const codeViolations = opts.forPrCreation && source === 'default'
     ? code.violations.map((f): GateFinding => ({ ...f, severity: 'warning' }))
@@ -557,6 +619,7 @@ export async function runShiftLeftGates(opts: ShiftLeftGateOptions): Promise<Shi
     passed, violations, warnings, waived: code.waived, protectedPaths, secretFindings,
     isUiChange: isUiChangeSet(changed),
     ...(prePr ? { prePr } : {}),
+    coverage,
     summary: `Shift-Left 게이트 ${passed ? '통과' : '실패'}: 위반 ${violations.length}건 · 경고 ${warnings.length}건 · 예외 ${code.waived.length}건`,
   };
 }
