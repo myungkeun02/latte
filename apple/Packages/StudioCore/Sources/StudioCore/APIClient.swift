@@ -379,7 +379,9 @@ public final class APIClient: Sendable {
         case 429: throw APIError.rateLimited
         default:
             let body = try? AXJSON.decoder.decode(JSONValue.self, from: data)
-            throw APIError.server(status: http.statusCode, code: body?["error"]?.string, message: body?["message"]?.string ?? body?["detail"]?.string)
+            let code = body?["error"]?.string ?? body?["error"]?["code"]?.string ?? body?["code"]?.string
+            let message = body?["message"]?.string ?? body?["error"]?["message"]?.string ?? body?["detail"]?.string
+            throw APIError.server(status: http.statusCode, code: code, message: message)
         }
     }
 }

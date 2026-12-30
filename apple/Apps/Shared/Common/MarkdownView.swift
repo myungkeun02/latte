@@ -2,10 +2,12 @@ import SwiftUI
 import StudioCore
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
-/// Block-level markdown renderer with hoisted regexes, aligned `Grid` tables, syntax-highlighted code blocks,
-/// `:line` workspace file jumps, and inline image gallery previews.
+/// Block-level markdown renderer with hoisted regexes, continuous drag-select rich text segments,
+/// aligned `Grid` tables, syntax-highlighted code blocks, `:line` workspace file jumps, and inline image gallery previews.
 struct MarkdownView: View {
     @Environment(\.openFile) private var openFile
     @Environment(AppStore.self) private var store: AppStore?
@@ -13,33 +15,70 @@ struct MarkdownView: View {
     var compact = false
     var baseDirectory: String? = nil
     var streaming = false
+    var textColor: Color? = nil
+    var continuousSelection = true
 
-    struct InlineImageRef: Hashable { var alt: String; var rawPath: String }
+    typealias InlineImageRef = MarkdownImageReference
 
     enum Block: Hashable {
         case heading(Int, String), paragraph(String), bullet([String]), numbered([String])
         case quote(String), code(String, String), rule, table([[String]]), images([InlineImageRef])
     }
 
-    // Hoisted compiled regexes (zero recompilation per streaming token).
-    private static let mdImageRegex = try? NSRegularExpression(pattern: #"!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)"#)
-    private static let bareImagePathRegex = try? NSRegularExpression(
-        pattern: #"(?:file://|~/|/|(?:\./)?[A-Za-z0-9._-]+/)[A-Za-z0-9._/@+\-%~]+\.(?:png|jpe?g|webp|gif)\b"#,
-        options: [.caseInsensitive]
-    )
-    private static let standaloneImgRegex = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$"#)
-    private static let terminalCodeRegex = try? NSRegularExpression(pattern: #"\u{1B}?\[[0-9;]{1,6}m"#)
     private static let lineSuffixRegex = try? NSRegularExpression(pattern: #":(\d+)(?::\d+)?$"#)
-    private static let supportedImageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
 
     var body: some View {
-        let blocks = streaming ? Self.parse(Self.stripTerminalCodes(text)) : Self.cachedParse(text)
-        let allImages = blocks.flatMap { if case .images(let refs) = $0 { return refs }; return [] }
-        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in view(for: block, allImages: allImages) }
+        let parsedBlocks = streaming
+            ? MarkdownSelectionNormalizer.parseBlocks(text)
+            : Self.cachedRichBlocks(text)
+        let allImages = parsedBlocks.flatMap { if case .images(let refs) = $0 { return refs }; return [] }
+        Group {
+            if continuousSelection && !streaming {
+                let segments = MarkdownSelectionNormalizer.segmentForContinuousSelection(blocks: parsedBlocks)
+                VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
+                        segmentView(for: segment, allImages: allImages)
+                    }
+                }
+            } else {
+                let blocks = parsedBlocks.map(Self.toLegacyBlock)
+                VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in view(for: block, allImages: allImages) }
+                }
+                .textSelection(.enabled)
+            }
         }
-        .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { handleLink($0) })
+    }
+
+    @ViewBuilder
+    private func segmentView(for segment: MarkdownRenderSegment, allImages: [InlineImageRef]) -> some View {
+        switch segment {
+        case .richText(let proseBlocks):
+            let richContent = Self.cachedRichContent(proseBlocks)
+            SelectableRichTextView(
+                content: richContent,
+                compact: compact,
+                textColor: textColor,
+                onOpenLink: { url in
+                    if case .systemAction = handleLink(url) {
+                        #if os(macOS)
+                        NSWorkspace.shared.open(url)
+                        #else
+                        UIApplication.shared.open(url)
+                        #endif
+                    }
+                }
+            )
+        case .code(let lang, let code):
+            CodeBlock(language: lang, code: code)
+        case .rule:
+            Divider()
+        case .table(let rows):
+            view(for: .table(rows), allImages: allImages)
+        case .images(let refs):
+            MarkdownImageGalleryStrip(refs: refs, allRefs: allImages.isEmpty ? refs : allImages, baseDirectory: baseDirectory)
+        }
     }
 
     @ViewBuilder
@@ -184,46 +223,34 @@ struct MarkdownView: View {
     }
 
     static func extractImageRefs(from text: String) -> [InlineImageRef] {
-        var out: [InlineImageRef] = [], seen = Set<String>()
-        func append(_ alt: String, _ rawPath: String) {
-            let cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "<>\"'`(),;"))
-            guard !cleaned.isEmpty, isLikelyImagePath(cleaned), seen.insert(cleaned).inserted else { return }
-            out.append(InlineImageRef(alt: alt.trimmingCharacters(in: .whitespacesAndNewlines), rawPath: cleaned))
-        }
-        let ns = text as NSString, fullRange = NSRange(location: 0, length: ns.length)
-        if let regex = mdImageRegex {
-            for m in regex.matches(in: text, range: fullRange) {
-                let rawTarget = ns.substring(with: m.range(at: 2))
-                append(ns.substring(with: m.range(at: 1)), rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget)
-            }
-        }
-        if let regex = bareImagePathRegex {
-            for m in regex.matches(in: text, range: fullRange) {
-                let candidate = ns.substring(with: m.range)
-                if m.range.location >= 2 {
-                    let prev = ns.substring(with: NSRange(location: max(0, m.range.location - 8), length: min(8, m.range.location)))
-                    if prev.contains("://") && !candidate.hasPrefix("file://") { continue }
-                }
-                append("", candidate)
-            }
-        }
-        return out
-    }
-
-    private static func isLikelyImagePath(_ path: String) -> Bool {
-        let stripped = path.split(separator: "?").first.map(String.init) ?? path
-        if supportedImageExts.contains((stripped as NSString).pathExtension.lowercased()) { return true }
-        let lower = path.lowercased()
-        return lower.hasPrefix("files/") || lower.hasPrefix("dev/attach/")
+        MarkdownSelectionNormalizer.extractImageRefs(from: text)
     }
 
     @MainActor static var inlineCache: [String: AttributedString] = [:]
     @MainActor static var blockCache: [String: [Block]] = [:]
+    @MainActor static var richBlockCache: [String: [MarkdownTextBlock]] = [:]
+    @MainActor static var richContentCache: [[MarkdownTextBlock]: SelectableRichTextContent] = [:]
 
     @MainActor static func inline(_ s: String, cache: Bool = true) -> AttributedString {
         if cache, let hit = inlineCache[s] { return hit }
-        let v = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        let v = MarkdownSelectionNormalizer.parseInlineAttributed(s)
         if cache { if inlineCache.count > 4000 { inlineCache.removeAll() }; inlineCache[s] = v }
+        return v
+    }
+
+    @MainActor static func cachedRichBlocks(_ text: String) -> [MarkdownTextBlock] {
+        if let hit = richBlockCache[text] { return hit }
+        let v = MarkdownSelectionNormalizer.parseBlocks(text)
+        if richBlockCache.count > 2000 { richBlockCache.removeAll() }
+        richBlockCache[text] = v
+        return v
+    }
+
+    @MainActor static func cachedRichContent(_ blocks: [MarkdownTextBlock]) -> SelectableRichTextContent {
+        if let hit = richContentCache[blocks] { return hit }
+        let v = MarkdownSelectionNormalizer.buildSelectableRichText(from: blocks)
+        if richContentCache.count > 2000 { richContentCache.removeAll() }
+        richContentCache[blocks] = v
         return v
     }
 
@@ -236,84 +263,25 @@ struct MarkdownView: View {
     }
 
     static func stripTerminalCodes(_ s: String) -> String {
-        guard s.contains("["), let regex = terminalCodeRegex else { return s }
-        return regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+        MarkdownSelectionNormalizer.stripTerminalCodes(s)
     }
 
     static func parse(_ text: String) -> [Block] {
-        var blocks: [Block] = [], para: [String] = [], bullets: [String] = [], numbers: [String] = []
-        var table: [[String]] = [], pendingImages: [InlineImageRef] = []
-        var inCode = false, codeLang = "", code: [String] = []
+        MarkdownSelectionNormalizer.parseBlocks(text).map(toLegacyBlock)
+    }
 
-        func flushImages() { if !pendingImages.isEmpty { blocks.append(.images(pendingImages)); pendingImages = [] } }
-        func flush() {
-            if !para.isEmpty {
-                let joined = para.joined(separator: "\n")
-                blocks.append(.paragraph(joined)); pendingImages.append(contentsOf: extractImageRefs(from: joined)); para = []
-            }
-            if !bullets.isEmpty {
-                blocks.append(.bullet(bullets)); for item in bullets { pendingImages.append(contentsOf: extractImageRefs(from: item)) }; bullets = []
-            }
-            if !numbers.isEmpty {
-                blocks.append(.numbered(numbers)); for item in numbers { pendingImages.append(contentsOf: extractImageRefs(from: item)) }; numbers = []
-            }
-            if !table.isEmpty { blocks.append(.table(table)); table = [] }
-            flushImages()
+    private static func toLegacyBlock(_ block: MarkdownTextBlock) -> Block {
+        switch block {
+        case .heading(let level, let text): .heading(level, text)
+        case .paragraph(let text): .paragraph(text)
+        case .bullet(let items): .bullet(items)
+        case .numbered(let items): .numbered(items)
+        case .quote(let text): .quote(text)
+        case .code(let lang, let code): .code(lang, code)
+        case .rule: .rule
+        case .table(let rows): .table(rows)
+        case .images(let refs): .images(refs)
         }
-
-        for raw in text.components(separatedBy: "\n") {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("```") {
-                if inCode { blocks.append(.code(codeLang, code.joined(separator: "\n"))); code = []; inCode = false }
-                else { flush(); inCode = true; codeLang = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces) }
-                continue
-            }
-            if inCode { code.append(raw); continue }
-            if line.isEmpty { flush(); continue }
-
-            if let regex = standaloneImgRegex {
-                let ns = line as NSString
-                if let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
-                    let rawTarget = ns.substring(with: match.range(at: 2))
-                    flush()
-                    pendingImages.append(InlineImageRef(alt: ns.substring(with: match.range(at: 1)), rawPath: rawTarget.split(separator: " ", maxSplits: 1).first.map(String.init) ?? rawTarget))
-                    flushImages(); continue
-                }
-            }
-
-            if line.hasPrefix("#") {
-                let hashes = line.prefix { $0 == "#" }.count
-                let rest = line.dropFirst(hashes)
-                if (1...6).contains(hashes), rest.first?.isWhitespace == true {
-                    flush(); blocks.append(.heading(min(hashes, 3), rest.trimmingCharacters(in: .whitespaces))); continue
-                }
-            }
-
-            if line == "---" || line == "***" { flush(); blocks.append(.rule) }
-            else if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ") {
-                if !para.isEmpty || !numbers.isEmpty || !table.isEmpty { flush() }
-                bullets.append(String(line.dropFirst(2)))
-            } else if let dot = line.firstIndex(of: "."), line[..<dot].allSatisfy(\.isNumber), !line[..<dot].isEmpty,
-                      line[line.index(after: dot)...].hasPrefix(" ") {
-                if !para.isEmpty || !bullets.isEmpty || !table.isEmpty { flush() }
-                numbers.append(String(line[line.index(dot, offsetBy: 2)...]))
-            } else if line.hasPrefix(">") {
-                flush(); blocks.append(.quote(line.dropFirst().trimmingCharacters(in: .whitespaces)))
-            } else if line.hasPrefix("|") {
-                if !para.isEmpty || !bullets.isEmpty || !numbers.isEmpty { flush() }
-                if line.replacingOccurrences(of: "|", with: "").allSatisfy({ "-: ".contains($0) }) { continue }
-                var s = line
-                if s.hasPrefix("|") { s.removeFirst() }
-                if s.hasSuffix("|") { s.removeLast() }
-                table.append(s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) })
-            } else {
-                if !bullets.isEmpty || !numbers.isEmpty || !table.isEmpty { flush() }
-                para.append(line)
-            }
-        }
-        if inCode { blocks.append(.code(codeLang, code.joined(separator: "\n"))) }
-        flush()
-        return blocks
     }
 }
 
