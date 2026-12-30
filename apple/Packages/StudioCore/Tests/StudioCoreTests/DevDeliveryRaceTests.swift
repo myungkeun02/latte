@@ -36,27 +36,47 @@ final class DevDeliveryRaceTests: XCTestCase {
         """
     }
 
-    func testAttachmentBatchFailsRatherThanReturningPartialIDs() async {
+    func testAttachmentBatchFailsRatherThanReturningPartialIDs() async throws {
         let dev = store()
-        let requests = expectation(description: "Only first two files attempted")
-        requests.expectedFulfillmentCount = 2
+        let names = ["first.txt", "second.txt", "third.txt", "fourth.txt", "fifth.txt"]
+        let started = Dictionary(uniqueKeysWithValues: names.prefix(3).map {
+            ($0, expectation(description: "Started \($0)"))
+        })
+        let first = PendingRequest()
+        let fourth = PendingRequest()
+        let fourthStarted = expectation(description: "Started fourth.txt after one success")
         Stub.lock.withLock {
             Stub.handler = { request in
-                requests.fulfill()
-                if request.request.value(forHTTPHeaderField: "X-File-Name") == "first.txt" {
-                    request.finish(#"{"id":"uploaded-first","url":"/first"}"#)
+                let name = request.request.value(forHTTPHeaderField: "X-File-Name") ?? ""
+                if let initial = started[name] {
+                    if name == "first.txt" { first.set(request) }
+                    initial.fulfill()
+                } else if name == "fourth.txt" {
+                    fourth.set(request)
+                    fourthStarted.fulfill()
                 } else {
-                    request.finish(#"{"error":"upload failed"}"#, status: 500)
+                    XCTFail("Unexpected upload: \(name)")
+                    request.finish("{}", status: 500)
                 }
             }
         }
-        let files = ["first.txt", "second.txt", "third.txt"].map {
+        defer { Stub.lock.withLock { Stub.handler = nil } }
+        let files = names.map {
             DevDraftAttachment(data: Data("content".utf8), name: $0, contentType: "text/plain")
         }
-        let result = await dev.attachAll(files)
+
+        // Fill all three slots, then release only the first. Starting the fourth
+        // upload proves the batch already has a successful ID when the 500 arrives.
+        let batch = Task { await dev.attachAll(files) }
+        defer { batch.cancel() }
+        await fulfillment(of: Array(started.values), timeout: 2)
+        XCTAssertNil(fourth.get())
+        try XCTUnwrap(first.get()).finish(#"{"id":"uploaded-first","url":"/first"}"#)
+        await fulfillment(of: [fourthStarted], timeout: 2)
+        try XCTUnwrap(fourth.get()).finish(#"{"message":"upload failed"}"#, status: 500)
+        let result = await batch.value
         XCTAssertNil(result)
-        XCTAssertNotNil(dev.error)
-        await fulfillment(of: [requests], timeout: 2)
+        XCTAssertEqual(dev.error, "upload failed")
     }
 
     func testAttachmentBatchReturnsAllIDsInOrderAndAllowsEmptyBatch() async {
