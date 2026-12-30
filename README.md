@@ -197,6 +197,9 @@ node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 # Inspect installed AI CLIs, versions, Node runtime, and workspace health
 node packages/daemon/dist/cli.js doctor
 
+# Scaffold .latte/ in a repo: principles agents share + pre-PR gate config (--name, --force, --json)
+node packages/daemon/dist/cli.js init path/to/repo
+
 # Start the local daemon (HTTP + SSE + Dev-Latte + PTY + Simulator/Browser QA)
 node packages/daemon/dist/cli.js serve
 

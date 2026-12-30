@@ -197,6 +197,9 @@ node packages/daemon/dist/cli.js serve --relay https://relay.example.com
 # 설치된 AI CLI, 버전, Node 런타임 및 워크스페이스 상태 점검
 node packages/daemon/dist/cli.js doctor
 
+# 저장소에 .latte/ 생성: 에이전트 공용 판단 원칙 + PR 전 게이트 설정 (--name, --force, --json)
+node packages/daemon/dist/cli.js init path/to/repo
+
 # 로컬 데몬 시작 (HTTP + SSE + Latte + PTY + 시뮬레이터/브라우저 QA)
 node packages/daemon/dist/cli.js serve
 
