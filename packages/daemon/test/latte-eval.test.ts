@@ -322,4 +322,27 @@ describe('latte eval CLI (ablation, bench, diff)', () => {
     expect(benchTable.code).toBe(0);
     expect(benchTable.stdout).toContain('driver=mock');
   }, 30_000);
+
+  it('rejects excess positional args on ablation, bench, and diff with exit 2 while unknown eval subcommand still reports unknown command', async () => {
+    const cliPath = path.join(pkgRoot, 'src/cli.ts');
+    const runSub = (args: string[]) => execFileAsync(process.execPath, ['--import', 'tsx', cliPath, ...args], {
+      cwd: pkgRoot,
+      timeout: 30_000,
+    }).catch((err: { code?: number; stdout?: string; stderr?: string }) => err);
+
+    const excessArgCases = [
+      ['eval', 'ablation', 'bogus', '--trials', '1'],
+      ['eval', 'bench', '--cases', 'lander-exact-sha-and-batch-bisect', 'extra'],
+      ['eval', 'diff', 'a.json', 'b.json', 'extra'],
+    ];
+    for (const args of excessArgCases) {
+      const res = await runSub(args);
+      expect((res as { code?: number }).code).toBe(2);
+      expect(`${(res as { stdout?: string }).stdout ?? ''}${(res as { stderr?: string }).stderr ?? ''}`).toContain('too many arguments');
+    }
+
+    const bogus = await runSub(['eval', 'bogus']);
+    expect((bogus as { code?: number }).code).toBe(2);
+    expect(`${(bogus as { stdout?: string }).stdout ?? ''}${(bogus as { stderr?: string }).stderr ?? ''}`).toContain("unknown command 'bogus'");
+  }, 45_000);
 });

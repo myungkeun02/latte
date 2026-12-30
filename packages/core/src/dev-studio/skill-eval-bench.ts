@@ -1665,7 +1665,6 @@ export function diffEvalReports(
     const cArm = remainingCandArmIds.has(armId) ? candidate.arms[armId] : undefined;
     if (bArm && !cArm) {
       removedArms.push(armId);
-      for (const cs of bArm.cases) removedCasesSet.add(cs.caseId);
       arms.push({
         armId,
         status: 'removed',
