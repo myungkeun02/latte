@@ -11,8 +11,7 @@
  */
 import type { DevTool, DevWorkerRole } from './types.js';
 
-/** Every role a result can be reported for: the dispatchable worker roles plus the read-only spec and performance roles. */
-export type WorkerResultRole = DevWorkerRole | 'formalize' | 'perf';
+export type WorkerResultRole = DevWorkerRole;
 
 /** Appended to every non-review worker brief (English, agent-facing). <= 11 lines. */
 export const WORKER_RESULT_CONTRACT = [

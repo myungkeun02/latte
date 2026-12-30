@@ -169,6 +169,7 @@ export function defaultCoordinatorBlock(roles: DevProjectRoles, opts: {
     '1. 단순 질문이나 파일 1개 수준의 작은 확인·수정은 하위 세션을 띄우지 않고 직접 처리한다.',
     `2. 기능 구현·리팩터링·복합 작업은 \`orchestrate_plan\` MCP 도구로 작업을 쪼개 **서로 다른 모델의 하위 세션**으로 병렬 위임한다(화면/UI 작업은 \`${uiPrimary}\`, 백엔드·구현 작업은 \`${backendPrimary}\` 등 역할별 목록[${roles.backend.join(', ') || backendPrimary}]에 고르게 배정).`,
     reviewRule,
+    '명세가 필요하면 `formalize`(읽기 전용), 성능 개선에는 `perf`(전후 측정 후 타사 블라인드 검수)를 쓴다. 검수 2회 후에도 통과하지 못하면 오너에게 결정을 요청한다.',
     '4. 교차 검토에서 지적된 사항은 `worker_send`로 원래 구현 하위 세션에 돌려보내 수정·재검증하고, 전체 테스트 통과 후 메인 세션에서 최종 정리·보고한다.',
     '5. `orchestrate_plan` 호출 후 이번 턴을 마치면 모든 하위 작업 완료 시 AX가 집계 결과로 자동 깨워 준다.',
     `6. 자율 QA(웹): 웹/프론트엔드 변경은 ${webTool}로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다${asideSuffix}.`,

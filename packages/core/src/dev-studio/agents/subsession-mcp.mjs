@@ -30,7 +30,7 @@ const TOOL = {
       ai: { type: 'string', description: 'Which AI should do it: "claude", "codex" or "agy" (default: the same as this session).' },
       worktree: { type: 'boolean', description: 'Work in its own git worktree and branch (default true).' },
       feature: { type: 'string', description: 'Optional short kebab-case feature slug (e.g. "auto-archive"). Reuses an existing non-archived child for the same feature instead of creating a duplicate.' },
-      role: { type: 'string', enum: ['implement', 'review'], description: 'Optional worker role ("implement" default, or "review"). Review tasks reuse at most one open reviewer per feature.' },
+      role: { type: 'string', enum: ['implement', 'review', 'formalize', 'perf'], description: 'Use implement (default), review, formalize (read-only spec), or perf (benchmark and optimize with cross-vendor review). Review tasks reuse at most one open reviewer per feature.' },
       branch: { type: 'string', description: 'Optional target git branch name (used for same-repo + same-branch matching when feature is omitted).' },
     },
     required: ['title', 'brief'],
@@ -71,6 +71,8 @@ const ORCHESTRATE_PLAN = {
     type: 'object',
     properties: {
       objective: { type: 'string', description: 'Short overall goal for this orchestration run (Korean).' },
+      blindReview: { type: 'boolean', description: 'Hide implementer identity from reviewers (default true).' },
+      maxReviewRounds: { type: 'number', description: 'Review limit per feature or PR (1-10, default 2). Raise only after an owner decision.' },
       maxConcurrent: { type: 'number', description: 'Optional max parallel workers (1-6, default 4).' },
       tasks: {
         type: 'array',
@@ -85,7 +87,7 @@ const ORCHESTRATE_PLAN = {
             repo: { type: 'string', description: 'Optional repository path or repo name within the project to open this worker in.' },
             worktree: { type: 'boolean', description: 'Isolated git worktree (defaults to project worktree setting, or true).' },
             feature: { type: 'string', description: 'Optional short kebab-case feature slug (e.g. "auto-archive"). Reuses an existing non-archived child for the same feature instead of spawning a duplicate.' },
-            role: { type: 'string', enum: ['implement', 'review'], description: 'Optional worker role ("implement" default, or "review"). Review tasks may use a separate session, with at most one open reviewer per feature.' },
+            role: { type: 'string', enum: ['implement', 'review', 'formalize', 'perf'], description: 'Use implement (default), review, formalize (read-only spec), or perf (benchmark and optimize with cross-vendor review). Review tasks may use a separate session, with at most one open reviewer per feature.' },
             branch: { type: 'string', description: 'Optional target git branch name (used for same-repo + same-branch matching when feature is omitted).' },
           },
           required: ['title', 'brief'],

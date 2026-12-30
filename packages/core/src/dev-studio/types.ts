@@ -308,7 +308,7 @@ export interface DevPermission {
   forSession?: boolean; auto?: boolean; sandboxed?: boolean; reason?: string; at: string;
 }
 
-export type DevWorkerRole = 'implement' | 'review';
+export type DevWorkerRole = 'implement' | 'review' | 'formalize' | 'perf';
 
 export interface DevSubsessionProposal {
   id: string; title: string; brief: string; model: string; worktree: boolean;
