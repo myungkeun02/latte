@@ -122,6 +122,14 @@ SPACE_LINK="$SPACE_LINK_DIR/Latte CLI"
 ln -s "$LAUNCHER" "$SPACE_LINK"
 check_case "directory path containing spaces" "$SPACE_LINK"
 
+# 6. Bare command name resolved through PATH to a symlink (e.g. /usr/local/bin/latte).
+PATH_LINK_DIR="$TMP_ROOT/Applications/My Apps/path-bin"
+mkdir -p "$PATH_LINK_DIR"
+ln -s "$LAUNCHER" "$PATH_LINK_DIR/latte-path-test"
+PATH="$PATH_LINK_DIR:$PATH"
+export PATH
+check_case "PATH invocation through symlink" "latte-path-test"
+
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 if [ "$FAILED" -ne 0 ]; then
   exit 1
