@@ -195,7 +195,7 @@ export class DevWorkTracker {
   }
 
   private async runCollab(work: DevWork, mode: 'discuss' | 'ship'): Promise<void> {
-    await this.bridge.runAction('collab', { sessionId: work.sessionId, mode, members: work.members, steers: work.steers });
+    await this.bridge.runAction('collab', { sessionId: work.sessionId, mode, members: work.members, task: work.task, steers: work.steers });
   }
 
   private async advanceFromSession(work: DevWork, summary: DevSessionSummary): Promise<DevWork | null> {
