@@ -16,7 +16,8 @@ const VENDORS = 'claude|anthropic|opus|sonnet|haiku|fable|codex|openai|chatgpt|g
  * Vendor or model word with its version / id tail: `claude:opus`, `gpt-6-astra`, `Opus 5.6`, `opencode:opencode-go/deepseek-v4.1-flash`.
  * `_` joins a code identifier (`google_api_key`), which stays whole unless every part is a model word (`claude_opus`).
  */
-const MODEL = `(?<![A-Za-z0-9_])(?:(?:${VENDORS})(?:_(?:${VENDORS}))*(?:[-.:/][A-Za-z0-9]+)*(?:\\s?v?\\d+(?:\\.\\d+)*)?(?:[-.:/][A-Za-z0-9]+)*|cursor(?::default|\\s(?:Agent|CLI)))(?![A-Za-z0-9_])`;
+const ID_TAIL = String.raw`(?:[-.:/][A-Za-z0-9]+)*`;
+const MODEL = String.raw`(?<![A-Za-z0-9_])(?:(?:${VENDORS})(?:_(?:${VENDORS}))*(?:v?\d+)?${ID_TAIL}(?:[ \t]v?\d+${ID_TAIL})?|cursor(?::default|\s(?:Agent|CLI)))(?![A-Za-z0-9_])`;
 const KOREAN_MODEL = '클로드|앤트로픽|앤쓰로픽|오퍼스|소네트|소넷|하이쿠|코덱스|오픈에이아이|오픈AI|제미나이|제미니|구글|네온|안티그래비티|딥시크|오픈코드';
 const IDENTITY = `(?:${MODEL}|${KOREAN_MODEL})(?:\\s+(?:Flash|Pro|Astra|Sol|Luna|Reasoner|CLI|M\\d+)(?![A-Za-z]))?(?:\\s*\\((?:low|medium|high|xhigh|max|agy|api|acp|기본 모델)\\))?`;
 /** One or more adjacent mentions: `Claude Opus 5.6`, `Codex / Gemini`. */
@@ -106,25 +107,28 @@ const AUTHORED = 'written|authored|implemented|made|built|created|produced|done|
 /** "PR" as a word: the patterns ignore case, so without the boundary it also matches providers, prompt, project… */
 const PULL = 'PR(?![A-Za-z0-9_])';
 const WORK_NOUN = `implementation|implementer|author|${PULL}|pull request|patch|diff|work|changes?`;
-/** `lead` is kept, the identity after it goes. */
-const AUTHORSHIP_RES: readonly RegExp[] = [
-  // "implementer: Claude Opus", "the author (Codex)", "구현자는 Claude"
-  new RegExp(`(?<lead>(?<![A-Za-z])(?:${AUTHOR_NOUN})(?:은|는|이|가)?\\s*(?:is|was|=|:|-|—|\\()?\\s*)${IDENTITIES}`, 'gi'),
-  // "written by Codex", "PR #12 by Claude"
-  new RegExp(`(?<lead>\\b(?:(?:${AUTHORED})|(?:${PULL}|pull request|patch|diff|branch)(?:\\s+\\S+){0,3}?)\\s+by\\s+)${IDENTITIES}`, 'gi'),
-  // "Codex implementation", "Claude Opus PR", "Claude's code"
-  new RegExp(`${IDENTITIES}(?=(?:['’]s)?\\s+(?:${WORK_NOUN})\\b|['’]s\\s+(?:code|commits?|branch|solution|fix(?:es)?)\\b)`, 'gi'),
-  // "Claude가 구현한", "Codex 구현", "Opus의 PR"
-  new RegExp(`${IDENTITIES}(?=(?:이|가|의)\\s*(?:구현|작성|작업|만든|수정|변경|개발|${PULL}|브랜치)|\\s*(?:구현|작성|작업|${PULL}))`, 'gi'),
-];
+// Match the optional attribution and the model list once. A failed work-noun check must
+// never cause the engine to repartition adjacent model IDs or their version segments.
+const AUTHOR_LABEL = String.raw`(?<![A-Za-z])(?:${AUTHOR_NOUN})(?:은|는|이|가)?\s*(?:(?:is|was|=|:|-|—|\()\s*)?`;
+const BY_AUTHOR = String.raw`\b(?:${AUTHORED}|(?:${PULL}|pull request|patch|diff|branch)(?:\s+\S+){0,3}?)\s+by\s+`;
+const AUTHORSHIP_RE = new RegExp(`(${KEEP})|(${AUTHOR_LABEL}|${BY_AUTHOR})?${IDENTITIES}`, 'gi');
+const WORK_AFTER = new RegExp([
+  String.raw`^(?:['’]s)?\s+(?:${WORK_NOUN})\b`,
+  String.raw`^['’]s\s+(?:code|commits?|branch|solution|fix(?:es)?)\b`,
+  String.raw`^(?:이|가|의)\s*(?:구현|작성|작업|만든|수정|변경|개발|${PULL}|브랜치)`,
+  String.raw`^\s*(?:구현|작성|작업|${PULL})`,
+].join('|'), 'i');
 /** A bracketed tag that names a role and a model, e.g. `[구현 · Claude Opus]`. */
 const TAG_RE = /[[(（][^\])）\n]{0,120}[\])）]/g;
 const ROLE_WORD_RE = /구현|작성|작업|담당|\bimplement(?:er|ed|ation)?\b|\bauthor(?:ed)?\b|\bworker\b|\bwritten\b/i;
 
 /** Removes model / vendor names only where the text says who wrote the change, plus session ids, trailers and worktrees. */
 export function redactAuthorship(text: string): string {
-  let out = stripTraces(text).replace(SESSION_RE, REDACTED)
+  const out = stripTraces(text).replace(SESSION_RE, REDACTED)
     .replace(TAG_RE, (tag) => (ROLE_WORD_RE.test(tag) ? redactImplementerIdentity(tag) : tag));
-  for (const re of AUTHORSHIP_RES) out = out.replace(re, (...args) => `${(args.at(-1) as { lead?: string } | undefined)?.lead ?? ''}${REDACTED}`);
-  return out;
+  return out.replace(AUTHORSHIP_RE, (match, keep: string | undefined, lead: string | undefined, offset: number) => {
+    if (keep) return keep;
+    if (lead) return lead + REDACTED;
+    return WORK_AFTER.test(out.slice(offset + match.length)) ? REDACTED : match;
+  });
 }

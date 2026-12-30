@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  blindSessionTitle, blindSlug, blindTitle, buildBlindFanoutPacket, DEFAULT_HARNESS_ABLATION_CASES,
+  blindSessionTitle, blindSlug, blindTitle, buildBlindFanoutPacket, DEFAULT_HARNESS_ABLATION_CASES, devModels,
   evaluateSkillAblation, FanoutDesk, FORMALIZER_CONTRACT, formatAggregationReport, formatOwnerRunSummary,
   inferWorkerRole, isReadOnlyRole, LanderQueue, modelFamily, OrchestrationDesk, PERF_DEMON_CONTRACT,
   recommendAblationCuts, redactAuthorship, redactImplementerIdentity, REVIEW_ROUND_CAP, reviewRoundCap,
@@ -257,6 +257,27 @@ describe('Skill ablation', () => {
 });
 
 describe('Blind review text', () => {
+  it('preserves four model catalogs in under 100ms', () => {
+    // Include the long provider IDs even on CI hosts without an OpenCode installation.
+    const models = devModels();
+    const catalog = models.some(m => m.vendor === 'opencode') ? models : devModels(undefined, { installedAcp: ['opencode'] });
+    const text = Array(4).fill(catalog.map(m => m.id).join('\n')).join('\n');
+    const start = performance.now();
+    const output = redactAuthorship(text);
+    const elapsed = performance.now() - start;
+    expect(output).toBe(text);
+    expect(elapsed).toBeLessThan(100);
+  });
+
+  it('recognizes attribution before and after a model list while keeping requirements', () => {
+    const id = 'opencode:opencode-go/deepseek-v4.1-flash';
+    expect(redactAuthorship(`Keep ${id} in the catalog. Written by ${id}.`))
+      .toBe(`Keep ${id} in the catalog. Written by [redacted].`);
+    expect(redactAuthorship("Claude Opus 5.6 / GPT-6.3 Astra's code")).toBe("[redacted]'s code");
+    expect(redactAuthorship('구현자는 Claude Opus (high). Codex가 작성한 코드.'))
+      .toBe('구현자는 [redacted]. [redacted]가 작성한 코드.');
+  });
+
   it('removes attribution, nested tags and worktree names but retains filenames and PR evidence', () => {
     const url = 'https://github.com/example/demo/pull/9';
     const clean = redactImplementerIdentity([
