@@ -348,6 +348,57 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(ownerSummary).toContain('품질 PASS');
   });
 
+  it('keeps the original task tree when a failed worker commits and its retry only verifies', async () => {
+    const userHome = makeTemp('latte-user-');
+    const repoPath = path.join(userHome, 'dev', 'sample-app');
+    mkdirSync(repoPath, { recursive: true });
+    initRepo(repoPath);
+    const initialTree = git(repoPath, 'rev-parse', 'HEAD^{tree}');
+    let attempts = 0;
+    const runner = new DevRunner({
+      axHome: makeTemp('latte-home-'),
+      userHome,
+      agents: false,
+      invoke: async (_bin, _args, opts) => {
+        if (opts.cwd === repoPath) return { ok: true, stdout: 'Ready', stderr: '', code: 0 };
+        if (++attempts === 1) {
+          writeFileSync(path.join(opts.cwd, 'feature.ts'), 'export const value = 1;\n');
+          git(opts.cwd, 'add', 'feature.ts');
+          git(opts.cwd, 'commit', '-m', 'Add feature');
+          return { ok: false, stdout: '', stderr: 'Worker interrupted after commit', code: 1 };
+        }
+        const events = [
+          { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'verify', name: 'Bash', input: { command: 'pnpm test' } }] } },
+          { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'verify', content: '1 passed' }] } },
+          { type: 'result', subtype: 'success', result: 'EVIDENCE:\n- `pnpm test` → 1 passed\nVERDICT: PASS' },
+        ];
+        const stdout = events.map((e) => JSON.stringify(e)).join('\n') + '\n';
+        opts.onStdout?.(stdout);
+        return { ok: true, stdout, stderr: '', code: 0 };
+      },
+    });
+    try {
+      const coord = await runner.create({ repoPath, prompt: 'Start coordinator', models: ['claude:opus'], worktree: false });
+      await runner.idle();
+      await runner.orchestration.createRun(coord.id, {
+        objective: 'Verify a committed change on retry',
+        tasks: [{ id: 'feature', title: 'Add feature', brief: 'Add feature.ts', kind: 'implement', worktree: true, maxAttempts: 2 }],
+      });
+      await vi.waitFor(() => expect(attempts).toBe(2), { timeout: 10_000 });
+      await runner.idle();
+      const [run] = runner.orchestration.listRuns(coord.id);
+      expect(run?.tasks[0]).toMatchObject({
+        attempts: 1, status: 'completed', hasDiffChanges: true, emptyPatch: false,
+        workerVerdict: 'PASS', evidenceStatus: 'verified',
+      });
+      expect(run?.status).toBe('completed');
+      await runner.orchestration.flush();
+      expect(new OrchestrationDesk(runner).listRuns(coord.id)[0]?.tasks[0]).toMatchObject({ baselineTree: initialTree });
+    } finally {
+      await runner.close();
+    }
+  }, 20_000);
+
   it('propagates real DevRunner turn tools + worktree diff status into OrchestrationDesk on turn completion', async () => {
     const userHome = makeTemp('latte-user-');
     const axHome = makeTemp('latte-axhome-');

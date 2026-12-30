@@ -142,6 +142,8 @@ export interface OrchestrationTask {
   reviewRound?: number; reviewVerdict?: EffectiveReviewVerdict;
   specVerdict?: SpecVerdict; qualityVerdict?: QualityVerdict; reviewedHead?: string; outOfScopeNotes?: string[];
   workerVerdict?: WorkerVerdict; evidenceStatus?: EvidenceAssessment; evidenceFlagged?: boolean; evidenceReason?: string;
+  /** HEAD tree at the first worker start, retained across retries and restarts. */
+  baselineTree?: string;
   emptyPatch?: boolean; emptyPatchReason?: string; toolSummary?: string; hasDiffChanges?: boolean;
   pendingGate?: OrchestrationDecisionGate; gateAnswer?: string;
   childSessionId?: string; branch?: string; reused?: boolean; queued?: boolean; queuedItemId?: string;
@@ -692,9 +694,20 @@ export class OrchestrationDesk {
       const run = this.runs[i]!;
       if (ref && run.id !== ref.runId) continue;
       const task = this.findDispatchedTask(run, childSessionId, ref);
-      if (task) return { runId: run.id, taskId: task.id, kind: task.kind };
+      if (task) return { runId: run.id, taskId: task.id, kind: task.kind, baselineTree: task.baselineTree };
     }
     return undefined;
+  }
+
+  /** Capture the actual worker checkout before the first attempt can edit it. */
+  async recordTaskBaseline(ref: { runId: string; taskId: string }, childSessionId: string, tree: string): Promise<void> {
+    this.load();
+    const run = this.runs.find((r) => r.id === ref.runId && r.status === 'running');
+    const task = run?.tasks.find((t) => t.id === ref.taskId && t.status === 'dispatched');
+    if (!task || task.attempts !== 0 || task.baselineTree) return;
+    task.childSessionId ??= childSessionId;
+    task.baselineTree = tree;
+    await this.save();
   }
 
   /** Called by DevRunner when any session finishes a turn; returns true if handled by an active run. */

@@ -1050,6 +1050,10 @@ export class DevRunner {
     const controller = run.controller, manual = !fromReport && !fromAutoContinue && !fromAgent;
     if (manual) await this.clearNeedsOwner(input.sessionId, loaded, '새 대화가 이어져 확인 필요 상태를 정리했어요.');
 
+    const task = this.orchestration.activeTask(input.sessionId, run.orchTask);
+    const baselineTree = task ? task.baselineTree ?? await headTree(repoPath) : undefined;
+    if (task && !task.baselineTree && baselineTree) await this.orchestration.recordTaskBaseline(task, input.sessionId, baselineTree);
+
     const userTurn = await this.withOverlay(input.sessionId, loaded, delGen, (overlay) => {
       if (controller.signal.aborted) throw appError(409, 'aborted', '실행이 중지됐어요.');
       overlay.participants = [...new Set([...(overlay.participants ?? participants0), ...targets])];
@@ -1071,8 +1075,6 @@ export class DevRunner {
     const clearedAt = loaded.overlay?.clearedAt, contextBefore = clearedAt ? loaded.turns.filter((t) => t.at > clearedAt) : loaded.turns;
     this.track((async () => {
       let previous: { label: string; text: string } | undefined, lastText = '', lastOk = true, lastAborted = false, lastTurnId: string | undefined, lastModelId: string | undefined, lastTurnToolText = '';
-      const task = this.orchestration.activeTask(input.sessionId, run.orchTask);
-      const headBefore = task ? await headTree(repoPath) : undefined;
       let lastTurnTools: DevTool[] | undefined, hasDiffChanges: boolean | undefined;
       const pluginHit = manual && !fromResume && !loaded.overlay?.confined && prompt.startsWith('/') && !/^\/compact(\s|$)/.test(prompt) ? expandSlashCommand(loadRepoPluginManifest(repoPath), prompt) : { matched: false as const };
       const effectivePrompt = pluginHit.matched ? pluginHit.prompt : prompt;
@@ -1098,7 +1100,7 @@ export class DevRunner {
           lastTurnTools = res.turn.tools;
           if (res.ok) previous = { label: model.label, text: res.text };
         }
-        if (task && lastOk) hasDiffChanges = await probeWorktreeHasDiff(repoPath, headBefore).catch(() => undefined);
+        if (task && lastOk) hasDiffChanges = await probeWorktreeHasDiff(repoPath, baselineTree).catch(() => undefined);
       } finally {
         this.subsessions.clearStatusNote(input.sessionId);
         if (this.pendingCliRotate.delete(input.sessionId)) { this.agents?.closeIdle(input.sessionId); this.subsessions.rotateCliTokens(input.sessionId); }
@@ -1220,7 +1222,8 @@ export class DevRunner {
     else { hostRun = run; (run.side ??= new Set()).add(turn); }
     let signal = run.controller.signal, ended = false, policy: ReturnType<DevRunner['policyFor']> | undefined;
     const started = Date.now(), state: TurnStreamState = { resultText: '', errorText: '' };
-    const headBeforePromise = this.orchestration.activeTask(sessionId) ? headTree(conn.spec.cwd) : undefined;
+    const task = this.orchestration.activeTask(sessionId);
+    const headBeforePromise = task ? Promise.resolve(task.baselineTree ?? headTree(conn.spec.cwd)) : undefined;
     const watch = this.createTurnWatch(conn, Math.max(this.deps.runTimeoutMs ?? RUN_TIMEOUT_MS, this.subsessions.stallThreshold + 60_000), (msg) => { state.errorText ||= msg; }, (r) => sink.end(r));
     if (hostRun) {
       sideEntry = {
