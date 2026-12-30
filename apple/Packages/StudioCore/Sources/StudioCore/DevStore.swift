@@ -53,9 +53,11 @@ public final class DevStore {
     public var composerDraftText: [String: String] = [:]
     public var composerDraftFiles: [String: [DevDraftAttachment]] = [:]
     public var composerDraftSelection: [String: DevComposerSelectionDraft] = [:]
+    public var askDrafts: [String: DevOwnerAskAnswer] = [:]
     public var sentNonce: [String: Int] = [:]
 
     public static let maxCachedDraftSessions = 20
+    public static let maxCachedAskDrafts = 100
     public static let maxCachedDetails = 40
     public static let maxCachedDiffs = 30
     public static let maxCachedPRs = 30
@@ -67,6 +69,7 @@ public final class DevStore {
     @ObservationIgnored private var draftTextOrder: [String] = []
     @ObservationIgnored private var draftFilesOrder: [String] = []
     @ObservationIgnored private var draftSelectionOrder: [String] = []
+    @ObservationIgnored private var askDraftOrder: [String] = []
     @ObservationIgnored private var detailsOrder: [String] = []
     @ObservationIgnored private var diffsOrder: [String] = []
     @ObservationIgnored private var prsOrder: [String] = []
@@ -687,8 +690,8 @@ public final class DevStore {
         asksLoadedFromServer = false; asksLoadedAllHosts = false; asksLoadedHosts = []
         askLiveTouched = [:]; locallyExpiredAskIds = []; loadingMore = false; loadingEarlierIds = []
         shownQuery = nil; openedOrder = []; lastEventIds = [:]; pendingInjections = [:]
-        composerDraftText = [:]; composerDraftFiles = [:]; composerDraftSelection = [:]
-        draftTextOrder = []; draftFilesOrder = []; draftSelectionOrder = []
+        composerDraftText = [:]; composerDraftFiles = [:]; composerDraftSelection = [:]; askDrafts = [:]
+        draftTextOrder = []; draftFilesOrder = []; draftSelectionOrder = []; askDraftOrder = []
         detailsOrder = []; diffsOrder = []; prsOrder = []; issuesOrder = []; fanoutComparesOrder = []
         answeringAskIds = []; pingingHosts = false; lastPingAt = .distantPast
         resumeActiveWaiters()
@@ -1836,20 +1839,17 @@ public final class DevStore {
 
     @discardableResult
     public func answerAsk(_ sessionId: String? = nil, askId: String, choice: String? = nil, text: String? = nil) async -> Bool {
-        let effChoice = choice?.nonEmptyTrimmed, effText = text?.nonEmptyTrimmed
-        guard let effAnswer = DevOwnerAskAnswer.combineAnswer(choice: effChoice, text: effText),
-              !answeringAskIds.contains(askId) else { return false }
+        let item = DevOwnerAskAnswer(askId: askId, sessionId: sessionId, choice: choice, text: text)
+        let wire = item.wireFields
+        guard let effAnswer = wire.answer, !answeringAskIds.contains(askId) else { return false }
         answeringAskIds.insert(askId); defer { answeringAskIds.remove(askId) }
         let prevError = error; lastAskError = nil
-        var body: [String: JSONValue] = ["askId": .string(askId), "answer": .string(effAnswer)]
-        if let sid = sessionId?.nonEmptyTrimmed { body["sessionId"] = .string(sid) }
-        if let effChoice { body["choice"] = .string(effChoice) }
-        if let effText { body["text"] = .string(effText) }
+        let body = item.wireJSON(defaultSessionId: sessionId)
         guard let r = await act("answerAsk", body) else { lastAskError = error; error = prevError; return false }
         let returnedAsk: DevOwnerAsk? = r["ask"]?.decode()
         let targetSid = r["sessionId"]?.string ?? returnedAsk?.sessionId ?? sessionId ?? ""
         applyAnsweredAskLocally(targetSid, askId: askId, answer: returnedAsk?.resolvedAnswer ?? effAnswer,
-                                choice: returnedAsk?.choice ?? effChoice, answeredAt: returnedAsk?.answeredAt ?? .now, returnedAsk: returnedAsk)
+                                choice: returnedAsk?.choice ?? wire.choice, answeredAt: returnedAsk?.answeredAt ?? .now, returnedAsk: returnedAsk)
         async let a: () = loadAttention(host: hostFilter)
         async let o: () = loadOpenAsks(host: hostFilter)
         _ = await (a, o)
@@ -1921,7 +1921,7 @@ public final class DevStore {
                         targetSid,
                         askId: item.askId,
                         answer: effAnswer,
-                        choice: outcome.ask?.choice ?? item.normalizedChoice,
+                        choice: outcome.ask?.choice ?? item.wireFields.choice,
                         answeredAt: outcome.ask?.answeredAt ?? .now,
                         returnedAsk: outcome.ask
                     )
@@ -1954,7 +1954,7 @@ public final class DevStore {
                         targetSid,
                         askId: item.askId,
                         answer: effAnswer,
-                        choice: returnedAsk?.choice ?? item.normalizedChoice,
+                        choice: returnedAsk?.choice ?? item.wireFields.choice,
                         answeredAt: returnedAsk?.answeredAt ?? .now,
                         returnedAsk: returnedAsk
                     )
@@ -2094,6 +2094,7 @@ public final class DevStore {
 
     func applyAnsweredAskLocally(_ sessionId: String, askId: String, answer: String, choice: String? = nil,
                                  answeredAt: Date = .now, returnedAsk: DevOwnerAsk? = nil) {
+        clearAskDraft(for: askId)
         let existingOpen = openAsks.first(where: { $0.id == askId })
         markAskLive(askId); locallyExpiredAskIds.remove(askId); openAsks.removeAll { $0.id == askId }
         var affectedIds = Set([sessionId, returnedAsk?.sessionId, returnedAsk?.parentSessionId, existingOpen?.sessionId, existingOpen?.parentSessionId]
@@ -2706,6 +2707,52 @@ public final class DevStore {
 
     public func setComposerDraftFiles(_ files: [DevDraftAttachment], for sessionId: String) {
         setLRU(files.isEmpty ? nil : files, for: sessionId, storage: &composerDraftFiles, order: &draftFilesOrder, max: Self.maxCachedDraftSessions)
+    }
+
+    // MARK: - Owner Ask Drafts
+
+    public func askDraft(for askId: String) -> DevOwnerAskAnswer? {
+        askDrafts[askId]
+    }
+
+    public func toggleAskDraftChoice(_ choice: String, for askId: String, sessionId: String? = nil) {
+        let trimmed = choice.nonEmptyTrimmed
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.choice = (entry.normalizedChoice == trimmed) ? nil : trimmed
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func setAskDraftChoice(_ choice: String?, for askId: String, sessionId: String? = nil) {
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.choice = choice?.nonEmptyTrimmed
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func setAskDraftText(_ text: String?, for askId: String, sessionId: String? = nil) {
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.text = text
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func clearAskDraft(for askId: String) {
+        setLRU(nil, for: askId, storage: &askDrafts, order: &askDraftOrder, max: Self.maxCachedAskDrafts)
+    }
+
+    public func clearAskDrafts(for askIds: [String]) {
+        for askId in askIds { clearAskDraft(for: askId) }
+    }
+
+    public func askBatchDraft(for asks: [DevOwnerAsk], optionalAskIds: Set<String> = []) -> DevOwnerAskBatchDraft {
+        DevOwnerAskBatchDraft(asks: asks, existingDrafts: askDrafts, optionalAskIds: optionalAskIds)
+    }
+
+    private func storeAskDraft(_ entry: DevOwnerAskAnswer, for askId: String) {
+        let hasRawText = entry.text?.isEmpty == false
+        let keep = entry.normalizedChoice != nil || hasRawText
+        setLRU(keep ? entry : nil, for: askId, storage: &askDrafts, order: &askDraftOrder, max: Self.maxCachedAskDrafts)
     }
 
     public func setComposerDraftSelection(_ selection: DevComposerSelectionDraft?, for sessionId: String) {

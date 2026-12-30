@@ -70,6 +70,18 @@ private func wave3BJSONResponse(_ url: URL, status: Int = 200, _ body: String) -
     return (resp, Data(body.utf8))
 }
 
+/// Mirrors `normalizeAskAnswer` in `packages/core/src/dev-studio/subsessions.ts`:
+/// whenever `choice` is non-empty, the server returns `{ answer: choice, choice }` and ignores `text`/`answer`.
+private func simulateServerNormalizeAskAnswer(_ body: [String: Any]) -> (answer: String, choice: String?) {
+    if let rawChoice = (body["choice"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rawChoice.isEmpty {
+        return (rawChoice, rawChoice)
+    }
+    let rawText = (body["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let rawAnswer = (body["answer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let resolved = !rawText.isEmpty ? rawText : rawAnswer
+    return (resolved, nil)
+}
+
 @MainActor
 final class Wave3BAppleParityTests: XCTestCase {
     private func makeClient(_ handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) -> APIClient {
@@ -126,8 +138,8 @@ final class Wave3BAppleParityTests: XCTestCase {
         XCTAssertEqual(wireAnswers[1]["answer"]?.string, "카나리 10%부터")
 
         XCTAssertEqual(wireAnswers[2]["askId"]?.string, "ask-3")
-        XCTAssertEqual(wireAnswers[2]["choice"]?.string, "프로덕션")
-        XCTAssertEqual(wireAnswers[2]["text"]?.string, "점검 후 배포")
+        XCTAssertNil(wireAnswers[2]["choice"])
+        XCTAssertEqual(wireAnswers[2]["text"]?.string, "프로덕션: 점검 후 배포")
         XCTAssertEqual(wireAnswers[2]["answer"]?.string, "프로덕션: 점검 후 배포")
 
         // Codable round-trip preserves order and optional flag
@@ -332,9 +344,10 @@ final class Wave3BAppleParityTests: XCTestCase {
                 }()
                 let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] ?? [:]
                 let aid = json["askId"] as? String ?? "unknown"
-                let ans = json["answer"] as? String ?? ""
+                let normalized = simulateServerNormalizeAskAnswer(json)
+                let choiceField = normalized.choice.map { #","choice":"\#($0)""# } ?? ""
                 return wave3BJSONResponse(url, """
-                {"ok":true,"data":{"sessionId":"node-a/studio:s1","ask":{"id":"\(aid)","question":"Q","state":"answered","answer":"\(ans)","sessionId":"node-a/studio:s1"}}}
+                {"ok":true,"data":{"sessionId":"node-a/studio:s1","ask":{"id":"\(aid)","question":"Q","state":"answered","answer":"\(normalized.answer)"\(choiceField),"sessionId":"node-a/studio:s1"}}}
                 """)
             }
             if url.query?.contains("asks=1") == true {
@@ -367,9 +380,14 @@ final class Wave3BAppleParityTests: XCTestCase {
         let calls = rec.snapshot()
         let singleCalls = calls.filter { $0.path.hasSuffix("/answerAsk") }
         XCTAssertEqual(singleCalls.map { $0.body?["askId"] as? String }, ["ask-first", "ask-second", "ask-third"])
-        XCTAssertEqual(singleCalls[2].body?["choice"] as? String, "C")
-        XCTAssertEqual(singleCalls[2].body?["text"] as? String, "메모")
+        // Choice-only answer keeps `choice` for chip selection on the server
+        XCTAssertEqual(singleCalls[0].body?["choice"] as? String, "A")
+        XCTAssertNil(singleCalls[0].body?["text"])
+        // Choice + free-text note omits `choice` so `normalizeAskAnswer` preserves the full combined note
+        XCTAssertNil(singleCalls[2].body?["choice"])
+        XCTAssertEqual(singleCalls[2].body?["text"] as? String, "C: 메모")
         XCTAssertEqual(singleCalls[2].body?["answer"] as? String, "C: 메모")
+        XCTAssertEqual(outcome.results[2].ask?.resolvedAnswer, "C: 메모")
         // Refreshes open asks once after the whole fallback batch rather than per item
         XCTAssertEqual(calls.filter { $0.query.contains("asks=1") }.count, 1)
     }
@@ -426,7 +444,20 @@ final class Wave3BAppleParityTests: XCTestCase {
             rec.record(req)
             let url = req.url!
             if url.path.hasSuffix("/answerAsk") {
-                return wave3BJSONResponse(url, #"{"ok":true,"data":{"sessionId":"s1","ask":{"id":"ask-single","question":"Q","state":"answered","answer":"확인했어요","sessionId":"s1"}}}"#)
+                let bodyData = req.httpBody ?? {
+                    guard let s = req.httpBodyStream else { return Data() }
+                    s.open(); defer { s.close() }
+                    var d = Data(); var buf = [UInt8](repeating: 0, count: 1024)
+                    while s.hasBytesAvailable { let n = s.read(&buf, maxLength: buf.count); if n > 0 { d.append(buf, count: n) } else { break } }
+                    return d
+                }()
+                let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] ?? [:]
+                let aid = json["askId"] as? String ?? "ask-single"
+                let normalized = simulateServerNormalizeAskAnswer(json)
+                let choiceField = normalized.choice.map { #","choice":"\#($0)""# } ?? ""
+                return wave3BJSONResponse(url, """
+                {"ok":true,"data":{"sessionId":"s1","ask":{"id":"\(aid)","question":"Q","state":"answered","answer":"\(normalized.answer)"\(choiceField),"sessionId":"s1"}}}
+                """)
             }
             if url.query?.contains("asks=1") == true {
                 return wave3BJSONResponse(url, #"{"ok":true,"data":{"asks":[]}}"#)
@@ -441,6 +472,43 @@ final class Wave3BAppleParityTests: XCTestCase {
         XCTAssertEqual(singleCall.body?["text"] as? String, "확인했어요")
         XCTAssertEqual(singleCall.body?["answer"] as? String, "확인했어요")
         XCTAssertNil(singleCall.body?["choice"])
+
+        // Choice + free-text note omits wire `choice` so real `normalizeAskAnswer` keeps the note
+        let okCombined = await dev.answerAsk("s1", askId: "ask-combined", choice: "프로덕션", text: "점검 후 배포")
+        XCTAssertTrue(okCombined)
+        let combinedCall = try XCTUnwrap(rec.snapshot().last(where: { $0.path.hasSuffix("/answerAsk") }))
+        XCTAssertEqual(combinedCall.body?["askId"] as? String, "ask-combined")
+        XCTAssertNil(combinedCall.body?["choice"])
+        XCTAssertEqual(combinedCall.body?["text"] as? String, "프로덕션: 점검 후 배포")
+        XCTAssertEqual(combinedCall.body?["answer"] as? String, "프로덕션: 점검 후 배포")
+    }
+
+    func testDevStoreAskDraftsPersistAcrossTwoToOneTransitionAndClearOnSettlement() {
+        let dev = DevStore(client: { nil }, cacheURL: nil)
+        let ask1 = DevOwnerAsk(id: "ask-1", question: "환경 선택", options: ["스테이징", "프로덕션"], sessionId: "s1")
+        let ask2 = DevOwnerAsk(id: "ask-2", question: "배포 방식", options: ["카나리", "전체"], sessionId: "s1")
+        dev.openAsks = [ask1, ask2]
+
+        dev.toggleAskDraftChoice("스테이징", for: ask1.id, sessionId: "s1")
+        dev.toggleAskDraftChoice("카나리", for: ask2.id, sessionId: "s1")
+        dev.setAskDraftText("트래픽 10%부터 시작", for: ask2.id, sessionId: "s1")
+
+        let batchDraft = dev.askBatchDraft(for: [ask1, ask2])
+        XCTAssertEqual(batchDraft.answeredCount, 2)
+        XCTAssertEqual(batchDraft.answer(for: "ask-2")?.choice, "카나리")
+        XCTAssertEqual(batchDraft.answer(for: "ask-2")?.text, "트래픽 10%부터 시작")
+
+        // Another device settles ask-1, dropping pending asks from 2 -> 1
+        dev.applyAnsweredAskLocally("s1", askId: "ask-1", answer: "스테이징", choice: "스테이징")
+
+        // ask-1's draft is cleared, while ask-2's choice + typed note remain intact for the single-ask card
+        XCTAssertNil(dev.askDraft(for: "ask-1"))
+        XCTAssertEqual(dev.askDraft(for: "ask-2")?.choice, "카나리")
+        XCTAssertEqual(dev.askDraft(for: "ask-2")?.text, "트래픽 10%부터 시작")
+
+        // Settling ask-2 clears its draft as well
+        dev.applyAnsweredAskLocally("s1", askId: "ask-2", answer: "카나리: 트래픽 10%부터 시작")
+        XCTAssertNil(dev.askDraft(for: "ask-2"))
     }
 
     // MARK: - Continuous Markdown Bubble Drag-Select & Copy Normalization

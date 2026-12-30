@@ -58,15 +58,36 @@ public struct DevOwnerAskAnswer: Codable, Sendable, Hashable, Identifiable {
         )
     }
 
+    /// Canonical wire fields for `answerAsks` / `answerAsk` server actions.
+    /// The shipped server's `normalizeAskAnswer` ignores `text`/`answer` whenever `choice` is non-empty,
+    /// so when both a choice and a distinct free-text note are supplied we send the combined string in
+    /// `text` and `answer` with `choice: nil`. Choice-only answers continue sending `choice`.
+    public var wireFields: (choice: String?, text: String?, answer: String?) {
+        let c = normalizedChoice
+        let t = normalizedText
+        switch (c, t) {
+        case (let c?, let t?) where c != t:
+            let combined = "\(c): \(t)"
+            return (nil, combined, combined)
+        case (let c?, _):
+            return (c, nil, c)
+        case (nil, let t?):
+            return (nil, t, t)
+        case (nil, nil):
+            return (nil, nil, nil)
+        }
+    }
+
     /// Wire JSON object for `answerAsks` / `answerAsk` server actions.
     public func wireJSON(defaultSessionId: String? = nil) -> [String: JSONValue] {
         var obj: [String: JSONValue] = ["askId": .string(normalizedAskId)]
         if let sid = normalizedSessionId ?? defaultSessionId?.nonEmptyTrimmed {
             obj["sessionId"] = .string(sid)
         }
-        if let c = normalizedChoice { obj["choice"] = .string(c) }
-        if let t = normalizedText { obj["text"] = .string(t) }
-        if let ans = resolvedAnswer { obj["answer"] = .string(ans) }
+        let wire = wireFields
+        if let c = wire.choice { obj["choice"] = .string(c) }
+        if let t = wire.text { obj["text"] = .string(t) }
+        if let ans = wire.answer { obj["answer"] = .string(ans) }
         return obj
     }
 
@@ -218,18 +239,28 @@ public struct DevOwnerAskBatchDraft: Sendable, Equatable {
     public private(set) var answersById: [String: DevOwnerAskAnswer]
     public var optionalAskIds: Set<String>
 
-    public init(asks: [DevOwnerAsk] = [], optionalAskIds: Set<String> = []) {
+    public init(
+        asks: [DevOwnerAsk] = [],
+        existingDrafts: [String: DevOwnerAskAnswer] = [:],
+        optionalAskIds: Set<String> = []
+    ) {
         self.optionalAskIds = optionalAskIds
         var ids: [String] = []
         var map: [String: DevOwnerAskAnswer] = [:]
         for ask in asks {
             guard map[ask.id] == nil else { continue }
             ids.append(ask.id)
-            map[ask.id] = DevOwnerAskAnswer(
-                askId: ask.id,
-                sessionId: ask.sessionId,
-                required: !optionalAskIds.contains(ask.id)
-            )
+            if var existing = existingDrafts[ask.id] {
+                if existing.sessionId == nil { existing.sessionId = ask.sessionId }
+                existing.required = !optionalAskIds.contains(ask.id)
+                map[ask.id] = existing
+            } else {
+                map[ask.id] = DevOwnerAskAnswer(
+                    askId: ask.id,
+                    sessionId: ask.sessionId,
+                    required: !optionalAskIds.contains(ask.id)
+                )
+            }
         }
         self.orderedAskIds = ids
         self.answersById = map

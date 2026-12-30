@@ -1976,10 +1976,18 @@ struct OwnerAskCard: View {
     @Environment(AppStore.self) private var store; @Environment(DevStore.self) private var dev; @Environment(Router.self) private var router
     var ask: DevOwnerAsk; var sessionId: String; var viewingSessionId: String? = nil
     var compact: Bool = false; var showOpenSession: Bool = false; var jumpLabel: String? = nil; var onJump: (() -> Void)? = nil
-    @State private var reply = ""; @State private var expanded = false
+    @State private var expanded = false
 
     private var busy: Bool { dev.answeringAskIds.contains(ask.id) }
     private var targetSessionId: String { (ask.sessionId?.isEmpty == false) ? ask.sessionId! : sessionId }
+    private var draftChoice: String? { dev.askDraft(for: ask.id)?.normalizedChoice }
+    private var draftText: String { dev.askDraft(for: ask.id)?.text ?? "" }
+    private var draftTextBinding: Binding<String> {
+        Binding(
+            get: { dev.askDraft(for: ask.id)?.text ?? "" },
+            set: { dev.setAskDraftText($0, for: ask.id, sessionId: targetSessionId.isEmpty ? nil : targetSessionId) }
+        )
+    }
     private var isFromChild: Bool { (viewingSessionId != nil && !targetSessionId.isEmpty && targetSessionId != viewingSessionId) || ask.isFromChild }
     private var askerDisplayTitle: String {
         if let t = ask.askerTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
@@ -2025,15 +2033,32 @@ struct OwnerAskCard: View {
             Text(ask.question).font(compact ? .subheadline.weight(.medium) : .callout.weight(.medium)).lineLimit(compact ? 3 : nil).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let opts = ask.options, !opts.isEmpty {
                 TodoFlow(spacing: 6, lineSpacing: 6) {
-                    ForEach(opts, id: \.self) { opt in Button { sendAnswer(choice: opt, text: nil) } label: { Text(opt).lineLimit(2).multilineTextAlignment(.leading) }.buttonStyle(.glassProminent).tint(.teal).controlSize(.small) }
+                    ForEach(opts, id: \.self) { opt in
+                        let selected = draftChoice == opt
+                        Button {
+                            sendAnswer(choice: opt, text: draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftText)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if selected { Image(systemName: "checkmark").font(.caption2.weight(.bold)) }
+                                Text(opt).lineLimit(2).multilineTextAlignment(.leading)
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.teal)
+                        .controlSize(.small)
+                    }
                 }.disabled(busy)
             }
             if ask.allowsFreeText {
                 HStack(spacing: 6) {
-                    TextField("직접 답변 입력…", text: $reply).textFieldStyle(.plain).font(compact ? .caption : .callout)
+                    TextField(draftChoice != nil ? "\(draftChoice!) · 추가 메모 입력…" : "직접 답변 입력…", text: draftTextBinding)
+                        .textFieldStyle(.plain).font(compact ? .caption : .callout)
                         .padding(.horizontal, 10).padding(.vertical, compact ? 5 : 6).glassEffect(.regular, in: .rect(cornerRadius: 8))
-                        .onSubmit { sendAnswer(choice: nil, text: reply) }
-                    Button("보내기") { sendAnswer(choice: nil, text: reply) }.buttonStyle(.glass).controlSize(.small).disabled(busy || reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .onSubmit { sendAnswer(choice: draftChoice, text: draftText) }
+                    Button("보내기") { sendAnswer(choice: draftChoice, text: draftText) }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(busy || (draftChoice == nil && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }.disabled(busy)
             }
         }
@@ -2068,8 +2093,11 @@ struct OwnerAskCard: View {
         guard !busy, (c?.isEmpty == false || t?.isEmpty == false) else { return }
         Haptics.tap()
         Task {
-            if await dev.answerAsk(targetSessionId.isEmpty ? nil : targetSessionId, askId: ask.id, choice: c, text: t) { reply = "" }
-            else { store.toast = dev.lastAskError ?? "답변을 보내지 못했어요. 다시 시도해 주세요." }
+            if await dev.answerAsk(targetSessionId.isEmpty ? nil : targetSessionId, askId: ask.id, choice: c, text: t) {
+                dev.clearAskDraft(for: ask.id)
+            } else {
+                store.toast = dev.lastAskError ?? "답변을 보내지 못했어요. 다시 시도해 주세요."
+            }
         }
     }
 }
@@ -2084,16 +2112,9 @@ struct OwnerAskBatchCard: View {
     var sessionId: String
     var viewingSessionId: String? = nil
 
-    @State private var draft: DevOwnerAskBatchDraft
     @State private var validationMessage: String?
 
-    init(asks: [DevOwnerAsk], sessionId: String, viewingSessionId: String? = nil) {
-        self.asks = asks
-        self.sessionId = sessionId
-        self.viewingSessionId = viewingSessionId
-        _draft = State(initialValue: DevOwnerAskBatchDraft(asks: asks))
-    }
-
+    private var draft: DevOwnerAskBatchDraft { dev.askBatchDraft(for: asks) }
     private var busy: Bool { asks.contains { dev.answeringAskIds.contains($0.id) } }
 
     var body: some View {
@@ -2148,8 +2169,6 @@ struct OwnerAskBatchCard: View {
         }
         .padding(12)
         .card(cornerRadius: 16, tint: .teal)
-        .onAppear { draft.sync(with: asks) }
-        .onChange(of: asks.map(\.id)) { _, _ in draft.sync(with: asks) }
     }
 
     @ViewBuilder
@@ -2197,7 +2216,7 @@ struct OwnerAskBatchCard: View {
                         Button {
                             Haptics.tap()
                             validationMessage = nil
-                            draft.toggleChoice(opt, for: ask.id, sessionId: targetSid)
+                            dev.toggleAskDraftChoice(opt, for: ask.id, sessionId: targetSid)
                         } label: {
                             HStack(spacing: 4) {
                                 if selected { Image(systemName: "checkmark").font(.caption2.weight(.bold)) }
@@ -2214,10 +2233,10 @@ struct OwnerAskBatchCard: View {
 
             if ask.allowsFreeText {
                 let textBinding = Binding<String>(
-                    get: { draft.answer(for: ask.id)?.text ?? "" },
+                    get: { dev.askDraft(for: ask.id)?.text ?? "" },
                     set: { newValue in
                         validationMessage = nil
-                        draft.setText(newValue, for: ask.id, sessionId: targetSid)
+                        dev.setAskDraftText(newValue, for: ask.id, sessionId: targetSid)
                     }
                 )
                 TextField(
@@ -2246,7 +2265,7 @@ struct OwnerAskBatchCard: View {
             Haptics.tap()
             Task {
                 let outcome = await dev.answerAsks(payload, asks: asks, allowPartial: allowPartial)
-                for id in outcome.succeededIds { draft.clear(askId: id) }
+                dev.clearAskDrafts(for: outcome.succeededIds)
                 if outcome.allSucceeded {
                     Haptics.success()
                 } else {
