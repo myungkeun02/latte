@@ -157,8 +157,11 @@ interface IsolatedOracleSpec {
   invalidCases: readonly { args: readonly unknown[]; silentGuardMessage?: boolean }[];
 }
 
+const ISOLATED_ORACLE_READY = '__LATTE_ORACLE_READY__';
+
 const ISOLATED_ORACLE_CHILD_SCRIPT = `
 const vm = require('node:vm');
+process.stdout.write(${JSON.stringify(ISOLATED_ORACLE_READY + '\n')});
 let raw = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => { raw += chunk; });
@@ -228,11 +231,12 @@ process.stdin.on('end', () => {
 /**
  * Executes untrusted generated CommonJS fixture code inside a short-lived isolated child Node process
  * with a minimal environment and a hard process-group SIGKILL timeout.
- * Prevents infinite loops from hanging the evaluator and prevents host escapes (`process.exit(0)`)
- * from terminating or spoofing the evaluation harness.
+ * Uses a ready handshake before feeding untrusted code so Node startup latency under heavy CI load
+ * never causes false timeouts, while enforcing a strict execution kill timeout once untrusted code starts.
  */
 async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ passed: boolean; reason: string }> {
-  const timeoutMs = spec.timeoutMs ?? 2000;
+  const timeoutMs = spec.timeoutMs ?? 1500;
+  const bootTimeoutMs = Math.max(10_000, timeoutMs * 4);
   const nonce = randomBytes(12).toString('hex');
   const sentinel = `__LATTE_ORACLE_${nonce}__:`;
   const payload = JSON.stringify({
@@ -246,6 +250,7 @@ async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ pa
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
+    let payloadSent = false;
     let stdout = '';
     let stderr = '';
     const MAX_CAPTURE = 65_536;
@@ -278,14 +283,29 @@ async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ pa
       }
     };
 
-    const timer = setTimeout(() => {
+    let execTimer: ReturnType<typeof setTimeout> | undefined;
+    const bootTimer = setTimeout(() => {
       timedOut = true;
       killGroup();
-    }, timeoutMs);
+    }, bootTimeoutMs);
+
+    const clearTimers = () => {
+      clearTimeout(bootTimer);
+      if (execTimer) clearTimeout(execTimer);
+    };
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       if (stdout.length < MAX_CAPTURE) stdout += chunk.slice(0, MAX_CAPTURE - stdout.length);
+      if (!payloadSent && stdout.includes(ISOLATED_ORACLE_READY)) {
+        payloadSent = true;
+        clearTimeout(bootTimer);
+        execTimer = setTimeout(() => {
+          timedOut = true;
+          killGroup();
+        }, timeoutMs);
+        child.stdin?.end(payload, 'utf8');
+      }
     });
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
@@ -293,13 +313,13 @@ async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ pa
     });
 
     child.on('error', (err) => {
-      clearTimeout(timer);
+      clearTimers();
       killGroup();
       finish({ passed: false, reason: `oracle child spawn error: ${err.message}` });
     });
 
     child.on('close', (code, signal) => {
-      clearTimeout(timer);
+      clearTimers();
       if (timedOut) {
         finish({ passed: false, reason: `oracle timed out after ${timeoutMs}ms (possible infinite loop)` });
         return;
@@ -332,7 +352,6 @@ async function runIsolatedCommonJsOracle(spec: IsolatedOracleSpec): Promise<{ pa
     child.stdin?.on('error', () => {
       /* child may exit before consuming stdin */
     });
-    child.stdin?.end(payload, 'utf8');
   });
 }
 

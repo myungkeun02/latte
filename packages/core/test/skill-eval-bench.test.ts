@@ -257,7 +257,7 @@ describe('12-case empirical corpus (skill-eval-fixtures)', () => {
     expect(withoutRules.overall.passAt1).toBe(0);
     expect(withoutRules.overall.passAnyK).toBe(0);
     expect(withoutRules.arms[withoutRules.baselineArmId]!.cases.every((c) => c.passAt1 === 0)).toBe(true);
-  });
+  }, 15_000);
 });
 
 describe('Async skill-eval-bench execution engine', () => {
