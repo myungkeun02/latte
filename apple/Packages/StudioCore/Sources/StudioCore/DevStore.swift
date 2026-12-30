@@ -53,9 +53,11 @@ public final class DevStore {
     public var composerDraftText: [String: String] = [:]
     public var composerDraftFiles: [String: [DevDraftAttachment]] = [:]
     public var composerDraftSelection: [String: DevComposerSelectionDraft] = [:]
+    public var askDrafts: [String: DevOwnerAskAnswer] = [:]
     public var sentNonce: [String: Int] = [:]
 
     public static let maxCachedDraftSessions = 20
+    public static let maxCachedAskDrafts = 100
     public static let maxCachedDetails = 40
     public static let maxCachedDiffs = 30
     public static let maxCachedPRs = 30
@@ -67,6 +69,7 @@ public final class DevStore {
     @ObservationIgnored private var draftTextOrder: [String] = []
     @ObservationIgnored private var draftFilesOrder: [String] = []
     @ObservationIgnored private var draftSelectionOrder: [String] = []
+    @ObservationIgnored private var askDraftOrder: [String] = []
     @ObservationIgnored private var detailsOrder: [String] = []
     @ObservationIgnored private var diffsOrder: [String] = []
     @ObservationIgnored private var prsOrder: [String] = []
@@ -687,8 +690,8 @@ public final class DevStore {
         asksLoadedFromServer = false; asksLoadedAllHosts = false; asksLoadedHosts = []
         askLiveTouched = [:]; locallyExpiredAskIds = []; loadingMore = false; loadingEarlierIds = []
         shownQuery = nil; openedOrder = []; lastEventIds = [:]; pendingInjections = [:]
-        composerDraftText = [:]; composerDraftFiles = [:]; composerDraftSelection = [:]
-        draftTextOrder = []; draftFilesOrder = []; draftSelectionOrder = []
+        composerDraftText = [:]; composerDraftFiles = [:]; composerDraftSelection = [:]; askDrafts = [:]
+        draftTextOrder = []; draftFilesOrder = []; draftSelectionOrder = []; askDraftOrder = []
         detailsOrder = []; diffsOrder = []; prsOrder = []; issuesOrder = []; fanoutComparesOrder = []
         answeringAskIds = []; pingingHosts = false; lastPingAt = .distantPast
         resumeActiveWaiters()
@@ -1836,18 +1839,17 @@ public final class DevStore {
 
     @discardableResult
     public func answerAsk(_ sessionId: String? = nil, askId: String, choice: String? = nil, text: String? = nil) async -> Bool {
-        let effChoice = choice?.nonEmptyTrimmed, effText = text?.nonEmptyTrimmed
-        guard let effAnswer = effChoice ?? effText, !answeringAskIds.contains(askId) else { return false }
+        let item = DevOwnerAskAnswer(askId: askId, sessionId: sessionId, choice: choice, text: text)
+        let wire = item.wireFields
+        guard let effAnswer = wire.answer, !answeringAskIds.contains(askId) else { return false }
         answeringAskIds.insert(askId); defer { answeringAskIds.remove(askId) }
         let prevError = error; lastAskError = nil
-        var body: [String: JSONValue] = ["askId": .string(askId), "answer": .string(effAnswer)]
-        if let sid = sessionId?.nonEmptyTrimmed { body["sessionId"] = .string(sid) }
-        if let effChoice { body["choice"] = .string(effChoice) } else if let effText { body["text"] = .string(effText) }
+        let body = item.wireJSON(defaultSessionId: sessionId)
         guard let r = await act("answerAsk", body) else { lastAskError = error; error = prevError; return false }
         let returnedAsk: DevOwnerAsk? = r["ask"]?.decode()
         let targetSid = r["sessionId"]?.string ?? returnedAsk?.sessionId ?? sessionId ?? ""
         applyAnsweredAskLocally(targetSid, askId: askId, answer: returnedAsk?.resolvedAnswer ?? effAnswer,
-                                choice: returnedAsk?.choice ?? effChoice, answeredAt: returnedAsk?.answeredAt ?? .now, returnedAsk: returnedAsk)
+                                choice: returnedAsk?.choice ?? wire.choice, answeredAt: returnedAsk?.answeredAt ?? .now, returnedAsk: returnedAsk)
         async let a: () = loadAttention(host: hostFilter)
         async let o: () = loadOpenAsks(host: hostFilter)
         _ = await (a, o)
@@ -1859,8 +1861,240 @@ public final class DevStore {
         await answerAsk(sessionId, askId: askId, choice: nil, text: answer)
     }
 
+    /// Submits multiple pending owner-ask answers in one order-preserving batch.
+    /// Uses `POST views/devstudio/answerAsks` when supported by the server and falls back cleanly
+    /// to sequential single-ask calls on older servers.
+    @discardableResult
+    public func answerAsks(
+        _ answers: [DevOwnerAskAnswer],
+        defaultSessionId: String? = nil,
+        asks: [DevOwnerAsk]? = nil,
+        allowPartial: Bool = false
+    ) async -> DevOwnerAskBatchResult {
+        await answerAsks(
+            DevOwnerAskBatchPayload(sessionId: defaultSessionId, answers: answers),
+            asks: asks,
+            allowPartial: allowPartial
+        )
+    }
+
+    @discardableResult
+    public func answerAsks(
+        _ payload: DevOwnerAskBatchPayload,
+        asks: [DevOwnerAsk]? = nil,
+        allowPartial: Bool = false
+    ) async -> DevOwnerAskBatchResult {
+        let validated: DevOwnerAskBatchPayload
+        do {
+            validated = try payload.validate(against: asks, allowPartial: allowPartial)
+        } catch let validationError as DevOwnerAskBatchValidationError {
+            lastAskError = validationError.localizedDescription
+            return DevOwnerAskBatchResult(results: [], usedBatchEndpoint: false, validationError: validationError)
+        } catch {
+            lastAskError = error.localizedDescription
+            return DevOwnerAskBatchResult(results: [], usedBatchEndpoint: false)
+        }
+
+        let activeItems = validated.answers.filter { !answeringAskIds.contains($0.askId) }
+        guard !activeItems.isEmpty else {
+            return DevOwnerAskBatchResult(results: [], usedBatchEndpoint: false)
+        }
+        let activePayload = DevOwnerAskBatchPayload(sessionId: validated.sessionId, answers: activeItems)
+        let activeIds = Set(activeItems.map(\.askId))
+        answeringAskIds.formUnion(activeIds)
+        defer { answeringAskIds.subtract(activeIds) }
+
+        let prevError = error
+        lastAskError = nil
+
+        switch await actResult("answerAsks", activePayload.wireBody()) {
+        case .success(let response):
+            let itemResults = Self.parseBatchAskResponse(response, submitted: activeItems, defaultSessionId: activePayload.sessionId)
+            var anySucceeded = false
+            var firstFailure: String?
+            for (item, outcome) in zip(activeItems, itemResults) {
+                if outcome.succeeded {
+                    anySucceeded = true
+                    let targetSid = outcome.sessionId ?? outcome.ask?.sessionId ?? item.normalizedSessionId ?? activePayload.sessionId ?? ""
+                    let effAnswer = outcome.ask?.resolvedAnswer ?? item.resolvedAnswer ?? ""
+                    applyAnsweredAskLocally(
+                        targetSid,
+                        askId: item.askId,
+                        answer: effAnswer,
+                        choice: outcome.ask?.choice ?? item.wireFields.choice,
+                        answeredAt: outcome.ask?.answeredAt ?? .now,
+                        returnedAsk: outcome.ask
+                    )
+                } else if firstFailure == nil {
+                    firstFailure = outcome.error ?? "일부 답변을 보내지 못했어요."
+                }
+            }
+            lastAskError = firstFailure
+            error = prevError
+            if anySucceeded {
+                async let a: () = loadAttention(host: hostFilter)
+                async let o: () = loadOpenAsks(host: hostFilter)
+                _ = await (a, o)
+            }
+            return DevOwnerAskBatchResult(results: itemResults, usedBatchEndpoint: true)
+
+        case .failure(let err) where Self.shouldFallbackToSingleAsk(err):
+            var itemResults: [DevOwnerAskBatchItemResult] = []
+            itemResults.reserveCapacity(activeItems.count)
+            var anySucceeded = false
+            var firstFailure: String?
+            for item in activeItems {
+                let singleBody = item.wireJSON(defaultSessionId: activePayload.sessionId)
+                switch await actResult("answerAsk", singleBody) {
+                case .success(let r):
+                    let returnedAsk: DevOwnerAsk? = r["ask"]?.decode()
+                    let targetSid = r["sessionId"]?.string ?? returnedAsk?.sessionId ?? item.normalizedSessionId ?? activePayload.sessionId ?? ""
+                    let effAnswer = returnedAsk?.resolvedAnswer ?? item.resolvedAnswer ?? ""
+                    applyAnsweredAskLocally(
+                        targetSid,
+                        askId: item.askId,
+                        answer: effAnswer,
+                        choice: returnedAsk?.choice ?? item.wireFields.choice,
+                        answeredAt: returnedAsk?.answeredAt ?? .now,
+                        returnedAsk: returnedAsk
+                    )
+                    anySucceeded = true
+                    itemResults.append(DevOwnerAskBatchItemResult(
+                        askId: item.askId,
+                        sessionId: targetSid.isEmpty ? nil : targetSid,
+                        succeeded: true,
+                        ask: returnedAsk
+                    ))
+                case .failure(let singleErr):
+                    let msg = singleErr.localizedDescription
+                    if firstFailure == nil { firstFailure = msg }
+                    itemResults.append(DevOwnerAskBatchItemResult(
+                        askId: item.askId,
+                        sessionId: item.normalizedSessionId ?? activePayload.sessionId,
+                        succeeded: false,
+                        error: msg
+                    ))
+                }
+            }
+            lastAskError = firstFailure
+            error = prevError
+            if anySucceeded {
+                async let a: () = loadAttention(host: hostFilter)
+                async let o: () = loadOpenAsks(host: hostFilter)
+                _ = await (a, o)
+            }
+            return DevOwnerAskBatchResult(results: itemResults, usedBatchEndpoint: false)
+
+        case .failure(let err):
+            let msg = err.localizedDescription
+            lastAskError = msg
+            error = prevError
+            let failed = activeItems.map {
+                DevOwnerAskBatchItemResult(
+                    askId: $0.askId,
+                    sessionId: $0.normalizedSessionId ?? activePayload.sessionId,
+                    succeeded: false,
+                    error: msg
+                )
+            }
+            return DevOwnerAskBatchResult(results: failed, usedBatchEndpoint: true)
+        }
+    }
+
+    private static func shouldFallbackToSingleAsk(_ error: Error) -> Bool {
+        guard let apiError = error as? APIError else { return false }
+        switch apiError {
+        case .notFound:
+            return true
+        case .server(let status, let code, let message):
+            if status == 404 || status == 405 || status == 501 { return true }
+            let normalizedCode = code?.lowercased() ?? ""
+            if ["unknown_action", "unsupported_action", "invalid_action", "not_found"].contains(normalizedCode) {
+                return true
+            }
+            if status == 400, let msg = message?.lowercased(),
+               msg.contains("unknown action") || msg.contains("unsupported action") {
+                return true
+            }
+            return false
+        default:
+            return false
+        }
+    }
+
+    private static func parseBatchAskResponse(
+        _ response: JSONValue,
+        submitted: [DevOwnerAskAnswer],
+        defaultSessionId: String?
+    ) -> [DevOwnerAskBatchItemResult] {
+        if let resultEntries = response["results"]?.array, !resultEntries.isEmpty {
+            var byId: [String: JSONValue] = [:]
+            for entry in resultEntries {
+                if let aid = entry["askId"]?.string ?? entry["id"]?.string {
+                    byId[aid] = entry
+                }
+            }
+            return submitted.map { item in
+                guard let entry = byId[item.askId] else {
+                    return DevOwnerAskBatchItemResult(
+                        askId: item.askId,
+                        sessionId: item.normalizedSessionId ?? defaultSessionId,
+                        succeeded: false,
+                        error: "서버 응답에 해당 질문 결과가 없어요."
+                    )
+                }
+                let returnedAsk: DevOwnerAsk? = entry["ask"]?.decode()
+                let errMsg = entry["error"]?.string ?? entry["error"]?["message"]?.string
+                let ok = entry["ok"]?.bool ?? (errMsg == nil)
+                let sid = entry["sessionId"]?.string ?? returnedAsk?.sessionId ?? item.normalizedSessionId ?? defaultSessionId
+                return DevOwnerAskBatchItemResult(
+                    askId: item.askId,
+                    sessionId: sid,
+                    succeeded: ok,
+                    ask: returnedAsk,
+                    error: ok ? nil : (errMsg ?? "답변을 보내지 못했어요.")
+                )
+            }
+        }
+
+        let askEntries = response["asks"]?.array ?? response["answered"]?.array ?? []
+        if !askEntries.isEmpty {
+            var byId: [String: DevOwnerAsk] = [:]
+            for entry in askEntries {
+                if let ask: DevOwnerAsk = entry.decode() {
+                    byId[ask.id] = ask
+                }
+            }
+            return submitted.map { item in
+                if let ask = byId[item.askId] {
+                    return DevOwnerAskBatchItemResult(
+                        askId: item.askId,
+                        sessionId: ask.sessionId ?? item.normalizedSessionId ?? defaultSessionId,
+                        succeeded: true,
+                        ask: ask
+                    )
+                }
+                return DevOwnerAskBatchItemResult(
+                    askId: item.askId,
+                    sessionId: item.normalizedSessionId ?? defaultSessionId,
+                    succeeded: false,
+                    error: "이미 답했거나 만료된 질문이에요."
+                )
+            }
+        }
+
+        return submitted.map { item in
+            DevOwnerAskBatchItemResult(
+                askId: item.askId,
+                sessionId: item.normalizedSessionId ?? defaultSessionId,
+                succeeded: true
+            )
+        }
+    }
+
     func applyAnsweredAskLocally(_ sessionId: String, askId: String, answer: String, choice: String? = nil,
                                  answeredAt: Date = .now, returnedAsk: DevOwnerAsk? = nil) {
+        clearAskDraft(for: askId)
         let existingOpen = openAsks.first(where: { $0.id == askId })
         markAskLive(askId); locallyExpiredAskIds.remove(askId); openAsks.removeAll { $0.id == askId }
         var affectedIds = Set([sessionId, returnedAsk?.sessionId, returnedAsk?.parentSessionId, existingOpen?.sessionId, existingOpen?.parentSessionId]
@@ -2473,6 +2707,52 @@ public final class DevStore {
 
     public func setComposerDraftFiles(_ files: [DevDraftAttachment], for sessionId: String) {
         setLRU(files.isEmpty ? nil : files, for: sessionId, storage: &composerDraftFiles, order: &draftFilesOrder, max: Self.maxCachedDraftSessions)
+    }
+
+    // MARK: - Owner Ask Drafts
+
+    public func askDraft(for askId: String) -> DevOwnerAskAnswer? {
+        askDrafts[askId]
+    }
+
+    public func toggleAskDraftChoice(_ choice: String, for askId: String, sessionId: String? = nil) {
+        let trimmed = choice.nonEmptyTrimmed
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.choice = (entry.normalizedChoice == trimmed) ? nil : trimmed
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func setAskDraftChoice(_ choice: String?, for askId: String, sessionId: String? = nil) {
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.choice = choice?.nonEmptyTrimmed
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func setAskDraftText(_ text: String?, for askId: String, sessionId: String? = nil) {
+        var entry = askDrafts[askId] ?? DevOwnerAskAnswer(askId: askId, sessionId: sessionId)
+        if entry.sessionId == nil { entry.sessionId = sessionId }
+        entry.text = text
+        storeAskDraft(entry, for: askId)
+    }
+
+    public func clearAskDraft(for askId: String) {
+        setLRU(nil, for: askId, storage: &askDrafts, order: &askDraftOrder, max: Self.maxCachedAskDrafts)
+    }
+
+    public func clearAskDrafts(for askIds: [String]) {
+        for askId in askIds { clearAskDraft(for: askId) }
+    }
+
+    public func askBatchDraft(for asks: [DevOwnerAsk], optionalAskIds: Set<String> = []) -> DevOwnerAskBatchDraft {
+        DevOwnerAskBatchDraft(asks: asks, existingDrafts: askDrafts, optionalAskIds: optionalAskIds)
+    }
+
+    private func storeAskDraft(_ entry: DevOwnerAskAnswer, for askId: String) {
+        let hasRawText = entry.text?.isEmpty == false
+        let keep = entry.normalizedChoice != nil || hasRawText
+        setLRU(keep ? entry : nil, for: askId, storage: &askDrafts, order: &askDraftOrder, max: Self.maxCachedAskDrafts)
     }
 
     public func setComposerDraftSelection(_ selection: DevComposerSelectionDraft?, for sessionId: String) {

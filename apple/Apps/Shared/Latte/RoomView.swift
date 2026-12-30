@@ -795,7 +795,7 @@ struct MessageBubble: View {
                 }
                 let resolved = resolvedContent
                 if let text = resolved.text, !text.isEmpty {
-                    MarkdownView(text: text, compact: true)
+                    MarkdownView(text: text, compact: true, textColor: mine ? .white : nil)
                         .padding(.horizontal, 14).padding(.vertical, 10)
                         .foregroundStyle(mine ? Color.white : Color.primary)
                         .background(bubbleShape.fill(mine ? AnyShapeStyle(Color.accentColor.gradient) : AnyShapeStyle(.background.secondary)))

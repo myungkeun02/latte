@@ -84,11 +84,13 @@
 		9552D71128D6F1FDBAC39377 /* DevSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7ED9A1BC364A53817B7B218 /* DevSheets.swift */; };
 		9642C3FF0DBB10E0F3B2316D /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */; };
 		99E0425BADCBC6772A6F30D1 /* DevSplitWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDBFC8BEB3BC6A650A8C6FF0 /* DevSplitWorkspaceView.swift */; };
+		9BDFA63B6901391ED8280CDC /* SelectableRichTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C1E6C9D4DAE0E67F388C5C /* SelectableRichTextView.swift */; };
 		9CAE615AD11351ED53EB734D /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 818FB33A230E8D9755C05316 /* RootView.swift */; };
 		9DB7999CB693F23573C2BAB4 /* VoiceInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 464423263D652B03DBD07328 /* VoiceInputController.swift */; };
 		A0BC9D55ECB9096B0BF6E8AD /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = 26B7727453947CA9680803B3 /* SwiftTerm */; };
 		A0CDA9CBA33F47CB8312412B /* FileThumbnailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0099D15B775167657E0018 /* FileThumbnailView.swift */; };
 		A18B339D6AA66FDDE57A667F /* TextCodeViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D878F2BEB24892019CACD8C /* TextCodeViewer.swift */; };
+		A234413B6EE43C9E0B71307C /* SelectableRichTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63C1E6C9D4DAE0E67F388C5C /* SelectableRichTextView.swift */; };
 		A7C768D6CDA14E238737CAE9 /* DevFleetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29D2AA4361FA9ABB0EDDD0EB /* DevFleetViews.swift */; };
 		A7CC482C0ADB197A5D6576C4 /* DevFleetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29D2AA4361FA9ABB0EDDD0EB /* DevFleetViews.swift */; };
 		A8C2FA9429F02EFB0E69BB19 /* RelayPTYSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BEAD1133E628096A21A0941 /* RelayPTYSession.swift */; };
@@ -194,6 +196,7 @@
 		5CD276F18C64D453F9466A97 /* FileViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileViewer.swift; sourceTree = "<group>"; };
 		5F7397CA07C69E295BC29959 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		6095358F4E2FD8BA876FC1DD /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		63C1E6C9D4DAE0E67F388C5C /* SelectableRichTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectableRichTextView.swift; sourceTree = "<group>"; };
 		652AD032A7C21F00C6687644 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		695186B9B63EB5B72B9A6162 /* AXStudioiOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AXStudioiOS.entitlements; sourceTree = "<group>"; };
 		7130BED907A1ED48DD7CC078 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -400,6 +403,7 @@
 				2D78B8BA5089A087316F3205 /* Intents.swift */,
 				4E702C29E600869DF2D7F770 /* LatteAsk.swift */,
 				8EA37112D05B8B5D0C7F3C5C /* MarkdownView.swift */,
+				63C1E6C9D4DAE0E67F388C5C /* SelectableRichTextView.swift */,
 				585956983B1E6C5EAB223591 /* StudioDesignSystem.swift */,
 				A41EC35377EA6C817F5BC33E /* TodoFlow.swift */,
 				53FF69813FEF2E007BAF6B77 /* UsageChipsView.swift */,
@@ -688,6 +692,7 @@
 				B8CB5AEC3513E5E925B7865E /* RelayPTYSession.swift in Sources */,
 				35A6F68D24565F039D37E41D /* RoomView.swift in Sources */,
 				9CAE615AD11351ED53EB734D /* RootView.swift in Sources */,
+				A234413B6EE43C9E0B71307C /* SelectableRichTextView.swift in Sources */,
 				E6DA747C42B5C15D854880F6 /* Shortcuts.swift in Sources */,
 				8C888C56EB0D32B11F07CD4F /* Sidebar.swift in Sources */,
 				22B6563795BA08838744BF2E /* StudioDesignSystem.swift in Sources */,
@@ -750,6 +755,7 @@
 				A8C2FA9429F02EFB0E69BB19 /* RelayPTYSession.swift in Sources */,
 				267AB854B5751F3A6A7508F6 /* RoomView.swift in Sources */,
 				DDEDE82BCCABE7E8D07992A5 /* RootView.swift in Sources */,
+				9BDFA63B6901391ED8280CDC /* SelectableRichTextView.swift in Sources */,
 				66A1B452EF10F8ABF5446CBD /* Shortcuts.swift in Sources */,
 				73DBEAEA88EDBDF4D14D8F3F /* Sidebar.swift in Sources */,
 				AE64E7E45F1A779196B6E33A /* StudioDesignSystem.swift in Sources */,

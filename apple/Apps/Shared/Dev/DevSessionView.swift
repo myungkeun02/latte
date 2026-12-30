@@ -293,7 +293,18 @@ struct DevSessionView: View {
                             )
                             .equatable().id(t.id)
                         }
-                        ForEach(dev.extraAsks(for: sessionId)) { ask in
+                        let extraAsks = dev.extraAsks(for: sessionId)
+                        let pendingExtraAsks = extraAsks.filter(\.isPending)
+                        let settledExtraAsks = extraAsks.filter { !$0.isPending }
+                        if pendingExtraAsks.count >= 2 {
+                            OwnerAskBatchCard(asks: pendingExtraAsks, sessionId: sessionId, viewingSessionId: sessionId)
+                                .id("ask-batch-pending")
+                        } else {
+                            ForEach(pendingExtraAsks) { ask in
+                                OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
+                            }
+                        }
+                        ForEach(settledExtraAsks) { ask in
                             OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
                         }
                         if s.turns == nil {
@@ -342,7 +353,10 @@ struct DevSessionView: View {
                 let targetId: String = {
                     guard let s = session, let w = waitingOf(s) else { return "end" }
                     if let tid = s.turns?.first(where: { $0.ownerAsks?.contains(where: { $0.id == w.id }) == true })?.id { return tid }
-                    return dev.extraAsks(for: sessionId).contains(where: { $0.id == w.id }) ? "ask-\(w.id)" : "end"
+                    let extras = dev.extraAsks(for: sessionId)
+                    let pendingExtras = extras.filter(\.isPending)
+                    if pendingExtras.count >= 2 && pendingExtras.contains(where: { $0.id == w.id }) { return "ask-batch-pending" }
+                    return extras.contains(where: { $0.id == w.id }) ? "ask-\(w.id)" : "end"
                 }()
                 withAnimation(.snappy) { proxy.scrollTo(targetId, anchor: targetId == "end" ? .bottom : .center) }
             }
@@ -1022,7 +1036,15 @@ struct DevTurnView: View {
             if !autos.isEmpty { AutoAllowedLines(permissions: autos) }
             ForEach(perms.filter { !$0.isAuto }) { p in PermissionCard(permission: p, sessionId: sessionId) }
             ForEach(turn.proposals ?? []) { p in ProposalCard(proposal: p, sessionId: sessionId) }
-            ForEach(turn.ownerAsks ?? []) { a in OwnerAskCard(ask: a, sessionId: a.sessionId ?? sessionId, viewingSessionId: sessionId) }
+            let turnAsks = turn.ownerAsks ?? []
+            let pendingTurnAsks = turnAsks.filter(\.isPending)
+            let settledTurnAsks = turnAsks.filter { !$0.isPending }
+            if pendingTurnAsks.count >= 2 {
+                OwnerAskBatchCard(asks: pendingTurnAsks, sessionId: sessionId, viewingSessionId: sessionId)
+            } else {
+                ForEach(pendingTurnAsks) { a in OwnerAskCard(ask: a, sessionId: a.sessionId ?? sessionId, viewingSessionId: sessionId) }
+            }
+            ForEach(settledTurnAsks) { a in OwnerAskCard(ask: a, sessionId: a.sessionId ?? sessionId, viewingSessionId: sessionId) }
             if turn.text.isEmpty && isActiveTurn && (turn.tools ?? []).isEmpty { Text("생각하는 중…").font(.callout).foregroundStyle(.secondary) }
             if turn.status == "error" && !isActiveTurn {
                 Button {
@@ -1954,10 +1976,18 @@ struct OwnerAskCard: View {
     @Environment(AppStore.self) private var store; @Environment(DevStore.self) private var dev; @Environment(Router.self) private var router
     var ask: DevOwnerAsk; var sessionId: String; var viewingSessionId: String? = nil
     var compact: Bool = false; var showOpenSession: Bool = false; var jumpLabel: String? = nil; var onJump: (() -> Void)? = nil
-    @State private var reply = ""; @State private var expanded = false
+    @State private var expanded = false
 
     private var busy: Bool { dev.answeringAskIds.contains(ask.id) }
     private var targetSessionId: String { (ask.sessionId?.isEmpty == false) ? ask.sessionId! : sessionId }
+    private var draftChoice: String? { dev.askDraft(for: ask.id)?.normalizedChoice }
+    private var draftText: String { dev.askDraft(for: ask.id)?.text ?? "" }
+    private var draftTextBinding: Binding<String> {
+        Binding(
+            get: { dev.askDraft(for: ask.id)?.text ?? "" },
+            set: { dev.setAskDraftText($0, for: ask.id, sessionId: targetSessionId.isEmpty ? nil : targetSessionId) }
+        )
+    }
     private var isFromChild: Bool { (viewingSessionId != nil && !targetSessionId.isEmpty && targetSessionId != viewingSessionId) || ask.isFromChild }
     private var askerDisplayTitle: String {
         if let t = ask.askerTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
@@ -2003,15 +2033,32 @@ struct OwnerAskCard: View {
             Text(ask.question).font(compact ? .subheadline.weight(.medium) : .callout.weight(.medium)).lineLimit(compact ? 3 : nil).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let opts = ask.options, !opts.isEmpty {
                 TodoFlow(spacing: 6, lineSpacing: 6) {
-                    ForEach(opts, id: \.self) { opt in Button { sendAnswer(choice: opt, text: nil) } label: { Text(opt).lineLimit(2).multilineTextAlignment(.leading) }.buttonStyle(.glassProminent).tint(.teal).controlSize(.small) }
+                    ForEach(opts, id: \.self) { opt in
+                        let selected = draftChoice == opt
+                        Button {
+                            sendAnswer(choice: opt, text: draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftText)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if selected { Image(systemName: "checkmark").font(.caption2.weight(.bold)) }
+                                Text(opt).lineLimit(2).multilineTextAlignment(.leading)
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(.teal)
+                        .controlSize(.small)
+                    }
                 }.disabled(busy)
             }
             if ask.allowsFreeText {
                 HStack(spacing: 6) {
-                    TextField("직접 답변 입력…", text: $reply).textFieldStyle(.plain).font(compact ? .caption : .callout)
+                    TextField(draftChoice != nil ? "\(draftChoice!) · 추가 메모 입력…" : "직접 답변 입력…", text: draftTextBinding)
+                        .textFieldStyle(.plain).font(compact ? .caption : .callout)
                         .padding(.horizontal, 10).padding(.vertical, compact ? 5 : 6).glassEffect(.regular, in: .rect(cornerRadius: 8))
-                        .onSubmit { sendAnswer(choice: nil, text: reply) }
-                    Button("보내기") { sendAnswer(choice: nil, text: reply) }.buttonStyle(.glass).controlSize(.small).disabled(busy || reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .onSubmit { sendAnswer(choice: draftChoice, text: draftText) }
+                    Button("보내기") { sendAnswer(choice: draftChoice, text: draftText) }
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(busy || (draftChoice == nil && draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }.disabled(busy)
             }
         }
@@ -2046,8 +2093,191 @@ struct OwnerAskCard: View {
         guard !busy, (c?.isEmpty == false || t?.isEmpty == false) else { return }
         Haptics.tap()
         Task {
-            if await dev.answerAsk(targetSessionId.isEmpty ? nil : targetSessionId, askId: ask.id, choice: c, text: t) { reply = "" }
-            else { store.toast = dev.lastAskError ?? "답변을 보내지 못했어요. 다시 시도해 주세요." }
+            if await dev.answerAsk(targetSessionId.isEmpty ? nil : targetSessionId, askId: ask.id, choice: c, text: t) {
+                dev.clearAskDraft(for: ask.id)
+            } else {
+                store.toast = dev.lastAskError ?? "답변을 보내지 못했어요. 다시 시도해 주세요."
+            }
+        }
+    }
+}
+
+/// Batched multi-question ask card allowing the user to fill choices and custom answers
+/// across multiple pending `DevOwnerAsk` items and submit them together in one order-preserving request.
+struct OwnerAskBatchCard: View {
+    @Environment(AppStore.self) private var store
+    @Environment(DevStore.self) private var dev
+    @Environment(Router.self) private var router
+    var asks: [DevOwnerAsk]
+    var sessionId: String
+    var viewingSessionId: String? = nil
+
+    @State private var validationMessage: String?
+
+    private var draft: DevOwnerAskBatchDraft { dev.askBatchDraft(for: asks) }
+    private var busy: Bool { asks.contains { dev.answeringAskIds.contains($0.id) } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Label("질문 \(asks.count)건 · 한꺼번에 답하기", systemImage: "checklist.checked")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.teal)
+                Pill(text: "\(draft.answeredCount)/\(draft.totalCount)", tint: draft.canSubmitAll ? .teal : .secondary)
+                Spacer(minLength: 4)
+                if busy { ProgressView().controlSize(.small) }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(asks.enumerated()), id: \.element.id) { index, ask in
+                    questionRow(ask: ask, index: index)
+                    if index < asks.count - 1 {
+                        Divider().opacity(0.6)
+                    }
+                }
+            }
+
+            if let validationMessage {
+                Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    submit(allowPartial: false)
+                } label: {
+                    Label("모두 보내기 (\(draft.answeredCount)/\(draft.totalCount))", systemImage: "paperplane.fill")
+                }
+                .buttonStyle(.glassProminent)
+                .tint(.teal)
+                .controlSize(.small)
+                .disabled(busy || !draft.hasAnyAnswer)
+
+                if draft.hasAnyAnswer && !draft.missingRequiredAskIds.isEmpty {
+                    Button {
+                        submit(allowPartial: true)
+                    } label: {
+                        Text("입력한 \(draft.answeredCount)건만 보내기")
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .disabled(busy)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .card(cornerRadius: 16, tint: .teal)
+    }
+
+    @ViewBuilder
+    private func questionRow(ask: DevOwnerAsk, index: Int) -> some View {
+        let entry = draft.answer(for: ask.id)
+        let targetSid = (ask.sessionId?.isEmpty == false) ? ask.sessionId! : sessionId
+        let isFromChild = (viewingSessionId != nil && !targetSid.isEmpty && targetSid != viewingSessionId) || ask.isFromChild
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("\(index + 1)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(entry?.isEmpty == false ? Color.white : Color.teal)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(entry?.isEmpty == false ? Color.teal : Color.teal.opacity(0.14)))
+                if isFromChild, let who = ask.askerTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !who.isEmpty {
+                    Button {
+                        Haptics.tap()
+                        router.openDev(targetSid)
+                    } label: {
+                        Text(who)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.teal)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if ask.urgent == true { Pill(text: "긴급", tint: .orange) }
+                Spacer(minLength: 0)
+                if entry?.isEmpty == false {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                }
+            }
+
+            Text(ask.question)
+                .font(.callout.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            if let opts = ask.options, !opts.isEmpty {
+                TodoFlow(spacing: 6, lineSpacing: 6) {
+                    ForEach(opts, id: \.self) { opt in
+                        let selected = entry?.normalizedChoice == opt
+                        Button {
+                            Haptics.tap()
+                            validationMessage = nil
+                            dev.toggleAskDraftChoice(opt, for: ask.id, sessionId: targetSid)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if selected { Image(systemName: "checkmark").font(.caption2.weight(.bold)) }
+                                Text(opt).lineLimit(2).multilineTextAlignment(.leading)
+                            }
+                        }
+                        .buttonStyle(.glassProminent)
+                        .tint(selected ? .teal : .secondary.opacity(0.45))
+                        .controlSize(.small)
+                    }
+                }
+                .disabled(busy)
+            }
+
+            if ask.allowsFreeText {
+                let textBinding = Binding<String>(
+                    get: { dev.askDraft(for: ask.id)?.text ?? "" },
+                    set: { newValue in
+                        validationMessage = nil
+                        dev.setAskDraftText(newValue, for: ask.id, sessionId: targetSid)
+                    }
+                )
+                TextField(
+                    entry?.normalizedChoice != nil ? "추가 메모 입력 (선택)…" : "직접 답변 입력…",
+                    text: textBinding
+                )
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .rect(cornerRadius: 8))
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func submit(allowPartial: Bool) {
+        guard !busy else { return }
+        validationMessage = nil
+        do {
+            let payload = try draft.buildPayload(
+                asks: asks,
+                defaultSessionId: sessionId.isEmpty ? nil : sessionId,
+                allowPartial: allowPartial
+            )
+            Haptics.tap()
+            Task {
+                let outcome = await dev.answerAsks(payload, asks: asks, allowPartial: allowPartial)
+                dev.clearAskDrafts(for: outcome.succeededIds)
+                if outcome.allSucceeded {
+                    Haptics.success()
+                } else {
+                    let msg = outcome.validationError?.localizedDescription
+                        ?? dev.lastAskError
+                        ?? "일부 답변을 보내지 못했어요. 다시 시도해 주세요."
+                    validationMessage = msg
+                    store.toast = msg
+                }
+            }
+        } catch {
+            validationMessage = error.localizedDescription
         }
     }
 }
