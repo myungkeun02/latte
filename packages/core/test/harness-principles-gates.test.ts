@@ -6,9 +6,12 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ExecResult } from '../src/lib/exec.js';
+import { defaultCoordinatorBlock } from '../src/dev-studio/harness.js';
+import { collectInstructions } from '../src/dev-studio/instructions.js';
 import {
   formatLattePrinciplesBlock,
   LATTE_PRINCIPLE_SPECS,
@@ -30,6 +33,7 @@ import {
 } from '../src/dev-studio/shift-left-gates.js';
 
 const run = promisify(execFile);
+const LATTE_REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 // Assembled at runtime so this file's own diff never looks like a leaked credential.
 const FAKE_KEY = ['sk', 'ant', 'abcdefghijklmnopqrstuvwxyz0123'].join('-');
@@ -148,6 +152,20 @@ describe('.latte/ principle loading', () => {
     expect(block).toContain('.latte/design-principles.md');
     expect(block).toContain('rule one');
     expect(block.indexOf('rule one')).toBeLessThan(block.indexOf('goal one'));
+  });
+});
+
+describe("this repo's own .latte/", () => {
+  it('fits every cap untruncated and unmasked, and gates.json validates', async () => {
+    const loaded = await loadLattePrinciples(LATTE_REPO, LATTE_REPO);
+    expect(loaded.files.map((f) => f.name)).toEqual(LATTE_PRINCIPLE_SPECS.map((s) => s.name));
+    for (const f of loaded.files) {
+      expect(f.truncated).toBe(false);
+      expect(f.content).toBe((await fs.readFile(f.path, 'utf8')).trim());
+    }
+    const gates = await loadLatteGatesConfig(LATTE_REPO);
+    expect(gates).toMatchObject({ source: 'file', errors: [] });
+    expect(gates.config.principles.files.map((f) => [f.path, f.maxBytes])).toEqual(LATTE_PRINCIPLE_SPECS.map((s) => [s.name, s.maxBytes]));
   });
 });
 
@@ -493,6 +511,32 @@ describe('verifyBugfixBaselineFailure', () => {
   it('still accepts an assertion failure that merely mentions such words', async () => {
     const m = mock({ head: res(0), base: res(1, 'FAIL t.test.ts > maps ENOENT to 404\nAssertionError: expected 500 to be 404 // user not found') });
     expect(await verifyBugfixBaselineFailure({ repoRoot: await repoWith(), command: ['t'], run: m.run })).toMatchObject({ ok: true, reason: 'verified' });
+  });
+});
+
+describe('injection wiring', () => {
+  const collect = (repo: string) => collectInstructions({ cwd: repo, vendors: ['claude'], home: path.join(repo, 'home'), repoRoot: repo, pathEnv: '', extraDirs: [] });
+
+  it('collectInstructions only gains the .latte entries', async () => {
+    const repo = await repoWith({ 'CLAUDE.md': 'rules' });
+    const before = await collect(repo);
+    expect(before.files.map((f) => f.label)).toEqual(['프로젝트 CLAUDE.md', 'AX 하네스 지침']);
+    await fs.mkdir(path.join(repo, '.latte'));
+    await fs.writeFile(path.join(repo, '.latte', 'design-principles.md'), 'PRINCIPLE');
+    const after = await collect(repo);
+    const added = after.files.filter((f) => f.label.startsWith('.latte/'));
+    expect(added).toEqual([{ vendor: 'all', scope: 'project', label: '.latte/design-principles.md', path: path.join(repo, '.latte', 'design-principles.md'), content: 'PRINCIPLE' }]);
+    expect({ ...after, files: after.files.filter((f) => !f.label.startsWith('.latte/')) }).toEqual(before);
+  });
+
+  it('defaultCoordinatorBlock is unchanged without the options and appends concise sections with them', () => {
+    const roles = { coordinator: 'claude:opus', ui: ['claude:opus'], backend: ['codex:default'], review: ['codex:default'] };
+    const base = defaultCoordinatorBlock(roles);
+    expect(defaultCoordinatorBlock(roles, { principlesBlock: '', gatesSummary: '  ' })).toBe(base);
+    const out = defaultCoordinatorBlock(roles, { principlesBlock: 'PRINCIPLES', gatesSummary: 'GATES' });
+    expect(out.startsWith(base)).toBe(true);
+    expect(out).toContain('PRINCIPLES');
+    expect(out).toContain('GATES');
   });
 });
 

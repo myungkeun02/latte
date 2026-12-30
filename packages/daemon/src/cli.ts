@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * `ax-devstudio` CLI — Standalone local daemon, pairing QR generator, headless devnode, and environment doctor.
+ * `ax-devstudio` (alias `latte`) CLI — Standalone local daemon, pairing QR generator, headless devnode, and environment doctor.
  */
 import { randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Command } from 'commander';
@@ -14,6 +14,7 @@ import {
   DevHub,
   DEVNODE_PORT,
   DevProjectStore,
+  initLatteWorkspace,
   LocalDevService,
   MODEL_CATALOG_TTL_MS,
   refreshLiveModelCatalog,
@@ -392,6 +393,24 @@ export function createCli(): Command {
       console.log(`DevNode Bearer Token (shown once):\n${await createNodeToken(resolveStudioHome(opts.home))}`);
     });
 
+  /* ------------------------------ init ---------------------------------- */
+  program
+    .command('init [dir]')
+    .description('Scaffold .latte/ (design principles, project goals, research rules, gates.json) in a repository')
+    .option('--force', 'Overwrite existing .latte/ files')
+    .option('--name <projectName>', 'Project name used in project-goals.md (defaults to the directory name)')
+    .option('--json', 'Output the result as JSON')
+    .action(async (dir: string | undefined, opts: { force?: boolean; name?: string; json?: boolean }) => {
+      const res = await initLatteWorkspace(dir ?? process.cwd(), { force: opts.force, projectName: opts.name });
+      if (opts.json) return console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      console.log([
+        `Latte workspace: ${res.root}`,
+        ...res.created.map((f) => `  ✓ wrote ${f}`),
+        ...res.skipped.map((f) => `  - kept  ${f} (already exists)`),
+        res.created.length ? 'Next step: edit .latte/project-goals.md and commit .latte/.' : 'Nothing to do. Use --force to overwrite.',
+      ].join('\n'));
+    });
+
   /* ----------------------------- doctor --------------------------------- */
   program
     .command('doctor')
@@ -451,7 +470,17 @@ export function createCli(): Command {
   return program;
 }
 
-if (/(?:^|[\\/])cli\.(?:m?js|ts)$/.test(process.argv[1] ? path.resolve(process.argv[1]) : '')) {
+/** Resolves the script path: a package manager may start this file through a `latte` or `ax-devstudio` symlink. */
+function invokedScript(): string {
+  if (!process.argv[1]) return '';
+  try {
+    return realpathSync(process.argv[1]);
+  } catch {
+    return path.resolve(process.argv[1]);
+  }
+}
+
+if (/(?:^|[\\/])cli\.(?:m?js|ts)$/.test(invokedScript())) {
   createCli().parseAsync(process.argv).catch((err) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

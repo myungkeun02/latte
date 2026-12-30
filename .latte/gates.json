@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "principles": {
+    "maxTotalBytes": 8192,
+    "files": [
+      { "path": "design-principles.md", "maxBytes": 3072 },
+      { "path": "project-goals.md", "maxBytes": 3072 },
+      { "path": "empirical-research.md", "maxBytes": 2048 }
+    ]
+  },
+  "invariants": {
+    "rules": {
+      "call_missing_timeout": { "enabled": true, "severity": "error", "functions": [] },
+      "slice_before_mask": { "enabled": true, "severity": "warning", "paths": ["packages/", "services/"] },
+      "diff_secrets": { "enabled": true, "severity": "error" },
+      "protected_paths": { "enabled": true, "severity": "warning", "extraPaths": [".latte/gates.json", "Casks/"] }
+    },
+    "waivers": []
+  },
+  "verify": {
+    "commands": ["pnpm typecheck", "pnpm build", "pnpm test"]
+  }
+}

@@ -135,7 +135,13 @@ const formatModelEntry = (modelId: string): string => {
 };
 
 /** Concise Korean coordinator harness instructions injected into standalone root sessions when `autoOrchestrate !== false`. */
-export function defaultCoordinatorBlock(roles: DevProjectRoles, opts: { hasAside?: boolean; currentModel?: string; worktree?: boolean } = {}): string {
+export function defaultCoordinatorBlock(roles: DevProjectRoles, opts: {
+  hasAside?: boolean; currentModel?: string; worktree?: boolean;
+  /** `formatLattePrinciplesBlock` output of the session's repo. */
+  principlesBlock?: string;
+  /** One-line Shift-Left gate state or reminder (e.g. `ShiftLeftReport.summary`). */
+  gatesSummary?: string;
+} = {}): string {
   const listStr = (ids: readonly string[]) => (ids.length ? ids : [roles.coordinator]).map(formatModelEntry).join(', ');
   const uiPrimary = roles.ui[0] ?? roles.coordinator, backendPrimary = roles.backend[0] ?? roles.coordinator;
   const hasCrossFamily = new Set([roles.coordinator, ...roles.ui, ...roles.backend, ...roles.review].map(modelFamily)).size >= 2;
@@ -147,6 +153,7 @@ export function defaultCoordinatorBlock(roles: DevProjectRoles, opts: { hasAside
     : opts.hasAside === false
       ? '내장 `browser_qa`(헤드리스 Chromium) 또는 `browser_show`(오른쪽 브라우저 패널)'
       : '`aside` CLI(설치된 경우) 또는 내장 `browser_qa` / `browser_show`(오른쪽 브라우저 패널)';
+  const principles = opts.principlesBlock?.trim(), gates = opts.gatesSummary?.trim();
   const asideSuffix = opts.hasAside === false ? '(이 호스트에는 `aside` CLI가 미설치)' : '';
 
   return [
@@ -167,5 +174,7 @@ export function defaultCoordinatorBlock(roles: DevProjectRoles, opts: { hasAside
     `6. 자율 QA(웹): 웹/프론트엔드 변경은 ${webTool}로 직접 열어 렌더링·동작과 스크린샷을 확인한 뒤 완료 보고한다${asideSuffix}.`,
     '7. 자율 QA(iOS/SwiftUI): iOS·SwiftUI 변경은 `sim_boot`, `xcodebuild test`, `sim_screenshot`으로 iOS 시뮬레이터에서 빌드·테스트·화면을 시각적으로 검증한 뒤 완료 보고한다.',
     '8. 이미지·로고 자동 생성(Nano Banana 3): 사용자가 이미지·로고·앱 아이콘·배너·일러스트 생성이나 편집을 요청하면 임의 SVG나 텍스트 설명으로 대체하지 말고 내장 `generate_image` MCP 도구(Nano Banana 3)를 자동으로 호출해 생성하고, 반환된 파일 경로를 Markdown 이미지(`![설명](경로)`)로 응답에 포함해 화면에 바로 렌더링되게 한다.',
+    ...(principles ? ['', principles] : []),
+    ...(gates ? ['', '### Shift-Left 게이트', `PR을 열기 전에 저장소의 불변식 검사(\`.latte/gates.json\`)를 통과시킨다. ${gates}`] : []),
   ].join('\n');
 }

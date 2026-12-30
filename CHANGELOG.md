@@ -2,6 +2,12 @@
 
 All notable changes to **Latte** are documented in this file.
 
+## [Unreleased]
+
+- **`latte init [dir]`**: Scaffolds `.latte/` (design principles, project goals, research rules, `gates.json`) in any repository. Existing files are kept unless `--force` is given.
+- **Harness core**: `@ax-devstudio/core` exports `.latte/` principle loading, worker and reviewer result contracts with evidence checks, and deterministic pre-PR gates (secrets, protected paths, static rules, bugfix baseline proof).
+- **Fix**: The daemon CLI now also runs when it is started through a symlinked bin (`latte`, `ax-devstudio`).
+
 ## [0.1.0] - 2026-12-18
 
 ### Highlights

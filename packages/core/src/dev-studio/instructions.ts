@@ -5,6 +5,7 @@
  *   - Codex: AGENTS.md (~/.codex, the repo root down to the workspace, AGENTS.override.md) and only the instruction keys
  *     of ~/.codex/config.toml (`instructions`, `developer_instructions`, `model_instructions_file`).
  *   - Antigravity: GEMINI.md / AGENTS.md (~/.gemini, the workspace and its ancestors).
+ *   - The repo's `.latte/` principle docs, when it has any.
  *   - Ours: the harness brief every turn carries (language rule, wait rule, installed CLIs rule, the `ax` MCP tool) and, for a child, its brief.
  * Never secrets: only these files are read (never settings, env, auth or credential files), every text is masked for
  * tokens and keys, and config.toml contributes its instruction strings only.
@@ -15,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asideBrowserRule, hasAside, installedClis, toolsRule } from './tools-rule.js';
 export { ASIDE_BROWSER_RULE, asideBrowserRule } from './tools-rule.js';
+import { loadLattePrinciples } from './latte-principles.js';
 import type { Vendor } from './types.js';
 
 export interface DevInstructionFile {
@@ -251,6 +253,9 @@ export async function collectInstructions(opts: {
       ...(opts.asideBinEnv !== undefined ? { asideBinEnv: opts.asideBinEnv } : {}),
     }),
   });
+  for (const f of (await loadLattePrinciples(cwd, opts.repoRoot)).files) {
+    files.push({ vendor: 'all', scope: 'project', label: f.label, path: f.path, content: f.content, ...(f.truncated ? { truncated: true } : {}) });
+  }
   if (opts.projectInstructions?.trim()) {
     files.push({ vendor: 'all', scope: 'project', label: opts.projectInstructionsLabel ?? '프로젝트 오케스트레이션 지침', path: '', content: maskSecrets(opts.projectInstructions.trim().slice(0, MAX_FILE_CHARS)) });
   }
