@@ -298,7 +298,6 @@ export async function pushWorkspace(
 
 export interface CreatePrGateStatus {
   evaluated: boolean;
-  bypassed: boolean;
   strict: boolean;
   configSource: 'file' | 'default';
   passed: boolean;
@@ -320,8 +319,6 @@ export interface CreatePrOptions {
   draft?: boolean;
   /** When true, advisory warnings also fail closed before PR creation (default false). */
   strict?: boolean;
-  /** Explicitly bypass pre-PR / shift-left gate evaluation (backwards compatibility / emergency override). */
-  skipGates?: boolean;
   /** Optional pre-PR governance inputs (CI pass, maker/reviewer families, sensitivity, visual evidence). */
   prePr?: Omit<PrePrGateRequest, 'changedFiles' | 'diffText'>;
 }
@@ -333,35 +330,37 @@ export interface CreatePrResult {
   isDraft: boolean;
   branch: string;
   base: string;
-  gates?: CreatePrGateStatus;
+  gates: CreatePrGateStatus;
 }
 
 async function collectPrDiff(
   repoPath: string,
   base: string,
   git: GitRunner,
-): Promise<{ changedFiles: string[]; diffText: string; baseRef?: string }> {
+): Promise<{ changedFiles: string[]; diffText: string }> {
+  if (!validBranch(base)) throw appErr(400, 'invalid_base', '대상 브랜치 이름을 확인해 주세요.');
   let baseRef: string | undefined;
-  for (const cand of [`origin/${base}`, base]) {
+  for (const cand of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
     const verify = await git(['rev-parse', '--verify', '--quiet', `${cand}^{commit}`], repoPath, 4000);
     if (verify.code === 0) { baseRef = cand; break; }
   }
-  if (!baseRef) return { changedFiles: [], diffText: '' };
+  if (!baseRef) throw appErr(409, 'pre_pr_diff_unavailable', '대상 브랜치를 찾지 못했어요. 원격 브랜치를 가져온 뒤 다시 시도해 주세요.');
   const range = `${baseRef}...HEAD`;
   const common = ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color'];
   const [filesRes, patchRes] = await Promise.all([
     git([...common, '--name-only', '-z', range], repoPath, 15_000),
     git([...common, '--unified=0', range], repoPath, 20_000),
   ]);
-  const changedFiles = filesRes.code === 0 ? filesRes.stdout.split('\0').filter(Boolean) : [];
-  const diffText = patchRes.code === 0 ? patchRes.stdout : '';
-  return { changedFiles, diffText, baseRef };
+  if (filesRes.code !== 0 || patchRes.code !== 0) {
+    throw appErr(409, 'pre_pr_diff_unavailable', 'PR 변경 내역을 읽지 못해 게이트 검사를 완료할 수 없어요.');
+  }
+  return { changedFiles: filesRes.stdout.split('\0').filter(Boolean), diffText: patchRes.stdout };
 }
 
 /** Evaluates Shift-Left and optional Pre-PR gates against the branch diff (`base...HEAD`) before PR creation. */
 export async function evaluateWorkspacePrGates(
   repoPath: string,
-  opts: { base?: string; strict?: boolean; prePr?: Omit<PrePrGateRequest, 'changedFiles' | 'diffText'> } = {},
+  opts: Pick<CreatePrOptions, 'base' | 'strict' | 'prePr'> = {},
   deps: { git?: GitRunner } = {},
 ): Promise<CreatePrGateStatus> {
   const git = deps.git ?? defaultGitRunner;
@@ -385,7 +384,6 @@ export async function evaluateWorkspacePrGates(
   const summary = `PR 게이트 ${passed ? '통과' : '차단'}${strict ? ' (strict)' : ''}: 차단 ${blockingViolations.length}건 · 경고 ${advisoryWarnings.length}건 · 예외 ${report.waived.length}건${requiresOwnerApproval ? ' · 오너 승인 필요' : ''}`;
   return {
     evaluated: true,
-    bypassed: false,
     strict,
     configSource: loadedGates.source,
     passed,
@@ -423,32 +421,9 @@ export async function createWorkspacePr(
   if (!validBranch(base)) throw appErr(400, 'invalid_base', '대상 브랜치 이름을 확인해 주세요.');
   if (status.branch === base) throw appErr(400, 'same_branch', `현재 브랜치(${status.branch})와 대상 브랜치(${base})가 같아요.`);
 
-  let gates: CreatePrGateStatus;
-  if (opts.skipGates === true) {
-    gates = {
-      evaluated: false,
-      bypassed: true,
-      strict: opts.strict === true,
-      configSource: 'default',
-      passed: true,
-      blockingViolations: [],
-      advisoryWarnings: [],
-      waived: [],
-      protectedPaths: [],
-      secretFindings: [],
-      requiresOwnerApproval: false,
-      isUiChange: false,
-      summary: 'PR 게이트 검사를 건너뛰었어요(skipGates).',
-    };
-  } else {
-    gates = await evaluateWorkspacePrGates(
-      repoPath,
-      { base, strict: opts.strict === true, ...(opts.prePr ? { prePr: opts.prePr } : {}) },
-      { git },
-    );
-    if (!gates.passed) {
-      throw Object.assign(appErr(400, 'pre_pr_gate_blocked', formatGateBlockMessage(gates)), { gates });
-    }
+  const gates = await evaluateWorkspacePrGates(repoPath, { ...opts, base }, { git });
+  if (!gates.passed) {
+    throw Object.assign(appErr(400, 'pre_pr_gate_blocked', formatGateBlockMessage(gates)), { gates });
   }
 
   const body = (opts.body ?? '').trim();

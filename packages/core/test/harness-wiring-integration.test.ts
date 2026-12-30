@@ -15,7 +15,7 @@ import {
   WORKER_RESULT_CONTRACT,
   type DevTool,
 } from '../src/index.js';
-import { createWorkspacePr, evaluateWorkspacePrGates, type CreatePrGateStatus } from '../src/dev-studio/git-loop.js';
+import { createWorkspacePr, defaultGitRunner, evaluateWorkspacePrGates, type CreatePrGateStatus } from '../src/dev-studio/git-loop.js';
 
 const tmpDirs: string[] = [];
 function makeTemp(prefix = 'latte-wiring-'): string {
@@ -105,7 +105,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     ]);
   });
 
-  it('(a) marks verified evidence + non-empty patch as verified in task summary and reports', async () => {
+  it('marks verified evidence + non-empty patch as verified in task summary and reports', async () => {
     const { desk, forks } = makeMockHarness();
     const run = await desk.createRun('coord-1', {
       objective: 'Wire feature',
@@ -140,7 +140,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(formatAggregationReport(settled)).not.toContain('[UNVERIFIED]');
   });
 
-  it('(b) flags claimed-only and stale evidence without treating them as verified', async () => {
+  it('flags claimed-only and stale evidence without treating them as verified', async () => {
     const { desk } = makeMockHarness();
     const run = await desk.createRun('coord-1', {
       objective: 'Verify evidence flags',
@@ -192,7 +192,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(formatOwnerRunSummary(settled)).toContain('증거 미검증(stale)');
   });
 
-  it('(c) allows investigate read-only tasks with empty patch while failing code-changing empty patches', async () => {
+  it('allows investigate read-only tasks with empty patch while failing code-changing empty patches', async () => {
     const { desk, forks } = makeMockHarness();
     await desk.handleTool('coord-1', 'orchestrate_plan', {
       objective: 'Investigate vs bugfix',
@@ -249,7 +249,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(tasks.find((t) => t.id === 'fix')?.error).toContain('empty_patch');
 
     expect(tasks.find((t) => t.id === 'blk')).toMatchObject({
-      status: 'completed',
+      status: 'blocked',
       kind: 'bugfix',
       workerVerdict: 'BLOCKED',
     });
@@ -257,8 +257,8 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(formatOwnerRunSummary(settled)).toContain('빈 패치');
   });
 
-  it('(d) propagates SPEC_VERDICT / QUALITY_VERDICT / REVIEWED_HEAD and distinguishes UNKNOWN from PASS and BLOCK', async () => {
-    const { desk } = makeMockHarness();
+  it('propagates SPEC_VERDICT / QUALITY_VERDICT / REVIEWED_HEAD and distinguishes UNKNOWN from PASS and BLOCK', async () => {
+    const { desk, runner } = makeMockHarness();
     const headPass = 'a1b2c3d4e5f67890';
     const headBlock = 'fedcba9876543210';
     const run = await desk.createRun('coord-1', {
@@ -337,10 +337,15 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     expect(agg).toContain('Unverified review verdict(s): rev-unknown returned UNKNOWN');
     expect(agg).toContain(`spec=FAIL, quality=PASS, head=${headBlock.slice(0, 12)}`);
 
+    await desk.flush();
+    expect(new OrchestrationDesk(runner).latestSummary('coord-1')?.tasks).toEqual(tasks);
+
     const ownerSummary = formatOwnerRunSummary(settled);
     expect(ownerSummary).toContain('검수 PASS');
     expect(ownerSummary).toContain('검수 미확인(UNKNOWN)');
     expect(ownerSummary).toContain('검수 BLOCK');
+    expect(ownerSummary).toContain('요구사항 FAIL');
+    expect(ownerSummary).toContain('품질 PASS');
   });
 
   it('propagates real DevRunner turn tools + worktree diff status into OrchestrationDesk on turn completion', async () => {
@@ -350,12 +355,20 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
     mkdirSync(repoPath, { recursive: true });
     initRepo(repoPath);
 
-    let mode: 'edit-and-verify' | 'empty-patch' = 'edit-and-verify';
+    const permissions: string[] = [];
+    let mode: 'edit-and-verify' | 'empty-patch' | 'commit' = 'empty-patch';
     const runner = new DevRunner({
       axHome,
       userHome,
       agents: false,
-      invoke: async (_bin, _args, opts) => {
+      invoke: async (_bin, args, opts) => {
+        if (opts.cwd !== repoPath) {
+          permissions.push(args[args.indexOf('--permission-mode') + 1]!);
+          if (mode === 'commit') {
+            writeFileSync(path.join(opts.cwd, 'README.md'), 'changed');
+            git(opts.cwd, 'commit', '-am', 'Update readme');
+          }
+        }
         if (mode === 'edit-and-verify') {
           writeFileSync(path.join(opts.cwd, 'feature.ts'), 'export const value = 1;\n', 'utf8');
           const events = [
@@ -409,6 +422,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
       expect(run1.tasks[0]?.toolSummary).toContain('Bash(done)');
 
       // 2) Real worker with 0 mutating tools & clean worktree -> fails empty_patch on implement, succeeds on investigate
+      permissions.length = 0;
       mode = 'empty-patch';
       await runner.orchestration.createRun(coord.id, {
         objective: 'Runner wiring empty patch',
@@ -419,6 +433,8 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
       });
       await runner.idle();
 
+      expect(permissions).toContain('default');
+      expect(permissions).toContain('acceptEdits');
       const run2 = runner.orchestration.listRuns(coord.id)[1]!;
       expect(run2.tasks.find((t) => t.id === 'impl-empty')).toMatchObject({
         status: 'failed',
@@ -431,6 +447,16 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
         hasDiffChanges: false,
         evidenceStatus: 'n/a',
       });
+
+      mode = 'commit';
+      await runner.orchestration.createRun(coord.id, {
+        objective: 'Committed worker changes',
+        tasks: [{ id: 'committed', title: 'Update README', brief: 'Update the readme', worktree: true }],
+      });
+      await runner.idle();
+      expect(runner.orchestration.listRuns(coord.id)[2]?.tasks[0]).toMatchObject({
+        status: 'completed', hasDiffChanges: true, emptyPatch: false, evidenceFlagged: true,
+      });
     } finally {
       await runner.close();
     }
@@ -440,7 +466,7 @@ describe('Harness wiring: MCP schema & worker-result orchestration verification'
 describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr and LocalDevService', () => {
   const FAKE_SECRET = ['sk', 'ant', 'api03_testvalue1234567890'].join('-');
 
-  it('(e) passes on clean diff and attaches structured gate status', async () => {
+  it('passes on clean diff and attaches structured gate status', async () => {
     const repo = initRepo();
     git(repo, 'checkout', '-b', 'feat/clean');
     mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -460,7 +486,6 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
     });
     expect(pr.gates).toMatchObject({
       evaluated: true,
-      bypassed: false,
       strict: false,
       configSource: 'default',
       passed: true,
@@ -472,7 +497,7 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
     });
   });
 
-  it('(e) blocks PR creation fail-closed on secret leakage without exposing the raw token', async () => {
+  it('blocks PR creation fail-closed on secret leakage without exposing the raw token', async () => {
     const repo = initRepo();
     git(repo, 'checkout', '-b', 'feat/leak');
     mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -498,7 +523,7 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
     expect(JSON.stringify(caught?.gates)).not.toContain(FAKE_SECRET);
   });
 
-  it('(e) blocks on code invariants (slice_before_mask & .latte/gates.json rules) and supports skipGates bypass', async () => {
+  it('blocks on code invariants (slice_before_mask & .latte/gates.json rules)', async () => {
     const repo = initRepo();
     mkdirSync(path.join(repo, '.latte'), { recursive: true });
     writeFileSync(
@@ -548,14 +573,38 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
       code: 'pre_pr_gate_blocked',
     });
     expect(gh).not.toHaveBeenCalled();
-
-    // Explicit skipGates option preserves emergency bypass / backwards compatibility
-    const bypassed = await createWorkspacePr(repo, { title: 'Bypassed PR', base: 'main', skipGates: true }, { gh });
-    expect(gh).toHaveBeenCalledOnce();
-    expect(bypassed.gates).toMatchObject({ evaluated: false, bypassed: true, passed: true });
   });
 
-  it('(e) distinguishes advisory protected-path warnings from strict blocking and evaluates prePr governance inputs', async () => {
+  it('stops before contacting GitHub when the base or either diff cannot be read', async () => {
+    const repo = initRepo();
+    git(repo, 'checkout', '-b', 'feat/unavailable');
+    const gh = vi.fn(async () => '');
+    await expect(createWorkspacePr(repo, { title: 'Missing base', base: 'missing' }, { gh }))
+      .rejects.toMatchObject({ code: 'pre_pr_diff_unavailable' });
+    for (const flag of ['--unified=0', '--name-only']) {
+      await expect(createWorkspacePr(repo, { title: 'Broken diff', base: 'main' }, {
+        gh, git: (args, cwd, timeout) => args.includes(flag)
+          ? Promise.resolve({ code: 1, stdout: '', stderr: 'partial output' })
+          : defaultGitRunner(args, cwd, timeout),
+      })).rejects.toMatchObject({ code: 'pre_pr_diff_unavailable' });
+    }
+    expect(gh).not.toHaveBeenCalled();
+  });
+
+  it('blocks malformed configuration instead of silently using defaults', async () => {
+    const repo = initRepo();
+    git(repo, 'checkout', '-b', 'feat/config');
+    mkdirSync(path.join(repo, '.latte'));
+    writeFileSync(path.join(repo, '.latte/gates.json'), '{');
+    const gh = vi.fn(async () => '');
+    await expect(createWorkspacePr(repo, { title: 'Broken config' }, { gh })).rejects.toMatchObject({
+      code: 'pre_pr_gate_blocked',
+      gates: { blockingViolations: [expect.objectContaining({ rule: 'gates_config_invalid' })] },
+    });
+    expect(gh).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes advisory protected-path warnings from strict blocking and evaluates prePr governance inputs', async () => {
     const repo = initRepo();
     git(repo, 'checkout', '-b', 'feat/auth');
     mkdirSync(path.join(repo, 'src/auth'), { recursive: true });
@@ -662,21 +711,34 @@ describe('Harness wiring: pre-pr-gates & shift-left-gates in createWorkspacePr a
 
       // Blocked due to secret
       await expect(
-        svc.act('gitCreatePr', { sessionId, title: 'Leaky PR', base: 'main' }),
+        svc.act('gitCreatePr', { sessionId, title: 'Leaky PR', base: 'main', skipGates: true }),
       ).rejects.toMatchObject({ code: 'pre_pr_gate_blocked' });
       expect(gh).not.toHaveBeenCalled();
       expect(audits.some((a) => a.action === 'devstudio.git_create_pr_blocked')).toBe(true);
 
-      // Replace secret with clean file and retry -> succeeds with gates attached
+      await expect(svc.act('gitCreatePr', { sessionId, title: 'Invalid gates', prePr: 'bad' }))
+        .rejects.toMatchObject({ code: 'invalid_pre_pr' });
+      expect(gh).not.toHaveBeenCalled();
+
+      // The server derives UI status and diff data from the repository.
       writeFileSync(path.join(repoPath, 'src/bad.ts'), 'export const k = "clean";\n', 'utf8');
-      git(repoPath, 'add', 'src/bad.ts');
+      writeFileSync(path.join(repoPath, 'src/main.css'), 'body { color: red; }');
+      git(repoPath, 'add', 'src/bad.ts', 'src/main.css');
       git(repoPath, 'commit', '--amend', '--no-edit');
+      const prePr = { ciPassed: true, reviewerFamilies: ['openai'], sensitivity: 'public', requireVisualEvidence: true };
+      await expect(svc.act('gitCreatePr', {
+        sessionId, title: 'No screenshot', base: 'main', prePr: { ...prePr, isUiChange: false, changedFiles: [] },
+      })).rejects.toMatchObject({
+        code: 'pre_pr_gate_blocked',
+        gates: { isUiChange: true, prePr: { blockers: ['missing_visual_evidence'] } },
+      });
+      expect(gh).not.toHaveBeenCalled();
 
       const res = await svc.act('gitCreatePr', {
         sessionId,
         title: 'Clean PR',
         base: 'main',
-        prePr: { ciPassed: true, reviewerFamilies: ['openai'], sensitivity: 'public' },
+        prePr: { ...prePr, hasVisualBeforeAfter: true },
       });
       expect(gh).toHaveBeenCalledOnce();
       expect(res.pr).toMatchObject({ number: 101, url: 'https://github.com/example/demo/pull/101' });
