@@ -155,7 +155,7 @@ flowchart TB
     end
 
     subgraph Cloud["services/relay-push (선택형 자체 호스팅 Relay & APNs Push)"]
-        Relay["*.relay.<domain> 서브도메인 라우터 + 멀티플렉싱 터널"]
+        Relay["*.relay.example.com 서브도메인 라우터 + 멀티플렉싱 터널"]
         Push["중앙 APNs HTTP/2 푸시 (알림 + Dynamic Island)"]
     end
 
@@ -166,7 +166,7 @@ flowchart TB
         PTY["WebSocket PTY (/m/v1/app/dev/pty) + 로컬 프리뷰 프록시"]
     end
 
-    Apple <-->|"HTTPS / SSE / WSS PTY\n(로컬, LAN 또는 Cloud Relay)"| Relay
+    Apple <-->|"HTTPS / SSE / WSS PTY\n(로컬, Tailscale 또는 Cloud Relay)"| Relay
     Relay <==>|"아웃바운드 상시 TLS 터널"| Daemon
     Daemon -->|"POST /v1/push/send"| Push
     Push -->|"APNs 알림 & Dynamic Island"| Apple

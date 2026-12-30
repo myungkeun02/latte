@@ -155,7 +155,7 @@ flowchart TB
     end
 
     subgraph Cloud["services/relay-push (Optional Self-Hostable Relay & APNs Push)"]
-        Relay["*.relay.<domain> Subdomain Router + Multiplexed Tunnel"]
+        Relay["*.relay.example.com Subdomain Router + Multiplexed Tunnel"]
         Push["Centralized APNs HTTP/2 Service (Alert + Live Activity)"]
     end
 
@@ -166,7 +166,7 @@ flowchart TB
         PTY["WebSocket PTY (/m/v1/app/dev/pty) + Local Preview Proxy"]
     end
 
-    Apple <-->|"HTTPS / SSE / WSS PTY\n(Localhost, LAN, or Cloud Relay)"| Relay
+    Apple <-->|"HTTPS / SSE / WSS PTY\n(Localhost, Tailscale, or Cloud Relay)"| Relay
     Relay <==>|"Outbound Persistent TLS Tunnel"| Daemon
     Daemon -->|"POST /v1/push/send"| Push
     Push -->|"APNs Alert & Dynamic Island"| Apple
