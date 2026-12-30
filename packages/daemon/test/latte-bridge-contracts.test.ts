@@ -83,6 +83,26 @@ describe('Latte → DevHub → LocalDevService', () => {
     }));
   });
 
+  it('carries project models and steering through tracked discussion and shipping', async () => {
+    const { local, home, works, start, send } = await setup();
+    const { project } = await local.projectStore.save({
+      name: 'Sorting', host: local.hostId, repos: [home], worktree: false,
+      roles: { coordinator: members[0]!, review: members.slice(1), ui: [], backend: [] },
+    }, { defaultHost: local.hostId, knownModels: new Set(members) });
+    const work = await works.startWork({ project: project.id, task: 'Fix sorting' });
+    await works.steerWork(work.id, 'Keep stable');
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: work.sessionId, prompt: 'Keep stable' }));
+
+    for (const [kind, phase] of [['discuss', 'discussing'], ['ship', 'shipping']] as const) {
+      expect(await works.tick()).toMatchObject([{ phase }]);
+      expect(start).toHaveBeenLastCalledWith(expect.objectContaining({
+        sessionId: work.sessionId, prompt: expect.stringMatching(/Fix sorting[\s\S]*Keep stable/),
+        spec: expect.objectContaining({ kind, members }),
+      }));
+    }
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
   it('attention.resolve clears a notification without granting permission', async () => {
     const { bridge, tool } = await setup();
     const [item] = await bridge.getAttention();
