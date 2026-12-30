@@ -10,8 +10,10 @@ import { promisify } from 'node:util';
 import { blindSessionTitle, blindSlug, blindTitle, redactAuthorship, redactImplementerIdentity, slugNamesImplementer } from './blind-review.js';
 import { formatLattePrinciplesBlock, loadLattePrinciples } from './latte-principles.js';
 import {
-  FORMALIZER_CONTRACT, PERF_DEMON_CONTRACT, REVIEWER_CONTRACT, WORKER_RESULT_CONTRACT,
-  isReadOnlyRole, parseReviewResult, type EffectiveReviewVerdict,
+  FORMALIZER_CONTRACT, PERF_DEMON_CONTRACT, REVIEWER_CONTRACT, SCOPED_REREVIEW_CONTRACT, WORKER_RESULT_CONTRACT,
+  assessCompletionPatch, assessEvidenceDetail, isReadOnlyRole, kindDirective, normalizeTaskKind,
+  parseReviewResult, parseWorkerResult,
+  type EffectiveReviewVerdict, type EvidenceAssessment, type QualityVerdict, type SpecVerdict, type TaskKind, type WorkerVerdict,
 } from './worker-result.js';
 import type { DevRunner } from './runner.js';
 import { resolveProjectRepo, type DevStudioProject } from './dev-projects.js';
@@ -24,7 +26,7 @@ import { listStudioSessions, loadStudioSession } from './scanner.js';
 import { canonicalRepoRoot, childModel, inferWorkerRole, MAX_DEPTH, normalizeFeatureKey } from './subsessions.js';
 import {
   resolveDevModel,
-  type DevOrchestrationSummary, type DevPR, type DevTurn, type DevWorkerRole, type StoredStudioSession,
+  type DevOrchestrationSummary, type DevOrchestrationTaskSummary, type DevPR, type DevTool, type DevTurn, type DevWorkerRole, type StoredStudioSession,
 } from './types.js';
 
 export type OrchestrationTaskStatus = 'pending' | 'ready' | 'dispatched' | 'completed' | 'failed' | 'blocked';
@@ -136,8 +138,11 @@ export interface OrchestrationTask {
   id: string; title: string; spec: string; deps: string[]; model: string;
   explicitModel?: boolean; repo?: string; explicitRepo?: boolean; worktree: boolean;
   allowStaleBase?: boolean;
-  feature?: string; role?: DevWorkerRole; status: OrchestrationTaskStatus;
+  feature?: string; role?: DevWorkerRole; kind?: TaskKind; status: OrchestrationTaskStatus;
   reviewRound?: number; reviewVerdict?: EffectiveReviewVerdict;
+  specVerdict?: SpecVerdict; qualityVerdict?: QualityVerdict; reviewedHead?: string; outOfScopeNotes?: string[];
+  workerVerdict?: WorkerVerdict; evidenceStatus?: EvidenceAssessment; evidenceFlagged?: boolean; evidenceReason?: string;
+  emptyPatch?: boolean; emptyPatchReason?: string; toolSummary?: string; hasDiffChanges?: boolean;
   pendingGate?: OrchestrationDecisionGate; gateAnswer?: string;
   childSessionId?: string; branch?: string; reused?: boolean; queued?: boolean; queuedItemId?: string;
   attempts: number; maxAttempts: number; result?: string; error?: string; updatedAt: string;
@@ -150,11 +155,33 @@ export interface OrchestrationRun {
 }
 export interface TaskSpecInput {
   id?: string; title: string; brief: string; deps?: string[]; ai?: string; repo?: string;
-  worktree?: boolean; allowStaleBase?: boolean; feature?: string; role?: DevWorkerRole; branch?: string; maxAttempts?: number;
+  worktree?: boolean; allowStaleBase?: boolean; feature?: string; role?: DevWorkerRole; kind?: TaskKind; branch?: string; maxAttempts?: number;
 }
 export interface ChildTurnOutcome {
   ok: boolean; text: string; aborted?: boolean; interrupted?: boolean; usageLimited?: boolean;
   orchTask?: { runId: string; taskId: string };
+  tools?: readonly DevTool[];
+  toolSummary?: string;
+  hasDiffChanges?: boolean;
+}
+export interface OrchestrationTaskSummary extends DevOrchestrationTaskSummary {
+  kind?: TaskKind;
+  workerVerdict?: WorkerVerdict;
+  evidenceStatus?: EvidenceAssessment;
+  evidenceFlagged?: boolean;
+  evidenceReason?: string;
+  emptyPatch?: boolean;
+  hasDiffChanges?: boolean;
+  toolSummary?: string;
+  reviewVerdict?: EffectiveReviewVerdict;
+  reviewVerified?: boolean;
+  specVerdict?: SpecVerdict;
+  qualityVerdict?: QualityVerdict;
+  reviewedHead?: string;
+  outOfScopeNotes?: string[];
+}
+export interface OrchestrationSummary extends DevOrchestrationSummary {
+  tasks?: OrchestrationTaskSummary[];
 }
 
 const loadedProjectId = (loaded: { overlay?: { projectId?: string } | null; summary: { projectId?: string } }) =>
@@ -217,18 +244,32 @@ export function reconcileDag(run: OrchestrationRun, nowIso = new Date().toISOStr
   return { unblocked, blocked, convergence: pending === 0 && ready === 0 && dispatched === 0 ? 'all-done' : ready === 0 && dispatched === 0 && pending > 0 ? 'stuck' : 'active' };
 }
 
-export function summaryOfRun(run: OrchestrationRun): DevOrchestrationSummary {
+export function summaryOfRun(run: OrchestrationRun): OrchestrationSummary {
   const n = (...ss: OrchestrationTaskStatus[]) => run.tasks.filter((t) => ss.includes(t.status)).length;
   return {
     runId: run.id, objective: run.objective, status: run.status, total: run.tasks.length,
     done: n('completed'), active: n('dispatched', 'ready', 'pending'), failed: n('failed'), blocked: n('blocked'),
     ...(run.completedAt ? { completedAt: run.completedAt } : {}),
-    tasks: run.tasks.map((t) => ({
+    tasks: run.tasks.map((t): OrchestrationTaskSummary => ({
       id: t.id, title: t.title, status: t.status, attempts: t.attempts, maxAttempts: t.maxAttempts, deps: [...t.deps],
       ...(t.childSessionId ? { workerSessionId: t.childSessionId } : {}),
       ...(t.feature ? { feature: t.feature } : {}), ...(t.role ? { role: t.role } : {}),
+      ...(t.kind ? { kind: t.kind } : {}),
       ...(t.reused ? { reused: true } : {}), ...(t.branch ? { branch: t.branch } : {}),
       ...(t.repo ? { repo: t.repo } : {}), ...(t.model ? { model: t.model } : {}),
+      ...(t.workerVerdict ? { workerVerdict: t.workerVerdict } : {}),
+      ...(t.evidenceStatus ? { evidenceStatus: t.evidenceStatus } : {}),
+      ...(t.evidenceFlagged ? { evidenceFlagged: true } : {}),
+      ...(t.evidenceReason ? { evidenceReason: clip(maskSecrets(t.evidenceReason), 200) } : {}),
+      ...(t.emptyPatch ? { emptyPatch: true } : {}),
+      ...(typeof t.hasDiffChanges === 'boolean' ? { hasDiffChanges: t.hasDiffChanges } : {}),
+      ...(t.toolSummary ? { toolSummary: clip(maskSecrets(t.toolSummary), 240) } : {}),
+      ...(t.reviewVerdict ? { reviewVerdict: t.reviewVerdict } : {}),
+      ...(t.role === 'review' && t.reviewVerdict ? { reviewVerified: t.reviewVerdict === 'PASS' } : {}),
+      ...(t.specVerdict ? { specVerdict: t.specVerdict } : {}),
+      ...(t.qualityVerdict ? { qualityVerdict: t.qualityVerdict } : {}),
+      ...(t.reviewedHead ? { reviewedHead: t.reviewedHead } : {}),
+      ...(t.outOfScopeNotes?.length ? { outOfScopeNotes: [...t.outOfScopeNotes] } : {}),
       ...(t.error ? { error: clip(maskSecrets(t.error), 200) } : {}),
     })),
   };
@@ -263,16 +304,34 @@ export const OPEN_PR_GUARD = 'Open-PR guard: list every PR opened by this run (P
 export function formatAggregationReport(run: OrchestrationRun): string {
   const s = summaryOfRun(run);
   const lines = run.tasks.map((t) => {
+    const reviewTag = t.role === 'review' && (t.reviewRound || t.reviewVerdict)
+      ? `review${t.reviewRound ? ` round ${t.reviewRound}` : ''} (${t.reviewVerdict === 'UNKNOWN' ? 'UNKNOWN/unverified' : (t.reviewVerdict ?? t.status)})`
+      : '';
     const meta = [
-      t.reviewRound ? `review round ${t.reviewRound} (${t.reviewVerdict ?? t.status})` : '',
+      reviewTag,
+      t.specVerdict ? `spec=${t.specVerdict}` : '',
+      t.qualityVerdict ? `quality=${t.qualityVerdict}` : '',
+      t.reviewedHead ? `head=${t.reviewedHead.slice(0, 12)}` : '',
+      t.kind ? `kind=${t.kind}` : '',
+      t.evidenceStatus ? `evidence=${t.evidenceStatus}${t.evidenceFlagged ? ' [UNVERIFIED]' : ''}` : '',
+      t.workerVerdict ? `verdict=${t.workerVerdict}` : '',
+      t.emptyPatch ? 'empty_patch' : '',
       t.status.toUpperCase(), t.childSessionId ? `session ${t.childSessionId}` : '', t.feature ? `feature ${t.feature}` : '',
       t.reused ? 'reused' : '', t.branch ? `branch ${t.branch}` : '', t.attempts > 0 ? `failures ${t.attempts}/${t.maxAttempts}` : '',
     ].filter(Boolean).join(', ');
     return `- [${t.id}] ${t.title} (${meta}): ${clip(t.status === 'completed' ? (t.result || '(no summary)') : (t.error || '(no error detail)'), 360)}`;
   });
+  const unverifiedReviews = run.tasks.filter((t) => t.role === 'review' && t.reviewVerdict === 'UNKNOWN');
+  const flaggedEvidence = run.tasks.filter((t) => t.evidenceFlagged);
   return [
     `Orchestration run ${run.id} ("${run.objective}") settled as ${run.status}: ${s.done}/${s.total} completed, ${s.failed} failed, ${s.blocked} blocked.`,
     ...lines,
+    ...(unverifiedReviews.length
+      ? [`Unverified review verdict(s): ${unverifiedReviews.map((t) => t.id).join(', ')} returned UNKNOWN (missing explicit VERDICT/SPEC_VERDICT/QUALITY_VERDICT) — do NOT treat as PASS.`]
+      : []),
+    ...(flaggedEvidence.length
+      ? [`Evidence verification flag(s): ${flaggedEvidence.map((t) => `${t.id}=${t.evidenceStatus}`).join(', ')} — verify tool outputs before treating checks as proven.`]
+      : []),
     'Review the evidence per task, verify if anything needs follow-up or integration, and report the outcome to the owner in Korean.',
     ...(cappedReviews(run).length
       ? [`Review round cap reached (${reviewRoundCap(run)}). Stop for an owner decision via ask_owner before any further review or merge.`]
@@ -287,7 +346,17 @@ export function formatOwnerRunSummary(run: OrchestrationRun): string {
   return [
     `${run.status === 'completed' ? '✅' : '⚠️'} 오케스트레이션 "${run.objective}" 완료 (${s.done}/${s.total} 성공${s.failed ? `, ${s.failed} 실패` : ''}${s.blocked ? `, ${s.blocked} 차단` : ''})`,
     ...(cappedReviews(run).length ? [`검수 상한(${reviewRoundCap(run)}회)에 도달해 오너 결정이 필요해요.`] : []),
-    ...run.tasks.map((t) => `- [${tagOf[t.status] ?? t.status}] ${t.title}${t.branch ? ` (${t.branch})` : ''}: ${clip(t.result || t.error || '', 160)}`),
+    ...run.tasks.map((t) => {
+      const badges = [
+        t.role === 'review' && t.reviewVerdict
+          ? (t.reviewVerdict === 'PASS' ? '검수 PASS' : t.reviewVerdict === 'BLOCK' ? '검수 BLOCK' : '검수 미확인(UNKNOWN)')
+          : '',
+        t.reviewedHead ? `head ${t.reviewedHead.slice(0, 7)}` : '',
+        t.evidenceFlagged ? `증거 미검증(${t.evidenceStatus})` : '',
+        t.emptyPatch ? '빈 패치' : '',
+      ].filter(Boolean).join(' · ');
+      return `- [${tagOf[t.status] ?? t.status}] ${t.title}${t.branch ? ` (${t.branch})` : ''}${badges ? ` [${badges}]` : ''}: ${clip(t.result || t.error || '', 160)}`;
+    }),
   ].join('\n');
 }
 
@@ -322,6 +391,7 @@ export function workerPreamble(run: OrchestrationRun, task: OrchestrationTask, p
   const blind = isBlindReview(run, task);
   const deps = dependencyContext(run, task);
   const feature = task.feature && (blind ? blindSlug(task.feature, 'change') : task.feature);
+  const kindNote = !isReadOnlyRole(task.role) ? kindDirective(task.kind) : '';
   return [
     `[Orchestration Run ${run.id} · Task ${taskLabel(run, task)}${feature ? ` · feature:${feature}` : ''}]`,
     `Run objective: ${blind ? redactImplementerIdentity(run.objective) : run.objective}`,
@@ -330,7 +400,9 @@ export function workerPreamble(run: OrchestrationRun, task: OrchestrationTask, p
     ...(task.reviewRound ? [`Review round ${task.reviewRound}/${reviewRoundCap(run)}.`] : []),
     ...(task.role === 'formalize' ? [FORMALIZER_CONTRACT] : []),
     ...(task.role === 'perf' ? [PERF_DEMON_CONTRACT, WORKER_RESULT_CONTRACT] : []),
-    ...(task.role === 'review' ? [REVIEWER_CONTRACT] : []),
+    ...(!isReadOnlyRole(task.role) && task.role !== 'perf' ? [WORKER_RESULT_CONTRACT] : []),
+    ...(kindNote ? [kindNote] : []),
+    ...(task.role === 'review' ? [REVIEWER_CONTRACT, ...((task.reviewRound ?? 0) >= 2 ? [SCOPED_REREVIEW_CONTRACT] : [])] : []),
     ...(principlesBlock ? ['', blind ? redactAuthorship(principlesBlock) : principlesBlock] : []),
     ...(deps ? ['', 'Completed dependencies:', deps] : []),
     '', blind ? redactAuthorship(task.spec) : task.spec,
@@ -393,7 +465,7 @@ export class OrchestrationDesk {
   private load(): void { if (!this.loaded) { this.loaded = true; this.runs = this.store.readSync().runs; } }
   private save(): Promise<void> { this.runs = this.runs.slice(-KEEP_RUNS); return this.store.write({ runs: this.runs }, { pretty: true }); }
 
-  latestSummary(coordinatorSessionId: string): DevOrchestrationSummary | undefined {
+  latestSummary(coordinatorSessionId: string): OrchestrationSummary | undefined {
     this.load();
     const mine = this.runs.filter((r) => r.coordinatorSessionId === coordinatorSessionId);
     return mine.length ? summaryOfRun([...mine].reverse().find((r) => r.status === 'running') ?? mine.at(-1)!) : undefined;
@@ -419,11 +491,11 @@ export class OrchestrationDesk {
       if (!title || !spec) throw new Error(`Task "${id}" requires both "title" and "brief".`);
       const deps = [...new Set((raw.deps ?? []).map(trimStr).filter(Boolean))], repo = resolveTaskRepo(id, trimStr(raw.repo), project, loaded.summary);
       const maxAttempts = typeof raw.maxAttempts === 'number' && Number.isFinite(raw.maxAttempts) ? Math.min(5, Math.max(1, Math.round(raw.maxAttempts))) : DEFAULT_MAX_ATTEMPTS;
-      const feature = normalizeFeatureKey(raw.feature), role = inferWorkerRole({ role: raw.role, id, title }), branch = trimStr(raw.branch) || undefined;
+      const feature = normalizeFeatureKey(raw.feature), role = inferWorkerRole({ role: raw.role, id, title }), kind = normalizeTaskKind(raw.kind), branch = trimStr(raw.branch) || undefined;
       return {
         id, title, spec, deps, model: childModel(raw.ai, parentModel),
         ...(trimStr(raw.ai) ? { explicitModel: true } : {}), ...(repo ? { repo, explicitRepo: true } : {}),
-        ...(feature ? { feature } : {}), role, ...(branch ? { branch } : {}),
+        ...(feature ? { feature } : {}), role, ...(kind ? { kind } : {}), ...(branch ? { branch } : {}),
         worktree: typeof raw.worktree === 'boolean' ? raw.worktree : defaultWorktree,
         ...(raw.allowStaleBase === true ? { allowStaleBase: true } : {}),
         status: deps.length === 0 ? 'ready' : 'pending', attempts: 0, maxAttempts, updatedAt: nowIso,
@@ -649,15 +721,54 @@ export class OrchestrationDesk {
       }
       if (outcome.ok) {
         const text = outcome.text || 'Completed.';
+        const role: DevWorkerRole = hitTask.role ?? 'implement';
         hitTask.status = 'completed';
-        if (hitTask.role === 'review') {
-          hitTask.reviewVerdict = parseReviewResult(text).verdict;
+        if (outcome.toolSummary) hitTask.toolSummary = outcome.toolSummary;
+        if (typeof outcome.hasDiffChanges === 'boolean') hitTask.hasDiffChanges = outcome.hasDiffChanges;
+        if (role === 'review') {
+          const rev = parseReviewResult(text);
+          hitTask.reviewVerdict = rev.verdict;
+          if (rev.specVerdict) hitTask.specVerdict = rev.specVerdict; else delete hitTask.specVerdict;
+          if (rev.qualityVerdict) hitTask.qualityVerdict = rev.qualityVerdict; else delete hitTask.qualityVerdict;
+          if (rev.reviewedHead) hitTask.reviewedHead = rev.reviewedHead; else delete hitTask.reviewedHead;
+          if (rev.outOfScopeNotes.length) hitTask.outOfScopeNotes = rev.outOfScopeNotes; else delete hitTask.outOfScopeNotes;
+          const ev = assessEvidenceDetail(text, outcome.tools, 'review');
+          hitTask.evidenceStatus = ev.status;
+          hitTask.evidenceFlagged = ev.status === 'claimed' || ev.status === 'stale';
+          if (ev.reason) hitTask.evidenceReason = ev.reason;
+          else if (ev.status === 'claimed') hitTask.evidenceReason = 'EVIDENCE에 기재된 검증 명령이 실제 완료된 도구 실행 로그에서 확인되지 않았습니다.';
+          else delete hitTask.evidenceReason;
+          hitTask.emptyPatch = false;
+          delete hitTask.emptyPatchReason;
+          delete hitTask.workerVerdict;
           if (hitTask.reviewVerdict === 'BLOCK') hitTask.status = 'failed';
+        } else {
+          const parsed = parseWorkerResult(text, role);
+          const ev = assessEvidenceDetail(text, outcome.tools, role);
+          const patch = assessCompletionPatch({
+            kind: hitTask.kind,
+            role,
+            tools: outcome.tools,
+            hasDiffChanges: outcome.hasDiffChanges,
+            text,
+          });
+          const readOnlyTask = isReadOnlyRole(role) || hitTask.kind === 'investigate';
+          if (parsed.verdict) hitTask.workerVerdict = parsed.verdict as WorkerVerdict; else delete hitTask.workerVerdict;
+          hitTask.evidenceStatus = ev.status;
+          hitTask.evidenceFlagged = ev.status === 'claimed' || ev.status === 'stale' || (!readOnlyTask && ev.status === 'none');
+          if (ev.reason) hitTask.evidenceReason = ev.reason;
+          else if (ev.status === 'claimed') hitTask.evidenceReason = 'EVIDENCE에 기재된 검증 명령이 실제 완료된 도구 실행 로그에서 확인되지 않았습니다.';
+          else if (!readOnlyTask && ev.status === 'none') hitTask.evidenceReason = '완료 응답에 검증 EVIDENCE 블록이 없습니다.';
+          else delete hitTask.evidenceReason;
+          hitTask.emptyPatch = patch.emptyPatch;
+          if (patch.reason) hitTask.emptyPatchReason = patch.reason; else delete hitTask.emptyPatchReason;
+          if (patch.emptyPatch) hitTask.status = 'failed';
         }
         // Masking a single word after "Author:" first would leave the rest of a multi-word model name.
-        const spec = hitTask.role === 'formalize';
+        const spec = role === 'formalize';
         hitTask.result = spec ? maskSecrets(hitRun.blindReview === false ? text : redactAuthorship(text)).slice(0, 8000) : clip(text, 1200);
         if (hitTask.reviewVerdict === 'BLOCK') hitTask.error = `Review BLOCK: ${hitTask.result}`;
+        else if (hitTask.emptyPatch) hitTask.error = `empty_patch: ${hitTask.emptyPatchReason ?? 'No file edits or git diff changes detected.'}`;
         else delete hitTask.error;
         hitTask.updatedAt = nowIso;
       } else {
@@ -803,7 +914,7 @@ export class OrchestrationDesk {
         const child = t.childSessionId ? childById.get(t.childSessionId) : undefined;
         const feat = t.feature ?? child?.feature, role = t.role ?? child?.workerRole, branch = t.branch ?? child?.branch;
         const archived = child && this.runner.isSessionArchived(child, archivedIds);
-        lines.push(`  - [${t.id}] ${t.title}: ${t.status} (session=${t.childSessionId ?? 'pending'}, live=${t.childSessionId ? this.runner.status(t.childSessionId) : 'none'}, model=${t.model}${feat ? `, feature=${feat}` : ''}${role && role !== 'implement' ? `, role=${role}` : ''}${t.reused ? ', reused=true' : ''}${t.queued ? ', queued=true' : ''}${branch ? `, branch=${branch}` : ''}${fmtPr(t.childSessionId)}${archived ? ', archived=true' : ''}${t.deps.length ? `, deps=${t.deps.join(',')}` : ''}${t.attempts ? `, failures=${t.attempts}/${t.maxAttempts}` : ''})`);
+        lines.push(`  - [${t.id}] ${t.title}: ${t.status} (session=${t.childSessionId ?? 'pending'}, live=${t.childSessionId ? this.runner.status(t.childSessionId) : 'none'}, model=${t.model}${feat ? `, feature=${feat}` : ''}${role && role !== 'implement' ? `, role=${role}` : ''}${t.kind ? `, kind=${t.kind}` : ''}${t.evidenceStatus ? `, evidence=${t.evidenceStatus}${t.evidenceFlagged ? '!' : ''}` : ''}${t.reviewVerdict ? `, review=${t.reviewVerdict}` : ''}${t.specVerdict ? `, spec=${t.specVerdict}` : ''}${t.qualityVerdict ? `, quality=${t.qualityVerdict}` : ''}${t.reviewedHead ? `, head=${t.reviewedHead.slice(0, 12)}` : ''}${t.emptyPatch ? ', empty_patch=true' : ''}${t.reused ? ', reused=true' : ''}${t.queued ? ', queued=true' : ''}${branch ? `, branch=${branch}` : ''}${fmtPr(t.childSessionId)}${archived ? ', archived=true' : ''}${t.deps.length ? `, deps=${t.deps.join(',')}` : ''}${t.attempts ? `, failures=${t.attempts}/${t.maxAttempts}` : ''})`);
       }
     }
     const trackedIds = new Set(runs.flatMap((r) => r.tasks.map((t) => t.childSessionId).filter(Boolean)));
@@ -875,12 +986,15 @@ export class OrchestrationDesk {
     if (!objective || !rawTasks.length) throw new Error('Both "objective" and non-empty "tasks" are required.');
     const tasks: TaskSpecInput[] = rawTasks.map((x) => {
       const r = rec(x);
+      const kind = normalizeTaskKind(r.kind);
       return {
         ...(typeof r.id === 'string' ? { id: r.id } : {}), title: trimStr(r.title), brief: trimStr(r.brief),
         ...(Array.isArray(r.deps) ? { deps: r.deps.filter((d): d is string => typeof d === 'string') } : {}),
         ...(typeof r.ai === 'string' ? { ai: r.ai } : {}), ...(trimStr(r.repo) ? { repo: trimStr(r.repo) } : {}),
         ...(typeof r.worktree === 'boolean' ? { worktree: r.worktree } : {}), ...(r.allowStaleBase === true ? { allowStaleBase: true } : {}), ...(trimStr(r.feature) ? { feature: trimStr(r.feature) } : {}),
-        role: inferWorkerRole({ role: r.role, id: trimStr(r.id), title: trimStr(r.title) }), ...(trimStr(r.branch) ? { branch: trimStr(r.branch) } : {}),
+        role: inferWorkerRole({ role: r.role, id: trimStr(r.id), title: trimStr(r.title) }),
+        ...(kind ? { kind } : {}),
+        ...(trimStr(r.branch) ? { branch: trimStr(r.branch) } : {}),
       };
     });
     const turn = this.runner.liveTurn(sessionId);

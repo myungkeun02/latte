@@ -88,6 +88,7 @@ const ORCHESTRATE_PLAN = {
             worktree: { type: 'boolean', description: 'Isolated git worktree (defaults to project worktree setting, or true).' },
             feature: { type: 'string', description: 'Optional short kebab-case feature slug (e.g. "auto-archive"). Reuses an existing non-archived child for the same feature instead of spawning a duplicate.' },
             role: { type: 'string', enum: ['implement', 'review', 'formalize', 'perf'], description: 'Use implement (default), review, formalize (read-only spec), or perf (benchmark and optimize with cross-vendor review). Review tasks may use a separate session, with at most one open reviewer per feature.' },
+            kind: { type: 'string', enum: ['implement', 'bugfix', 'refactor', 'investigate'], description: 'Optional advisory task kind: implement (default), bugfix (reproduce-before-fix), refactor (pin-behavior), or investigate (read-only; skips empty-patch gate).' },
             branch: { type: 'string', description: 'Optional target git branch name (used for same-repo + same-branch matching when feature is omitted).' },
           },
           required: ['title', 'brief'],
