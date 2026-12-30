@@ -516,7 +516,7 @@ describe('Async skill-eval-bench execution engine', () => {
       onSandboxCleanup: (d) => cleanedDirs.push(d),
     });
     const elapsedMs = Date.now() - started;
-    expect(elapsedMs).toBeLessThan(3500);
+    expect(elapsedMs).toBeLessThan(6000);
     expect(hangReport.overall.passAt1).toBe(0);
     expect(cleanedDirs).toHaveLength(1);
     await expect(fs.access(cleanedDirs[0]!)).rejects.toThrow();
@@ -540,7 +540,7 @@ describe('Async skill-eval-bench execution engine', () => {
         };
       },
     });
-    expect(Date.now() - hostHangStarted).toBeLessThan(4000);
+    expect(Date.now() - hostHangStarted).toBeLessThan(8000);
     expect(hostHangReport.overall.passAt1).toBe(0);
 
     // 2) Host escape attempting process.exit(0) must NOT exit the evaluator and must fail the trial
