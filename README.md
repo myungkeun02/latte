@@ -76,7 +76,7 @@ flowchart TB
     Synth -.-> Evidence
 ```
 
-> The *orchestrate_plan run* works out of the box. The *core API* functions are shipped, exported and tested, but the daemon does not call them yet: you wire them into your own scripts or CI. `.latte/`, `latte init`, the new roles and blind review landed on `main` after `v0.2.0`, so [build from source](#option-b-build-from-source) to use them today.
+> The *orchestrate_plan run* works out of the box. Run Shift-Left gates with `latte check` or use the *core API* in your scripts and CI. `.latte/`, `latte init`, the new roles and blind review landed on `main` after `v0.2.0`, so [build from source](#option-b-build-from-source) to use them today.
 
 ### Repo judgment: `.latte/` and `latte init`
 
@@ -90,6 +90,10 @@ flowchart TB
 | [`.latte/gates.json`](./.latte/gates.json) | Machine-checked rules for the Shift-Left gates |
 
 The three docs are added to the prompt of each `formalize` and `review` task in an `orchestrate_plan` run. The loader caps them at 8 KB in total, refuses symlinks and paths outside the repo, and masks secrets before it clips. `latte init` keeps existing files unless you pass `--force`.
+
+Run `latte check [dir]` to validate the principle caps and gate configuration and scan JS/TS sources. The directory defaults to the current directory. In Git repositories the scan includes tracked and non-ignored untracked sources. Use `--changed [baseRef]` to check tracked changes against a commit (default `HEAD`), including protected paths and secrets in added lines. Stage new files first. The command exits 0 on success and 1 on errors. With `--strict`, warnings also fail the check.
+
+External preflight tools can store exceptions in `.latte/gates.json` under `preflight.waivers`. Each entry needs a rule name, a repo-relative path and a reason, such as `{"rule":"assets","path":"App/Icons","reason":"Generated at build time"}`. These entries leave Latte's built-in gates unchanged. The check never runs `verify.commands`.
 
 ### Worker roles
 
@@ -277,6 +281,10 @@ alias latte="node $PWD/packages/daemon/dist/cli.js"
 ```bash
 # Scaffold .latte/ (three principle docs + gates.json) in a repo; existing files are kept
 latte init path/to/repo          # options: --name <projectName>, --force, --json
+
+# Check the repository or report only changes against a base commit
+latte check path/to/repo
+latte check --changed origin/main --strict --json
 
 # Inspect installed AI CLIs, logins, versions and local sessions
 latte doctor                     # options: --json, --no-scan
