@@ -2,6 +2,7 @@
  * Standalone Zero-Postgres HTTP + SSE + WebSocket App Server for `@ax-devstudio/daemon`.
  */
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import fsSync from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -31,6 +32,57 @@ import { detectTailscaleStatus, type TailscaleStatus } from './tailscale.js';
 
 export const DAEMON_PROTOCOL_VERSION = 2;
 export const DEFAULT_DAEMON_PORT = 47620;
+export const FALLBACK_DAEMON_VERSION = '0.0.0';
+
+declare const __LATTE_DAEMON_VERSION__: string | undefined;
+
+function readVersionFromDisk(pkgPath: string | URL): string | undefined {
+  try {
+    const raw = fsSync.readFileSync(pkgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Missing or invalid package.json at pkgPath.
+  }
+  return undefined;
+}
+
+function readBundledDaemonVersion(): string | undefined {
+  if (typeof __LATTE_DAEMON_VERSION__ === 'string' && __LATTE_DAEMON_VERSION__.trim()) {
+    return __LATTE_DAEMON_VERSION__.trim();
+  }
+  // When bundled by esbuild (`--bundle --platform=node --format=esm`), plain `require('../package.json')`
+  // is statically resolved and inlined from packages/daemon/package.json at bundle time even when
+  // `--define:__LATTE_DAEMON_VERSION__` is not provided.
+  if (typeof require === 'function') {
+    try {
+      const pkg = require('../package.json') as { version?: unknown };
+      if (typeof pkg?.version === 'string' && pkg.version.trim()) {
+        return pkg.version.trim();
+      }
+    } catch {
+      // Not bundled with an inlined package.json.
+    }
+  }
+  return undefined;
+}
+
+/** Reads `@ax-devstudio/daemon` version dynamically from package.json (or build-time bundle metadata) with a safe fallback. */
+export function readDaemonPackageVersion(pkgPath?: string | URL): string {
+  if (pkgPath !== undefined) {
+    return readVersionFromDisk(pkgPath) ?? FALLBACK_DAEMON_VERSION;
+  }
+  if (typeof __LATTE_DAEMON_VERSION__ === 'string' && __LATTE_DAEMON_VERSION__.trim()) {
+    return __LATTE_DAEMON_VERSION__.trim();
+  }
+  return (
+    readVersionFromDisk(new URL('../package.json', import.meta.url)) ??
+    readBundledDaemonVersion() ??
+    FALLBACK_DAEMON_VERSION
+  );
+}
 
 const APP_PREFIX = '/m/v1/app/';
 const PAIR_PATH = /^\/m\/p\/([A-Za-z0-9_-]{1,128})\/app$/;
@@ -273,7 +325,7 @@ async function dispatchRoutes(routes: readonly RouteDef[], base: Omit<RouteCtx, 
 export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
   const startedAt = new Date().toISOString();
   const serverId = opts.serverId ?? randomUUID();
-  const version = opts.version ?? '0.1.0';
+  const version = opts.version ?? readDaemonPackageVersion();
   const userHome = opts.userHome ?? os.homedir();
   const bindHost = opts.host ?? '127.0.0.1';
   const allowRemoteAdmin = opts.allowRemoteAdmin ?? process.env.AX_ALLOW_REMOTE_ADMIN === '1';

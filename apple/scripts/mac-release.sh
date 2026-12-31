@@ -60,11 +60,13 @@ DAEMON_RES="$APP/Contents/Resources/daemon"
 BIN_RES="$APP/Contents/Resources/bin"
 mkdir -p "$DAEMON_RES/agents" "$BIN_RES"
 
+DAEMON_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')).version" "$REPO_DIR/packages/daemon/package.json")"
 pnpm --dir "$REPO_DIR" exec esbuild "$REPO_DIR/packages/daemon/dist/cli.js" \
   --bundle \
   --platform=node \
   --target=node22 \
   --format=esm \
+  --define:__LATTE_DAEMON_VERSION__="\"${DAEMON_VERSION}\"" \
   --outfile="$DAEMON_RES/cli.mjs" \
   --banner:js='import { createRequire as __latteCreateRequire } from "node:module"; const require = __latteCreateRequire(import.meta.url);' \
   --external:node:*
@@ -128,10 +130,10 @@ exec "$NODE_BIN" ${EXTRA_NODE_FLAGS[@]+"${EXTRA_NODE_FLAGS[@]}"} "$RES_DIR/daemo
 EOF
 chmod +x "$BIN_RES/ax-devstudio"
 
-# Smoke-test bundled portable daemon launcher (must print non-empty semver)
+# Smoke-test bundled portable daemon launcher (must match packages/daemon/package.json, never 0.0.0)
 BUNDLED_VER="$("$BIN_RES/ax-devstudio" --version)"
-if [ -z "$BUNDLED_VER" ]; then
-  echo "error: bundled ax-devstudio --version produced empty output" >&2
+if [ -z "$BUNDLED_VER" ] || [ "$BUNDLED_VER" = "0.0.0" ] || [ "$BUNDLED_VER" != "$DAEMON_VERSION" ]; then
+  echo "error: bundled ax-devstudio --version produced unexpected output: '${BUNDLED_VER}' (expected '${DAEMON_VERSION}')" >&2
   exit 1
 fi
 echo "==> Bundled daemon smoke test OK: $BUNDLED_VER"

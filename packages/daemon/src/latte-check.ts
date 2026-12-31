@@ -5,7 +5,7 @@ import {
   isCheckedSource,
   loadLatteGatesConfig,
   loadLattePrinciples,
-  readSourceFiles,
+  readSourceFilesWithCoverage,
   runShiftLeftGates,
 } from '@ax-devstudio/core';
 
@@ -43,7 +43,8 @@ async function sourcePaths(root: string): Promise<string[]> {
 async function scanInputs(root: string, changed: CheckOptions['changed']) {
   if (changed === undefined) {
     // A full scan should not flag unchanged protected paths as edits.
-    return { changedFiles: [], files: await readSourceFiles(root, await sourcePaths(root)), fullScan: true };
+    const { files, coverage } = await readSourceFilesWithCoverage(root, await sourcePaths(root));
+    return { changedFiles: [], files, fileCoverage: coverage, fullScan: true };
   }
   const ref = changed === true ? 'HEAD' : changed;
   const base = (await git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
