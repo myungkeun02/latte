@@ -142,6 +142,11 @@ public enum DevHostPressure: Sendable, Hashable {
     case normal, busy, high
 }
 
+/// What a host's status dot says, from calm to alarming.
+public enum DevHostStatusLevel: Sendable, Hashable {
+    case healthy, offline, warning, critical
+}
+
 /// CPU / RAM telemetry. Every value is nil when the server did not send it, sent nonsense, or the host is offline
 /// (its last reading says nothing about now).
 extension DevHost {
@@ -149,6 +154,9 @@ extension DevHost {
     /// Same limits as the server's offload guard: from here on it stops sending workers to the host.
     static let highLoadPerCore = 1.2
     static let lowFreeMemMb = 2048
+    /// Far past the limits above: the host is barely usable.
+    static let criticalLoadPerCore = 2.0
+    static let criticalFreeMemMb = 1024
 
     private var validLoad: Double? {
         guard online, let l = loadAvg1m, l.isFinite, l >= 0 else { return nil }
@@ -173,6 +181,29 @@ extension DevHost {
     public var isLowMemory: Bool { validFreeMemMb.map { $0 < Self.lowFreeMemMb } ?? false }
     /// High load or low free memory: worth the owner's attention.
     public var hasResourcePressure: Bool { loadPressure == .high || isLowMemory }
+    private var hasCriticalPressure: Bool {
+        (loadPerCore ?? 0) >= Self.criticalLoadPerCore || validFreeMemMb.map { $0 < Self.criticalFreeMemMb } ?? false
+    }
+    /// Connection health and resource pressure in one level, so the dot still warns where the telemetry text is hidden.
+    public var statusLevel: DevHostStatusLevel {
+        if resolvedHealth == "offline" { return .offline }
+        if hasCriticalPressure { return .critical }
+        return hasResourcePressure || isDegraded ? .warning : .healthy
+    }
+
+    /// Order of the host strip, which may only show its first hosts: the filtered host, then pressured ones (worst
+    /// first), then slow or offline ones, then the rest by label.
+    public static func stripOrder(_ hosts: [DevHost], selected: String?) -> [DevHost] {
+        func rank(_ h: DevHost) -> Int {
+            if h.id == selected { return 4 }
+            if h.hasResourcePressure { return h.statusLevel == .critical ? 3 : 2 }
+            return h.statusLevel == .healthy ? 0 : 1
+        }
+        return hosts.map { (rank: rank($0), host: $0) }.sorted { a, b in
+            if a.rank != b.rank { return a.rank > b.rank }
+            return (a.host.label, a.host.id) < (b.host.label, b.host.id)
+        }.map(\.host)
+    }
 
     /// "부하 2.2/11" (load / cores), or "부하 2.2" when the core count is unknown.
     public var loadLabel: String? {

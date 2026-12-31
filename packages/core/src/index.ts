@@ -34,6 +34,12 @@ export {
   type DevHealthDetail,
 } from './dev-studio/service.js';
 export {
+  HostMetricsReader,
+  parseVmStatAvailableMb,
+  type HostMetrics,
+  type HostMetricsDeps,
+} from './dev-studio/internal/host-metrics.js';
+export {
   DevHub,
   HOST_ID_RE,
   COLLAB_CARD_RE,
