@@ -117,8 +117,9 @@ struct DevAttentionRow: View {
     @State private var busy = false
 
     var body: some View {
-        let session = dev.session(item.sessionId)
-        let isVirtualTrigger = item.kind == .botTrigger || item.sessionId.hasPrefix("trigger:")
+        let validSessionId = DevListSelectionGuard.validSessionId(item.sessionId)
+        let session = validSessionId.flatMap { dev.session($0) }
+        let isVirtualTrigger = item.kind == .botTrigger || validSessionId == nil
         let rowHeader = HStack(alignment: .top, spacing: 10) {
             Image(systemName: item.kind.symbol)
                 .font(.subheadline.weight(.semibold))

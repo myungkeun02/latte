@@ -935,7 +935,7 @@ public final class DevStore {
     // MARK: - Detail & Session Streams
 
     public func open(_ id: String) async {
-        guard let client = client() else { return }
+        guard let id = DevListSelectionGuard.validSessionId(id), let client = client() else { return }
         let connGen = connectionGen, gen = nextRequestSeq()
         openLoadGen[id] = gen
         touchOpened(id); trimLive(keeping: id)

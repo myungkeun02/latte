@@ -100,6 +100,10 @@ public enum MarkdownSelectionNormalizer {
     private static let terminalCodeRegex = try? NSRegularExpression(
         pattern: "\u{1B}?\\[[0-9;]{1,6}m"
     )
+    private static let bareHttpURLRegex = try? NSRegularExpression(
+        pattern: #"https?://[^\s<>)\]"'`]+"#,
+        options: [.caseInsensitive]
+    )
 
     /// Strips ANSI SGR terminal color/formatting escape sequences.
     public static func stripTerminalCodes(_ text: String) -> String {
@@ -329,12 +333,40 @@ public enum MarkdownSelectionNormalizer {
         return segments
     }
 
-    /// Parses inline Markdown syntax while preserving explicit whitespace and line breaks.
+    /// Parses inline Markdown syntax while preserving explicit whitespace and line breaks,
+    /// and auto-links bare `http://` / `https://` URLs (including `localhost`, `127.0.0.1`, `[::1]`)
+    /// outside existing links and inline code spans.
     public static func parseInlineAttributed(_ markdown: String) -> AttributedString {
-        (try? AttributedString(
+        var out = (try? AttributedString(
             markdown: markdown,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         )) ?? AttributedString(markdown)
+        let plain = String(out.characters)
+        guard plain.contains("://"), let regex = bareHttpURLRegex else { return out }
+        let ns = plain as NSString
+        let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard var range = Range(match.range, in: plain) else { continue }
+            var token = String(plain[range])
+            while let last = token.last, ".,;:!?".contains(last) {
+                token.removeLast()
+                range = range.lowerBound..<plain.index(before: range.upperBound)
+            }
+            guard !token.isEmpty,
+                  let url = URL(string: token),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let lo = AttributedString.Index(range.lowerBound, within: out),
+                  let hi = AttributedString.Index(range.upperBound, within: out) else {
+                continue
+            }
+            let span = lo..<hi
+            if out[span].runs.contains(where: { $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true }) {
+                continue
+            }
+            out[span].link = url
+        }
+        return out
     }
 
     /// Flattens inline Markdown formatting (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`)

@@ -6,10 +6,23 @@ import AppKit
 import UIKit
 #endif
 
+/// Environment action allowing views like `DevSessionView` to intercept local dev / hub preview links
+/// tapped inside `MarkdownView` and route them into the built-in `DevBrowserPreviewView`.
+struct OpenDevPreviewURLAction: Sendable {
+    private let handler: @MainActor @Sendable (URL) -> Bool
+    init(_ handler: @escaping @MainActor @Sendable (URL) -> Bool = { _ in false }) { self.handler = handler }
+    @MainActor func callAsFunction(_ url: URL) -> Bool { handler(url) }
+}
+
+extension EnvironmentValues {
+    @Entry var openDevPreviewURL: OpenDevPreviewURLAction? = nil
+}
+
 /// Block-level markdown renderer with hoisted regexes, continuous drag-select rich text segments,
 /// aligned `Grid` tables, syntax-highlighted code blocks, `:line` workspace file jumps, and inline image gallery previews.
 struct MarkdownView: View {
     @Environment(\.openFile) private var openFile
+    @Environment(\.openDevPreviewURL) private var openDevPreviewURL
     @Environment(AppStore.self) private var store: AppStore?
     var text: String
     var compact = false
@@ -61,7 +74,7 @@ struct MarkdownView: View {
                 compact: compact,
                 textColor: textColor,
                 onOpenLink: { url in
-                    if case .systemAction = handleLink(url) {
+                    if resolveLink(url) == .systemAction {
                         #if os(macOS)
                         NSWorkspace.shared.open(url)
                         #else
@@ -143,13 +156,21 @@ struct MarkdownView: View {
 
     // MARK: - Link & path resolution
 
+    private enum LinkDisposition { case handled, systemAction, discarded }
+
     @MainActor
-    private func handleLink(_ url: URL) -> OpenURLAction.Result {
+    private func resolveLink(_ url: URL) -> LinkDisposition {
+        if let openDevPreviewURL, openDevPreviewURL(url) {
+            return .handled
+        }
         guard url.scheme == nil || url.isFileURL else { return .systemAction }
         guard (url.host ?? "").isEmpty || url.host == "localhost" else { return .discarded }
         let rawPath = url.path(percentEncoded: false)
         let targetLine = Self.extractLineNumber(from: rawPath)
-        guard let resolvedPath = Self.resolveWorkspacePath(rawPath, baseDirectory: baseDirectory) else { return MarkdownLinkOpener.open(url) }
+        guard let resolvedPath = Self.resolveWorkspacePath(rawPath, baseDirectory: baseDirectory) else {
+            _ = MarkdownLinkOpener.open(url)
+            return .handled
+        }
         #if os(macOS)
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: resolvedPath, isDirectory: &isDir) {
@@ -162,7 +183,17 @@ struct MarkdownView: View {
             openFile(.single(descriptor, line: targetLine))
             return .handled
         }
-        return MarkdownLinkOpener.open(url)
+        _ = MarkdownLinkOpener.open(url)
+        return .handled
+    }
+
+    @MainActor
+    private func handleLink(_ url: URL) -> OpenURLAction.Result {
+        switch resolveLink(url) {
+        case .handled: .handled
+        case .systemAction: .systemAction
+        case .discarded: .discarded
+        }
     }
 
     static func extractLineNumber(from raw: String) -> Int? {

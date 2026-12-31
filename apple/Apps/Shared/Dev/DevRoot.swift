@@ -57,7 +57,10 @@ struct DevRoot: View {
         NavigationStack {
             DevListView(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId, newSessionProject: $newSessionProject, embedded: false)
                 .reservesTabBar()
-                .navigationDestination(item: Binding(get: { router.devSession.map(RoomRef.init) }, set: { router.devSession = $0?.id })) { ref in
+                .navigationDestination(item: Binding(
+                    get: { DevListSelectionGuard.validSessionId(router.devSession).map(RoomRef.init) },
+                    set: { router.devSession = DevListSelectionGuard.sanitizeSelectionUpdate(candidate: $0?.id, current: router.devSession) }
+                )) { ref in
                     DevSessionView(sessionId: ref.id, onOpenFanout: { activeFanoutId = $0 }).id(ref.id)
                 }
         }
@@ -65,7 +68,7 @@ struct DevRoot: View {
 
     var desktopDetail: some View {
         NavigationStack {
-            if let id = router.devSession { DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: false).id(id) }
+            if let id = DevListSelectionGuard.validSessionId(router.devSession) { DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: false).id(id) }
             else { DevOverview(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId, newSessionProject: $newSessionProject) }
         }.frame(minWidth: 0, maxWidth: .infinity)
     }
@@ -81,7 +84,7 @@ struct DevRoot: View {
             #endif
             Divider()
             NavigationStack {
-                if let id = router.devSession { DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: true).id(id) }
+                if let id = DevListSelectionGuard.validSessionId(router.devSession) { DevSessionView(sessionId: id, onOpenFanout: { activeFanoutId = $0 }, hasListColumn: true).id(id) }
                 else { DevOverview(newSession: $newSession, showPrune: $showPrune, showIssues: $showIssues, activeFanoutId: $activeFanoutId, newSessionProject: $newSessionProject) }
             }.frame(minWidth: 0, maxWidth: .infinity)
         }.frame(minWidth: 0, maxWidth: .infinity)
@@ -216,7 +219,7 @@ struct DevOverview: View {
 
     @ViewBuilder private func focusRow(_ item: FocusItem) -> some View {
         switch item {
-        case .ask(let ask): OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? "", compact: true, showOpenSession: true)
+        case .ask(let ask): OwnerAskCard(ask: ask, sessionId: DevListSelectionGuard.resolveSessionId(for: ask) ?? "", compact: true, showOpenSession: true)
         case .attention(let attn): DevAttentionRow(item: attn).padding(12).card(cornerRadius: 12, tint: attn.urgent ? .orange : nil)
         case .fanout(let g):
             Button { activeFanoutId = g.id } label: {
@@ -509,7 +512,7 @@ struct DevListView: View {
                     if isCompactLandscape && showIdleHint { Label("지금 진행 중이거나 확인이 필요한 세션은 없어요", systemImage: "checkmark.circle").font(.caption).foregroundStyle(.secondary).padding(.horizontal, Self.edge) }
                 }
                 .listRowInsets(EdgeInsets(top: isCompactLandscape ? 0 : 4, leading: 0, bottom: isCompactLandscape ? 0 : 4, trailing: 0))
-                .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                .listRowBackground(Color.clear).listRowSeparator(.hidden).selectionDisabled(true)
             }.horizontalSectionMarginsZero()
 
             if let e = dev.error, dev.loadedOnce {
@@ -519,6 +522,7 @@ struct DevListView: View {
                         VStack(alignment: .leading, spacing: 2) { Text("새 목록을 받지 못했어요").font(.subheadline.weight(.semibold)); Text("마지막으로 받은 목록이에요 · \(e)").font(.caption).foregroundStyle(.secondary).lineLimit(2) }
                         Spacer(); Button("다시 시도") { Task { await dev.reload() } }.buttonStyle(.glass).controlSize(.small)
                     }
+                    .selectionDisabled(true)
                 }
             }
 
@@ -526,13 +530,17 @@ struct DevListView: View {
             case .needsYou:
                 if !openAsks.isEmpty {
                     Section {
-                        ForEach(openAsks) { OwnerAskCard(ask: $0, sessionId: $0.sessionId ?? "", compact: true, showOpenSession: true).listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)).listRowBackground(Color.clear).listRowSeparator(.hidden) }
+                        ForEach(openAsks) {
+                            OwnerAskCard(ask: $0, sessionId: DevListSelectionGuard.resolveSessionId(for: $0) ?? "", compact: true, showOpenSession: true)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                                .listRowBackground(Color.clear).listRowSeparator(.hidden).selectionDisabled(true)
+                        }
                     } header: { Label("확인이 필요해요 \(openAsks.count)", systemImage: "questionmark.bubble.fill").foregroundStyle(.teal) }
                 }
                 Section {
-                    ForEach(remainingAttn) { DevAttentionRow(item: $0) }
+                    ForEach(remainingAttn) { DevAttentionRow(item: $0).selectionDisabled(true) }
                     if remainingAttn.isEmpty && openAsks.isEmpty {
-                        EmptyState(title: "지금 확인이 필요한 항목이 없어요", symbol: "checkmark.circle", detail: "에이전트 질문, 권한 승인, PR 머지, 하위 세션 제안, 중단 재개, 한도 대기가 여기에 모여요.").listRowBackground(Color.clear)
+                        EmptyState(title: "지금 확인이 필요한 항목이 없어요", symbol: "checkmark.circle", detail: "에이전트 질문, 권한 승인, PR 머지, 하위 세션 제안, 중단 재개, 한도 대기가 여기에 모여요.").listRowBackground(Color.clear).selectionDisabled(true)
                     }
                 } header: {
                     if !remainingAttn.isEmpty || !openAsks.isEmpty {
@@ -540,37 +548,45 @@ struct DevListView: View {
                     }
                 }
                 if !attn.snoozed.isEmpty {
-                    Section(isExpanded: $showSnoozed) { ForEach(attn.snoozed) { DevAttentionRow(item: $0, isSnoozed: true) } } header: { Label("미뤄 둔 항목 \(attn.snoozed.count)", systemImage: "moon.zzz") }
+                    Section(isExpanded: $showSnoozed) { ForEach(attn.snoozed) { DevAttentionRow(item: $0, isSnoozed: true).selectionDisabled(true) } } header: { Label("미뤄 둔 항목 \(attn.snoozed.count)", systemImage: "moon.zzz") }
                 }
             case .orchestration:
                 let orchGroups = dev.orchestrationGroups.filter { search.isEmpty || matches($0.coordinator) || $0.workers.contains(where: matches) }
                 Section {
-                    ForEach(orchGroups) { g in DevOrchestrationCard(coordinator: g.coordinator, summary: g.summary, workers: g.workers).listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)).listRowBackground(Color.clear).listRowSeparator(.hidden) }
-                    if orchGroups.isEmpty { EmptyState(title: "오케스트레이션 트리가 없어요", symbol: "point.3.connected.trianglepath.dotted").listRowBackground(Color.clear) }
+                    ForEach(orchGroups) { g in
+                        DevOrchestrationCard(coordinator: g.coordinator, summary: g.summary, workers: g.workers)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                            .listRowBackground(Color.clear).listRowSeparator(.hidden).selectionDisabled(true)
+                    }
+                    if orchGroups.isEmpty { EmptyState(title: "오케스트레이션 트리가 없어요", symbol: "point.3.connected.trianglepath.dotted").listRowBackground(Color.clear).selectionDisabled(true) }
                 } header: { if !orchGroups.isEmpty { Text("코디네이터 → 워커 \(orchGroups.count)") } }
             case .live:
                 let live = liveWorkingTree
                 Section {
                     ForEach(workingRows(live)) { workingTreeRow($0) }
-                    if live.roots.isEmpty { EmptyState(title: "지금 진행 중인 세션이 없어요", symbol: "moon.zzz").listRowBackground(Color.clear) }
+                    if live.roots.isEmpty { EmptyState(title: "지금 진행 중인 세션이 없어요", symbol: "moon.zzz").listRowBackground(Color.clear).selectionDisabled(true) }
                 } header: { if !live.roots.isEmpty { Label("작업 중 \(live.roots.count)", systemImage: "bolt.fill").foregroundStyle(.green) } }
             case .failed:
                 let rows = phaseRows
                 Section {
                     ForEach(rows) { row($0, showRepo: true, parentTitle: $0.parentId.map(parentTitle)) }
-                    if rows.isEmpty { EmptyState(title: "오류로 멈춘 세션이 없어요", symbol: "checkmark.circle").listRowBackground(Color.clear) }
+                    if rows.isEmpty { EmptyState(title: "오류로 멈춘 세션이 없어요", symbol: "checkmark.circle").listRowBackground(Color.clear).selectionDisabled(true) }
                 } header: { if !rows.isEmpty { Text("오류로 멈춤 \(rows.count)") } }
             case .all:
                 if !openAsks.isEmpty && search.isEmpty && folderFilter.isEmpty {
                     Section {
-                        ForEach(openAsks.prefix(4)) { OwnerAskCard(ask: $0, sessionId: $0.sessionId ?? "", compact: true, showOpenSession: true).listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12)).listRowBackground(Color.clear).listRowSeparator(.hidden) }
-                        if openAsks.count > 4 { Button("열린 질문 모두 보기 (\(openAsks.count)건)") { withAnimation(.snappy) { show = .needsYou } }.font(.footnote.weight(.semibold)).foregroundStyle(.teal) }
+                        ForEach(openAsks.prefix(4)) {
+                            OwnerAskCard(ask: $0, sessionId: DevListSelectionGuard.resolveSessionId(for: $0) ?? "", compact: true, showOpenSession: true)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+                                .listRowBackground(Color.clear).listRowSeparator(.hidden).selectionDisabled(true)
+                        }
+                        if openAsks.count > 4 { Button("열린 질문 모두 보기 (\(openAsks.count)건)") { withAnimation(.snappy) { show = .needsYou } }.font(.footnote.weight(.semibold)).foregroundStyle(.teal).selectionDisabled(true) }
                     } header: { Label("확인이 필요해요 \(openAsks.count)", systemImage: "questionmark.bubble.fill").foregroundStyle(.teal) }
                 }
                 if !remainingAttn.isEmpty && search.isEmpty && folderFilter.isEmpty {
                     Section {
-                        ForEach(remainingAttn.prefix(5)) { DevAttentionRow(item: $0) }
-                        if remainingAttn.count > 5 { Button("확인 필요 모두 보기 (\(remainingAttn.count)건)") { withAnimation(.snappy) { show = .needsYou } }.font(.footnote.weight(.semibold)) }
+                        ForEach(remainingAttn.prefix(5)) { DevAttentionRow(item: $0).selectionDisabled(true) }
+                        if remainingAttn.count > 5 { Button("확인 필요 모두 보기 (\(remainingAttn.count)건)") { withAnimation(.snappy) { show = .needsYou } }.font(.footnote.weight(.semibold)).selectionDisabled(true) }
                     } header: {
                         HStack {
                             Label("확인 필요 \(remainingAttn.count)", systemImage: "hand.raised.fill").foregroundStyle(.orange); Spacer()
@@ -591,12 +607,12 @@ struct DevListView: View {
                                     VStack(alignment: .leading, spacing: 2) { Text(g.title).font(.subheadline.weight(.semibold)).lineLimit(1); Text("\(g.variants.count)개 에이전트 · \(g.statusLabel)").font(.caption2).foregroundStyle(.secondary) }
                                     Spacer(); Pill(text: "나란히 비교", tint: .indigo)
                                 }
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.plain).selectionDisabled(true)
                         }
                     } header: { Label("병렬 비교 \(activeFanouts.count)", systemImage: "rectangle.split.2x1").foregroundStyle(.indigo) }
                 }
                 if showWorkingSection { Section { ForEach(workingRows(working)) { workingTreeRow($0) } } header: { Label("작업 중 \(working.roots.count)", systemImage: "bolt.fill").foregroundStyle(.green) } }
-                if !isCompactLandscape && showIdleHint { Label("지금 진행 중이거나 확인이 필요한 세션은 없어요", systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear) }
+                if !isCompactLandscape && showIdleHint { Label("지금 진행 중이거나 확인이 필요한 세션은 없어요", systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary).listRowBackground(Color.clear).selectionDisabled(true) }
                 ForEach(groups, id: \.key) { groupSection($0) }
                 if !archivedSessions.isEmpty && search.isEmpty {
                     Section(isExpanded: $showArchived) { ForEach(DevTree(archivedSessions).rows(collapsed: collapsedTrees)) { treeRow($0, showRepo: true).opacity(0.7) } } header: { Label("보관함 \(archivedSessions.count)", systemImage: "archivebox") }
@@ -606,9 +622,9 @@ struct DevListView: View {
             if dev.loadedOnce && dev.nextCursor == nil && search.isEmpty {
                 Button { dev.showHidden.toggle(); Task { await dev.reload() } } label: {
                     Label(dev.showHidden ? "숨긴 세션 다시 숨기기" : "숨긴 세션 보기", systemImage: dev.showHidden ? "eye.slash" : "eye").font(.footnote.weight(.semibold)).frame(maxWidth: .infinity)
-                }.buttonStyle(.borderless).listRowBackground(Color.clear)
+                }.buttonStyle(.borderless).listRowBackground(Color.clear).selectionDisabled(true)
             }
-            if dev.nextCursor != nil { HStack { Spacer(); ProgressView(); Spacer() }.onAppear { Task { await dev.loadMore() } } }
+            if dev.nextCursor != nil { HStack { Spacer(); ProgressView(); Spacer() }.selectionDisabled(true).onAppear { Task { await dev.loadMore() } } }
             emptyListFallbackSections
         }
         #if os(macOS)
@@ -656,7 +672,7 @@ struct DevListView: View {
             VStack(spacing: 12) {
                 EmptyState(title: "이 폴더에 보이는 세션이 없어요", symbol: "folder", detail: search.isEmpty ? nil : "찾는 말도 함께 확인해 주세요.")
                 Button("모든 폴더 보기") { folderFilter = "" }.buttonStyle(.borderedProminent)
-            }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            }.frame(maxWidth: .infinity).listRowBackground(Color.clear).selectionDisabled(true)
         } else if show == .all && dev.loadedOnce && !dev.sessions.isEmpty && !search.isEmpty && groups.isEmpty {
             VStack(spacing: 12) {
                 EmptyState(title: "찾는 세션이 없어요", symbol: "magnifyingglass", detail: "다른 검색어를 입력하거나 Enter로 서버 전체에서 찾아 보세요.")
@@ -664,7 +680,7 @@ struct DevListView: View {
                     Button("서버 전체 검색", action: submitServerSearch).buttonStyle(.glassProminent)
                     Button("검색 지우기") { search = ""; if !dev.query.isEmpty { dev.query = ""; Task { await dev.reload() } } }.buttonStyle(.glass)
                 }
-            }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            }.frame(maxWidth: .infinity).listRowBackground(Color.clear).selectionDisabled(true)
         }
         if dev.loadedOnce && dev.sessions.isEmpty {
             let narrowed = dev.hostFilter != nil || dev.sourceFilter != nil
@@ -672,13 +688,13 @@ struct DevListView: View {
                 EmptyState(title: !search.isEmpty ? "찾는 세션이 없어요" : narrowed ? "이 조건에 맞는 세션이 없어요" : "세션이 없어요",
                            symbol: "chevron.left.forwardslash.chevron.right", detail: search.isEmpty && !narrowed ? "새 세션을 만들어 보세요." : nil)
                 if narrowed { Button("필터 지우기") { dev.hostFilter = nil; dev.sourceFilter = nil; Task { await reloadAll() } }.buttonStyle(.borderedProminent) }
-            }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            }.frame(maxWidth: .infinity).listRowBackground(Color.clear).selectionDisabled(true)
         }
         if !dev.loadedOnce && !dev.loading, let e = dev.error {
             VStack(spacing: 12) {
                 EmptyState(title: "세션 목록을 받지 못했어요", symbol: "wifi.exclamationmark", detail: e)
                 Button("다시 시도") { Task { await dev.reload() } }.buttonStyle(.borderedProminent)
-            }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+            }.frame(maxWidth: .infinity).listRowBackground(Color.clear).selectionDisabled(true)
         }
     }
 
@@ -848,8 +864,8 @@ struct DevListView: View {
         Section(isExpanded: Binding(get: { !collapsedFolders.contains(g.key) || !search.isEmpty || !folderFilter.isEmpty }, set: { setFolderCollapsed(g.key, !$0) })) {
             ForEach(g.rows) { treeRow($0, showRepo: g.custom || g.key.hasPrefix("project:")) }
             if g.rows.isEmpty {
-                if g.key.hasPrefix("project:") { Label("아직 세션이 없어요. + 를 눌러 이 프로젝트에서 시작하세요.", systemImage: "plus.circle").font(.footnote).foregroundStyle(.secondary) }
-                else { emptyFolderRow(g) }
+                if g.key.hasPrefix("project:") { Label("아직 세션이 없어요. + 를 눌러 이 프로젝트에서 시작하세요.", systemImage: "plus.circle").font(.footnote).foregroundStyle(.secondary).selectionDisabled(true) }
+                else { emptyFolderRow(g).selectionDisabled(true) }
             }
         } header: {
             RepoHeader(name: g.name, sessions: g.all, custom: g.custom, project: project, onNew: { newSessionProject = $0; newSession = true }, onEdit: { editingProject = $0 })
@@ -1054,8 +1070,10 @@ struct DevSessionRow: View {
                     let kindLabel = w.isOwnerAsk ? "에이전트 질문" : (w.isProposal ? "하위 세션 제안" : "허락 요청")
                     Text("확인 필요 · \(kindLabel): \(w.title)\(w.count > 1 ? " 외 \(w.count - 1)건" : "")").font(.caption.weight(.medium)).foregroundStyle(w.isOwnerAsk ? .teal : .orange).lineLimit(1)
                 } else {
-                    (Text(Image(systemName: rolledUpLive ? "bolt.fill" : phase.symbol)).foregroundStyle(stateColor) + Text(" \(rolledUpLive ? "작업 중" : label)").fontWeight(.semibold).foregroundStyle(stateColor)
-                        + Text(" · \(session.displayLine)").foregroundStyle(.secondary)).font(.caption).lineLimit(1)
+                    let icon = Text(Image(systemName: rolledUpLive ? "bolt.fill" : phase.symbol)).foregroundStyle(stateColor)
+                    let status = Text(" \(rolledUpLive ? "작업 중" : label)").fontWeight(.semibold).foregroundStyle(stateColor)
+                    let summary = Text(" · \(session.displayLine)").foregroundStyle(.secondary)
+                    Text("\(icon)\(status)\(summary)").font(.caption).lineLimit(1)
                 }
                 if hasBadges {
                     TodoFlow(spacing: 5, lineSpacing: 4) {
