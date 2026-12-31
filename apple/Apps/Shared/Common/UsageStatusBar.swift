@@ -26,6 +26,39 @@ extension DevHost {
         default: .gray
         }
     }
+    var loadTint: Color {
+        switch loadPressure {
+        case .high?: .red
+        case .busy?: .orange
+        default: .secondary
+        }
+    }
+    /// " · 부하 2.2/11 · 여유 5.6GB" after a host's name in a menu; empty without telemetry.
+    var telemetryMenuSuffix: String { telemetryLabel.map { " · \($0)" } ?? "" }
+}
+
+/// "부하 2.2/11 · 여유 5.6GB", each part tinted only while it is under pressure. Draws nothing without telemetry.
+struct HostTelemetryText: View {
+    var host: DevHost
+    /// Only the parts under pressure (tight rows).
+    var alertsOnly = false
+
+    var body: some View {
+        let load = !alertsOnly || host.loadPressure == .high ? host.loadLabel : nil
+        let memory = !alertsOnly || host.isLowMemory ? host.freeMemLabel : nil
+        if load != nil || memory != nil {
+            HStack(spacing: 3) {
+                if let load { Text(load).foregroundStyle(host.loadTint) }
+                if load != nil, memory != nil { Text("·").foregroundStyle(.tertiary) }
+                if let memory { Text(memory).foregroundStyle(host.isLowMemory ? Color.red : .secondary) }
+            }
+            .font(.caption2.monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(host.telemetryDetail ?? "")
+        }
+    }
 }
 
 /// Thin compatibility alias over `StudioMeter` so every rate-limit bar shares one implementation.
@@ -242,17 +275,25 @@ struct HostHealthStrip: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     var edge: CGFloat = 0
 
+    /// How much CPU/RAM telemetry the chips carry; the first level that fits every host wins.
+    private enum Telemetry { case full, alerts, none }
+
     private var shouldShow: Bool {
         guard !dev.hosts.isEmpty else { return false }
         if sizeClass != .compact { return true }
-        return dev.hostFilter != nil || dev.hosts.contains { !$0.online || $0.isDegraded }
+        return dev.hostFilter != nil || dev.hosts.contains { !$0.online || $0.isDegraded || $0.hasResourcePressure }
     }
 
     var body: some View {
         if shouldShow {
             let workingByHost = Dictionary(dev.fleetStats().hostStats.map { ($0.host.id, $0.working) }, uniquingKeysWith: { a, _ in a })
             HStack(spacing: 6) {
+                // Telemetry gives way before any host chip collapses.
                 ViewThatFits(in: .horizontal) {
+                    if dev.hosts.contains(where: { $0.telemetryLabel != nil }) {
+                        hostChipsRow(maxVisible: dev.hosts.count, workingByHost: workingByHost, telemetry: .full)
+                        hostChipsRow(maxVisible: dev.hosts.count, workingByHost: workingByHost, telemetry: .alerts)
+                    }
                     hostChipsRow(maxVisible: dev.hosts.count, workingByHost: workingByHost)
                     hostChipsRow(maxVisible: 2, workingByHost: workingByHost)
                     hostChipsRow(maxVisible: 1, workingByHost: workingByHost)
@@ -294,10 +335,10 @@ struct HostHealthStrip: View {
         }
     }
 
-    private func hostChipsRow(maxVisible: Int, workingByHost: [String: Int]) -> some View {
+    private func hostChipsRow(maxVisible: Int, workingByHost: [String: Int], telemetry: Telemetry = .none) -> some View {
         let ordered = dev.hosts.sorted { a, b in
-            let aPri = (dev.hostFilter == a.id ? 2 : 0) + ((!a.online || a.isDegraded) ? 1 : 0)
-            let bPri = (dev.hostFilter == b.id ? 2 : 0) + ((!b.online || b.isDegraded) ? 1 : 0)
+            let aPri = (dev.hostFilter == a.id ? 2 : 0) + ((!a.online || a.isDegraded || a.hasResourcePressure) ? 1 : 0)
+            let bPri = (dev.hostFilter == b.id ? 2 : 0) + ((!b.online || b.isDegraded || b.hasResourcePressure) ? 1 : 0)
             return aPri != bPri ? aPri > bPri : a.label < b.label
         }
         let shown = Array(ordered.prefix(maxVisible))
@@ -318,6 +359,7 @@ struct HostHealthStrip: View {
                             Text(h.latencyLabel).font(.caption2.monospacedDigit())
                                 .foregroundStyle(h.isDegraded ? .orange : .secondary)
                         }
+                        if telemetry != .none { HostTelemetryText(host: h, alertsOnly: telemetry == .alerts) }
                         if working > 0 {
                             Text("· 일 \(working)").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(.green)
                         }
@@ -326,13 +368,13 @@ struct HostHealthStrip: View {
                     .background(Capsule().fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
-                .help("\(h.label)\(h.online ? "" : " (연결 끊김)")\(h.latencyLabel.isEmpty ? "" : " · \(h.latencyLabel)")")
+                .help("\(h.label)\(h.online ? "" : " (연결 끊김)")\(h.latencyLabel.isEmpty ? "" : " · 응답 시간 \(h.latencyLabel)")\(h.telemetryDetail.map { " · \($0)" } ?? "")\(working > 0 ? " · 작업 중인 메인 세션 \(working)개" : "")\n누르면 이 맥의 세션만 봐요\(selected ? " (다시 누르면 전체)" : "").")
             }
             if hidden > 0 {
                 Menu {
                     ForEach(Array(ordered.dropFirst(maxVisible))) { h in
                         Button { toggleHostFilter(h.id) } label: {
-                            Label("\(h.label)\(h.latencyLabel.isEmpty ? "" : " · \(h.latencyLabel)")",
+                            Label("\(h.label)\(h.latencyLabel.isEmpty ? "" : " · \(h.latencyLabel)")\(h.telemetryMenuSuffix)",
                                   systemImage: dev.hostFilter == h.id ? "checkmark" : "server.rack")
                         }
                     }

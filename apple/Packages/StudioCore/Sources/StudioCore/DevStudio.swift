@@ -110,6 +110,13 @@ public struct DevHost: Decodable, Sendable, Hashable, Identifiable {
     public var uptimeSec: Int?
     public var health: String?
     public var lastError: String?
+    /// 1-minute load average (nil on older servers, like the three below).
+    public var loadAvg1m: Double?
+    /// Logical CPU cores.
+    public var cpuCount: Int?
+    public var totalMemMb: Int?
+    /// Memory available to new work, in MB.
+    public var freeMemMb: Int?
 
     public var isDegraded: Bool { online && (health == "degraded" || (latencyMs ?? 0) >= 1500) }
     public var resolvedHealth: String {
@@ -130,8 +137,112 @@ public struct DevHost: Decodable, Sendable, Hashable, Identifiable {
     }
 }
 
+/// How hard a host's CPU works, from its 1-minute load average per core.
+public enum DevHostPressure: Sendable, Hashable {
+    case normal, busy, high
+}
+
+/// CPU / RAM telemetry. Every value is nil when the server did not send it, sent nonsense, or the host is offline
+/// (its last reading says nothing about now).
+extension DevHost {
+    static let busyLoadPerCore = 0.8
+    /// Same limits as the server's offload guard: from here on it stops sending workers to the host.
+    static let highLoadPerCore = 1.2
+    static let lowFreeMemMb = 2048
+
+    private var validLoad: Double? {
+        guard online, let l = loadAvg1m, l.isFinite, l >= 0 else { return nil }
+        return l
+    }
+    private var validCpuCount: Int? { cpuCount.flatMap { $0 > 0 ? $0 : nil } }
+    private var validTotalMemMb: Int? { totalMemMb.flatMap { $0 > 0 ? $0 : nil } }
+    private var validFreeMemMb: Int? {
+        guard online, let free = freeMemMb, free >= 0 else { return nil }
+        return validTotalMemMb.map { min($0, free) } ?? free
+    }
+
+    public var loadPerCore: Double? {
+        guard let load = validLoad, let cpus = validCpuCount else { return nil }
+        return load / Double(cpus)
+    }
+    public var loadPressure: DevHostPressure? {
+        guard let ratio = loadPerCore else { return nil }
+        if ratio >= Self.highLoadPerCore { return .high }
+        return ratio >= Self.busyLoadPerCore ? .busy : .normal
+    }
+    public var isLowMemory: Bool { validFreeMemMb.map { $0 < Self.lowFreeMemMb } ?? false }
+    /// High load or low free memory: worth the owner's attention.
+    public var hasResourcePressure: Bool { loadPressure == .high || isLowMemory }
+
+    /// "부하 2.2/11" (load / cores), or "부하 2.2" when the core count is unknown.
+    public var loadLabel: String? {
+        guard let load = validLoad else { return nil }
+        let value = String(format: "%.1f", load)
+        return validCpuCount.map { "부하 \(value)/\($0)" } ?? "부하 \(value)"
+    }
+    /// "여유 5.6GB"
+    public var freeMemLabel: String? { validFreeMemMb.map { "여유 \(Self.memoryLabel(mb: $0))" } }
+    /// "부하 2.2/11 · 여유 5.6GB"
+    public var telemetryLabel: String? { Self.joined([loadLabel, freeMemLabel]) }
+    /// Only the parts under pressure, for tight spots.
+    public var telemetryAlertLabel: String? {
+        Self.joined([loadPressure == .high ? loadLabel : nil, isLowMemory ? freeMemLabel : nil])
+    }
+    /// Spelled out for tooltips and VoiceOver, where the tint says nothing.
+    public var telemetryDetail: String? {
+        let load = validLoad.map { load in
+            let state = switch loadPressure {
+            case .busy?: ", 바쁨"
+            case .high?: ", 높음"
+            default: ""
+            }
+            return "CPU 부하 \(String(format: "%.1f", load))\(validCpuCount.map { " (코어 \($0)개)" } ?? "")\(state)"
+        }
+        let memory = validFreeMemMb.map { free in
+            let total = validTotalMemMb.map { " / 전체 \(Int((Double($0) / 1024).rounded()))GB" } ?? ""
+            return "여유 메모리 \(Self.memoryLabel(mb: free))\(total)\(isLowMemory ? ", 부족" : "")"
+        }
+        return Self.joined([load, memory])
+    }
+
+    private static func memoryLabel(mb: Int) -> String {
+        mb < 1024 ? "\(mb)MB" : String(format: "%.1fGB", Double(mb) / 1024)
+    }
+    private static func joined(_ parts: [String?]) -> String? {
+        let present = parts.compactMap { $0 }
+        return present.isEmpty ? nil : present.joined(separator: " · ")
+    }
+}
+
 extension DevHost {
     public init(id: String, label: String, online: Bool) { self.id = id; self.label = label; self.online = online }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, online, lastSeenAt, latencyMs, activeAgents, uptimeSec, health, lastError
+        case loadAvg1m, cpuCount, totalMemMb, freeMemMb
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        online = try c.decode(Bool.self, forKey: .online)
+        lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+        latencyMs = try c.decodeIfPresent(Int.self, forKey: .latencyMs)
+        activeAgents = try c.decodeIfPresent(Int.self, forKey: .activeAgents)
+        uptimeSec = try c.decodeIfPresent(Int.self, forKey: .uptimeSec)
+        health = try c.decodeIfPresent(String.self, forKey: .health)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        // Telemetry is decoration: a bad reading is dropped alone, never with the host (and the whole host list).
+        func number(_ k: CodingKeys) -> Double? {
+            (try? c.decodeIfPresent(Double.self, forKey: k)).flatMap { $0.isFinite ? $0 : nil }
+        }
+        func whole(_ k: CodingKeys) -> Int? { number(k).flatMap { Int(exactly: $0.rounded()) } }
+        loadAvg1m = number(.loadAvg1m)
+        cpuCount = whole(.cpuCount)
+        totalMemMb = whole(.totalMemMb)
+        freeMemMb = whole(.freeMemMb)
+    }
 }
 
 /// Presentation fallback for known Codex model IDs; server labels and wire IDs stay untouched.
@@ -569,14 +680,18 @@ public struct DevOrchestrationTask: Codable, Sendable, Hashable, Identifiable {
     public var branch: String?
     public var model: String?
     public var error: String?
+    /// Host the server moved this worker to (nil: it runs where the coordinator does, or an older server).
+    public var offloadedTo: String?
 
     public init(id: String, title: String, status: String, attempts: Int = 0, maxAttempts: Int = 3, deps: [String] = [],
-                workerSessionId: String? = nil, branch: String? = nil, model: String? = nil, error: String? = nil) {
+                workerSessionId: String? = nil, branch: String? = nil, model: String? = nil, error: String? = nil,
+                offloadedTo: String? = nil) {
         self.id = id; self.title = title; self.status = status; self.attempts = attempts; self.maxAttempts = maxAttempts
         self.deps = deps; self.workerSessionId = workerSessionId; self.branch = branch; self.model = model; self.error = error
+        self.offloadedTo = offloadedTo
     }
 
-    enum CodingKeys: String, CodingKey { case id, title, status, attempts, maxAttempts, deps, workerSessionId, branch, model, error }
+    enum CodingKeys: String, CodingKey { case id, title, status, attempts, maxAttempts, deps, workerSessionId, branch, model, error, offloadedTo }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -585,6 +700,7 @@ public struct DevOrchestrationTask: Codable, Sendable, Hashable, Identifiable {
         attempts = c.decodeInt(.attempts); maxAttempts = c.decodeInt(.maxAttempts, default: 3)
         deps = c.decodeLossy(.deps, default: []); workerSessionId = c.decodeLossy(.workerSessionId)
         branch = c.decodeLossy(.branch); model = c.decodeLossy(.model); error = c.decodeLossy(.error)
+        offloadedTo = c.decodeLossy(.offloadedTo)
     }
 
     public var isCompleted: Bool { status == "completed" }
@@ -593,6 +709,8 @@ public struct DevOrchestrationTask: Codable, Sendable, Hashable, Identifiable {
     public var isBlocked: Bool { status == "blocked" }
     public var hasRetries: Bool { attempts > 0 }
     public var normalizedWorkerSessionId: String? { workerSessionId?.nonEmptyTrimmed }
+    /// Non-empty trimmed id of the host this task was offloaded to.
+    public var offloadedHostId: String? { offloadedTo?.nonEmptyTrimmed }
 
     public var statusLabel: String {
         switch status {
