@@ -7,12 +7,18 @@ import Foundation
 /// ignores external web URLs, prevents path traversal, and safely handles `://` inside query/fragment strings.
 public enum DevPreviewLinkRouter {
     private static let loopbackHosts: Set<String> = ["localhost", "127.0.0.1", "::1"]
+    /// Well-known URI schemes that must never be treated as dotless `host:port` authorities.
+    private static let reservedNonHostSchemes: Set<String> = [
+        "http", "https", "file", "ftp", "ftps", "ws", "wss",
+        "javascript", "data", "mailto", "tel", "sms", "fax",
+        "about", "blob", "vbscript", "urn", "axstudio",
+    ]
 
     /// Detects an RFC 3986 URI scheme (`scheme:` or `scheme://`) strictly before any `/`, `?`, or `#` delimiter,
     /// so `://` inside query or fragment strings is never mistaken for a leading scheme.
     ///
-    /// Returns `nil` when `raw` starts with a bare host/port (e.g. `localhost:3000/...`, `example.com:8080/...`,
-    /// `127.0.0.1:5173/...`, `[::1]:8080/...`) or a path.
+    /// Returns `nil` when `raw` starts with a bare `host:port` (including dotless LAN hostnames like
+    /// `devmac:3000`, `mac-mini:8080/`, `localhost:3000/...`, `127.0.0.1:5173/...`, `[::1]:8080/...`) or a path.
     public static func leadingScheme(of raw: String) -> (scheme: String, hasAuthoritySlashes: Bool)? {
         guard let first = raw.first, first.isASCII, first.isLetter else { return nil }
         var idx = raw.startIndex
@@ -26,10 +32,13 @@ public enum DevPreviewLinkRouter {
                     return (candidate, true)
                 }
                 let afterUntilDelim = rest.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
-                if (candidate == "localhost" || candidate.contains(".")),
+                if !reservedNonHostSchemes.contains(candidate),
+                   !candidate.contains("+"),
                    !afterUntilDelim.isEmpty,
                    afterUntilDelim.count <= 5,
-                   afterUntilDelim.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                   afterUntilDelim.allSatisfy({ $0.isASCII && $0.isNumber }),
+                   let port = Int(afterUntilDelim),
+                   (1...65535).contains(port) {
                     return nil
                 }
                 return (candidate, false)
@@ -74,14 +83,21 @@ public enum DevPreviewLinkRouter {
     }
 
     /// Routes an already-parsed `URL` into a `.proxied` `DevPreviewTarget` when it points to either
-    /// a paired hub `dev/web` proxy endpoint or a local loopback dev server (`localhost`, `127.0.0.1`, `[::1]`).
+    /// a paired hub `dev/web` proxy endpoint, a relative `dev/web` link, a bare `localhost:port` Markdown link,
+    /// or a local loopback dev server (`localhost`, `127.0.0.1`, `[::1]`).
     /// Returns `nil` for external URLs, disallowed ports, unsafe paths, and non-HTTP(S) schemes.
     public static func route(
         url: URL,
         defaultHost: String = "server",
         hubBaseURL: URL? = nil
     ) -> DevPreviewTarget? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        let lowerScheme = url.scheme?.lowercased()
+        // Markdown links such as `[preview](/m/v1/app/dev/web/...)`, `[preview](dev/web/...)`, or
+        // `[preview](localhost:3000/...)` produce `URL` values with `scheme == nil` or `scheme == "localhost"`.
+        if lowerScheme == nil || lowerScheme == "localhost" {
+            return route(raw: url.absoluteString, defaultHost: defaultHost, hubBaseURL: hubBaseURL)
+        }
+        guard let scheme = lowerScheme, scheme == "http" || scheme == "https" else {
             return nil
         }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),

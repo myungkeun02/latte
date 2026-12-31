@@ -196,6 +196,54 @@ final class DevPreviewAndSelectionParityTests: XCTestCase {
         )
     }
 
+    func testPreviewTargetParsePreservesDotlessHostnamesWhileRejectingDangerousSchemes() {
+        XCTAssertEqual(
+            DevPreviewTarget.parse("devmac:3000", defaultHost: "server"),
+            .direct(URL(string: "http://devmac:3000")!)
+        )
+        XCTAssertEqual(
+            DevPreviewTarget.parse("mac-mini:8080/app?next=https://example.com", defaultHost: "server"),
+            .direct(URL(string: "http://mac-mini:8080/app?next=https://example.com")!)
+        )
+        XCTAssertEqual(
+            DevPreviewTarget.parse("http://devmac:3000", defaultHost: "server"),
+            .direct(URL(string: "http://devmac:3000")!)
+        )
+        // Dotless remote hostnames are NOT proxied as local loopback links
+        XCTAssertNil(DevPreviewLinkRouter.route(raw: "devmac:3000", defaultHost: "server"))
+        XCTAssertNil(DevPreviewLinkRouter.route(raw: "http://devmac:3000", defaultHost: "server"))
+        // Dangerous / non-HTTP(S) schemes remain rejected
+        XCTAssertNil(DevPreviewTarget.parse("file:///etc/passwd", defaultHost: "server"))
+        XCTAssertNil(DevPreviewTarget.parse("javascript:alert(1)", defaultHost: "server"))
+        XCTAssertNil(DevPreviewTarget.parse("data:text/html,hello", defaultHost: "server"))
+        XCTAssertNil(DevPreviewTarget.parse("ftp://devmac:21", defaultHost: "server"))
+        XCTAssertNil(DevPreviewTarget.parse("tel:12345", defaultHost: "server"))
+        XCTAssertNil(DevPreviewTarget.parse("mailto:user@devmac", defaultHost: "server"))
+    }
+
+    func testPreviewLinkRouterRouteURLHandlesRelativeDevWebAndBareLocalhostURLs() {
+        XCTAssertEqual(
+            DevPreviewLinkRouter.route(url: URL(string: "/m/v1/app/dev/web/mac-node/3000/app?tab=1")!, defaultHost: "server"),
+            .proxied(host: "mac-node", port: 3000, path: "/app?tab=1")
+        )
+        XCTAssertEqual(
+            DevPreviewLinkRouter.route(url: URL(string: "dev/web/server/5173/home#sec://1")!, defaultHost: "server"),
+            .proxied(host: "server", port: 5173, path: "/home#sec://1")
+        )
+        XCTAssertEqual(
+            DevPreviewLinkRouter.route(url: URL(string: "localhost:3000/dashboard?next=https://example.com")!, defaultHost: "mac-node"),
+            .proxied(host: "mac-node", port: 3000, path: "/dashboard?next=https://example.com")
+        )
+        XCTAssertEqual(
+            DevPreviewLinkRouter.route(raw: "127.0.0.1:5173/settings", defaultHost: "mac-node"),
+            .proxied(host: "mac-node", port: 5173, path: "/settings")
+        )
+        // Normal workspace paths & dangerous URLs must still return nil
+        XCTAssertNil(DevPreviewLinkRouter.route(url: URL(string: "/Users/theo/README.md")!, defaultHost: "server"))
+        XCTAssertNil(DevPreviewLinkRouter.route(url: URL(string: "file:///Users/theo/dev/web/server/3000/app")!, defaultHost: "server"))
+        XCTAssertNil(DevPreviewLinkRouter.route(url: URL(string: "localhost:alert(1)")!, defaultHost: "server"))
+    }
+
     func testPreviewLinkRouterRoutesDevWebProxyURLsAndBlocksSpoofOrTraversal() {
         let hubBase = URL(string: "https://studio.axdev.com")!
         let hubProxy = URL(string: "https://studio.axdev.com/m/v1/app/dev/web/mac-node/5173/dashboard?next=https://example.com#top")!
@@ -283,10 +331,16 @@ final class DevPreviewAndSelectionParityTests: XCTestCase {
         }
     }
 
-    func testMarkdownInlineAutoLinksBareLocalhostURLsOutsideInlineCode() {
-        let md = "서버 실행됨: http://localhost:3000/dashboard?next=https://example.com. 코드는 `http://localhost:9999/code` 참고."
+    func testMarkdownInlineAutoLinksBareIPv6AndLocalhostURLsOutsideInlineCode() {
+        let md = "IPv6 서버: http://[::1]:8080/app?next=https://example.com. IPv4: http://localhost:3000/dashboard. 코드는 `http://[::1]:9999/code` 참고."
         let attr = MarkdownSelectionNormalizer.parseInlineAttributed(md)
         let links = attr.runs.compactMap(\.link).map(\.absoluteString)
-        XCTAssertEqual(links, ["http://localhost:3000/dashboard?next=https://example.com"])
+        XCTAssertEqual(
+            links,
+            [
+                "http://[::1]:8080/app?next=https://example.com",
+                "http://localhost:3000/dashboard",
+            ]
+        )
     }
 }

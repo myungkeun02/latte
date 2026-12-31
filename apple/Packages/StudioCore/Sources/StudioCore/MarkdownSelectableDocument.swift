@@ -101,7 +101,7 @@ public enum MarkdownSelectionNormalizer {
         pattern: "\u{1B}?\\[[0-9;]{1,6}m"
     )
     private static let bareHttpURLRegex = try? NSRegularExpression(
-        pattern: #"https?://[^\s<>)\]"'`]+"#,
+        pattern: #"https?://(?:\[[0-9A-Fa-f:]+\](?::\d{1,5})?|[^\s<>)\]"'`]+)(?:[^\s<>)\]"'`]*)"#,
         options: [.caseInsensitive]
     )
 
@@ -361,7 +361,12 @@ public enum MarkdownSelectionNormalizer {
                 continue
             }
             let span = lo..<hi
-            if out[span].runs.contains(where: { $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true }) {
+            let firstCharEnd = out.characters.index(after: lo)
+            // Skip inline code spans and URLs already linked from their start (e.g. explicit `[label](url)` or
+            // Foundation-autolinked URLs), while overriding broken partial autolinks inside query parameters
+            // of unlinked bracketed IPv6 URLs (such as `http://[::1]:8080/app?next=https://example.com`).
+            if out[lo..<firstCharEnd].runs.contains(where: { $0.link != nil })
+                || out[span].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true }) {
                 continue
             }
             out[span].link = url

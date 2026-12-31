@@ -22,6 +22,7 @@ struct DevSessionView: View {
     @State private var panel = false
     #if os(iOS)
     @State private var showWebPreviewSheet = false
+    @State private var pendingOpenSimulatorPanel = false
     #endif
     @State private var lastAppliedPanelToken = -1
     @State private var panelTab: DevPanelTab = .diff
@@ -219,6 +220,7 @@ struct DevSessionView: View {
         .latteAsk($latteQuestion)
         .onChange(of: sessionId) { _, next in
             #if os(iOS)
+            pendingOpenSimulatorPanel = false
             showWebPreviewSheet = false
             #endif
             browserController.resetForNewSession()
@@ -229,6 +231,7 @@ struct DevSessionView: View {
         .onDisappear {
             if router.devInspectorOpen { router.devInspectorOpen = false }
             #if os(iOS)
+            pendingOpenSimulatorPanel = false
             showWebPreviewSheet = false
             #endif
             browserController.teardownForSheetDismissal()
@@ -250,10 +253,8 @@ struct DevSessionView: View {
                     },
                     onOpenChatPane: { showWebPreviewSheet = false },
                     onSwitchToSimulator: {
+                        pendingOpenSimulatorPanel = true
                         showWebPreviewSheet = false
-                        panelPreviewSub = .simulator
-                        panelTab = .preview
-                        panel = true
                     }
                 )
                 .id("ios-web-preview-\(sessionId)")
@@ -281,7 +282,10 @@ struct DevSessionView: View {
         .onChange(of: supportsSplitWorkspace) { _, canSplit in
             if canSplit && panel { panel = false }
             #if os(iOS)
-            if canSplit && showWebPreviewSheet { showWebPreviewSheet = false }
+            if canSplit {
+                pendingOpenSimulatorPanel = false
+                if showWebPreviewSheet { showWebPreviewSheet = false }
+            }
             #endif
         }
         .onChange(of: router.sheetDismissToken) { _, token in
@@ -289,6 +293,7 @@ struct DevSessionView: View {
             if router.devPanel == nil && lastAppliedPanelToken != token {
                 panel = false
                 #if os(iOS)
+                pendingOpenSimulatorPanel = false
                 showWebPreviewSheet = false
                 #endif
             }
@@ -749,6 +754,7 @@ struct DevSessionView: View {
 
     #if os(iOS)
     private func openWebPreviewOnIOS() {
+        pendingOpenSimulatorPanel = false
         if supportsSplitWorkspace {
             panelPreviewSub = .web
             if !workspace.root.contains(.preview) && !workspace.root.contains(.simulator) {
@@ -767,6 +773,13 @@ struct DevSessionView: View {
     private func cleanupWebPreviewSheet() {
         showWebPreviewSheet = false
         browserController.teardownForSheetDismissal()
+        if pendingOpenSimulatorPanel {
+            pendingOpenSimulatorPanel = false
+            panelPreviewSub = .simulator
+            panelTab = .preview
+            inspectorDetent = .large
+            withAnimation(.snappy) { panel = true }
+        }
     }
     #endif
 
@@ -870,6 +883,7 @@ struct DevSessionView: View {
         switch preset {
         case .singleChat:
             #if os(iOS)
+            pendingOpenSimulatorPanel = false
             showWebPreviewSheet = false
             #endif
             withAnimation { panel = false }
