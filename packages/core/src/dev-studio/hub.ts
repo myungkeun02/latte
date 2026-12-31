@@ -22,6 +22,7 @@ import { appError, COLLAB_INTERNAL_ACTIONS, PROJECT_INTERNAL_ACTIONS, queuedItem
 import { attributeDevUsageEvents, type DevUsageBatch } from './usage-rollup.js';
 import type { PrAutoArchiveFetchResult, PrFeedbackFetchResult } from './pr-feedback.js';
 import { KeyedMutex, lruAdd, oneLine, runPool, trimStr } from './internal/json-store.js';
+import { HostMetricsReader } from './internal/host-metrics.js';
 import { raceTimeout, SingleFlight } from './internal/poll-loop.js';
 import {
   DEV_BROWSER_SHOW_REASONS, resolveDevModel, sanitizeCodexModelName,
@@ -83,6 +84,7 @@ const DEGRADED_RETRY_MS = 5_000;
 const OFFLINE_RETRY_MS = 15_000;
 const CODEX_PROBE_RETRY_MS = 60_000;
 const USAGE_CACHE_TTL_MS = 15_000;
+const HOST_METRICS_WAIT_MS = 250;
 
 const stripDetailToSummary = (d: DevSessionDetail): DevSessionSummary => {
   const { turns: _t, firstIndex: _f, hasMore: _h, gitStatus: _gs, gitDiffStat: _gds, gitDiff: _gd, subagents: _sa, streamSeq: _ss, attach: _a, plugins: _p, ...rest } = d;
@@ -97,6 +99,7 @@ export class DevHub {
   private readonly titles = new Map<string, string>();
   private readonly inflight = new Map<HostId, Promise<HostState>>();
   private readonly pingFlight = new SingleFlight<DevHost[]>();
+  private readonly hostMetrics: HostMetricsReader;
   private readonly sweepFlight = new SingleFlight<number>();
   readonly watchers = new Set<Promise<void>>();
   private cardPoster?: ApprovalCardPoster;
@@ -147,7 +150,9 @@ export class DevHub {
       log?: (line: string) => void; now?: () => Date;
     };
     projectSyncWaitMs?: number; offlineFailureThreshold?: number; offlineGraceMs?: number; ciWakeWatcher?: CiWakeWatcher;
+    hostMetrics?: HostMetricsReader;
   }) {
+    this.hostMetrics = o.hostMetrics ?? new HostMetricsReader();
     for (const n of o.nodes ?? []) if (HOST_ID_RE.test(n.id) && n.id !== o.local.hostId) this.nodes.set(n.id, n);
     this.attentionStore = o.attentionStore ?? new AttentionStore();
     this.projectStore = o.projectStore ?? o.local.projectStore;
@@ -633,6 +638,11 @@ export class DevHub {
     }
   }
 
+  /** Brings the local readings up to date; a stuck vm_stat only costs a short wait. */
+  private refreshHostMetrics(): Promise<void> {
+    return raceTimeout(this.hostMetrics.refresh(), HOST_METRICS_WAIT_MS, undefined);
+  }
+
   hosts(): DevHost[] {
     const nowMs = Date.now(), localState = this.state.get(this.o.local.hostId);
     const local: DevHost = {
@@ -640,6 +650,7 @@ export class DevHub {
       latencyMs: 0, activeAgents: (localState?.sessions ?? []).filter((s) => s.status === 'running' || s.status === 'reviewing').length,
       uptimeSec: Math.floor(process.uptime()), health: 'healthy', codexEnabled: this.isCodexEnabled(this.o.local.hostId),
       ...(this.isCodexEnabled(this.o.local.hostId) && this.o.local.codexModel ? { codexModel: this.o.local.codexModel } : {}),
+      ...this.hostMetrics.snapshot(),
     };
     return [local, ...[...this.nodes.values()].map((n) => {
       const st = this.state.get(n.id), online = Boolean(st?.online) && !this.isGraceExpired(st, nowMs);
@@ -658,6 +669,7 @@ export class DevHub {
 
   pingHosts(): Promise<DevHost[]> {
     return this.pingFlight.run(async () => {
+      const metrics = this.refreshHostMetrics();
       await this.fanoutBackends(async ({ id: host, backend }) => {
         if (!backend.healthDetail) {
           await this.refresh(host, backend).catch(() => undefined);
@@ -686,6 +698,7 @@ export class DevHub {
           this.state.set(host, { online: false, checkedAt: nowMs, healthCheckedAt: nowMs, latencyMs: res.latencyMs, ...(latest?.lastSeenAt ? { lastSeenAt: latest.lastSeenAt } : {}), ...(res.error ? { lastError: res.error } : {}), sessions: (latest?.sessions ?? []).map((s) => ({ ...s, status: 'idle' as const })), repos: latest?.repos ?? [] });
         }
       });
+      await metrics;
       return this.hosts();
     });
   }
@@ -808,6 +821,7 @@ export class DevHub {
             return [] as DevStudioProject[];
           })
         : Promise.resolve([] as DevStudioProject[]),
+      this.refreshHostMetrics(),
     ]);
     const mainIds = this.projectStore && projectsReadOk ? this.buildMainIdSet(rawProjects) : undefined;
     const annotated = mainIds ? sessions.map((s) => this.reconcileProjectMain(s, mainIds)) : sessions;

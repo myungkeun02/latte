@@ -134,6 +134,56 @@ struct DevHostTelemetryOffloadTests {
         #expect(host(free: 900).hasResourcePressure)
     }
 
+    // MARK: status dot and strip order
+
+    @Test(arguments: [
+        (2.0, 8192, DevHostStatusLevel.healthy), // calm
+        (9.0, 8192, .healthy), // busy is not pressure
+        (12.0, 8192, .warning), (19.9, 8192, .warning),
+        (20.0, 8192, .critical),
+        (2.0, 2048, .healthy), (2.0, 2047, .warning), (2.0, 1024, .warning),
+        (2.0, 1023, .critical), (2.0, 0, .critical),
+        (12.0, 900, .critical), // the worse of the two wins
+    ]) func statusDotFollowsResourcePressure(load: Double, free: Int, expected: DevHostStatusLevel) {
+        #expect(host(load: load, cpus: 10, total: 18432, free: free).statusLevel == expected)
+    }
+
+    @Test func statusDotKeepsConnectionHealth() throws {
+        #expect(host().statusLevel == .healthy)
+        #expect(host(load: 40, cpus: 10, free: 100, online: false).statusLevel == .offline)
+        var slow = host(load: 2, cpus: 10)
+        slow.latencyMs = 1500
+        #expect(slow.statusLevel == .warning)
+        // the server's verdict counts even while the latency looks fine
+        #expect(try decodeHost(#""latencyMs":3,"health":"degraded""#).statusLevel == .warning)
+        // pressure still escalates a slow host
+        slow.freeMemMb = 200
+        #expect(slow.statusLevel == .critical)
+        #expect(try decodeHost(#""health":"offline""#).statusLevel == .offline)
+    }
+
+    @Test func stripShowsPressuredHostsBeforeTheOverflowMenu() {
+        func named(_ id: String, _ label: String, load: Double = 1, free: Int = 8192, online: Bool = true) -> DevHost {
+            var h = host(load: load, cpus: 10, total: 18432, free: free, online: online)
+            h.id = id; h.label = label
+            return h
+        }
+        let hosts = [
+            named("calm-b", "B"), named("off", "A-off", online: false), named("warn", "Y", load: 14),
+            named("calm-a", "A"), named("crit", "Z", free: 300),
+        ]
+        #expect(DevHost.stripOrder(hosts, selected: nil).map(\.id) == ["crit", "warn", "off", "calm-a", "calm-b"])
+        // the active filter always stays visible
+        #expect(DevHost.stripOrder(hosts, selected: "calm-b").map(\.id) == ["calm-b", "crit", "warn", "off", "calm-a"])
+        #expect(DevHost.stripOrder([], selected: "gone").isEmpty)
+    }
+
+    @Test func stripOrderIsStableForHostsWithTheSameLabel() {
+        let twins = ["b", "a"].map { DevHost(id: $0, label: "맥", online: true) }
+        #expect(DevHost.stripOrder(twins, selected: nil).map(\.id) == ["a", "b"])
+        #expect(DevHost.stripOrder(twins.reversed(), selected: nil).map(\.id) == ["a", "b"])
+    }
+
     // MARK: labels
 
     @Test func telemetryLabelWithPartialData() {

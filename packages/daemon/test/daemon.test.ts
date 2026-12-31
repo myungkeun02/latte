@@ -213,7 +213,8 @@ describe('@ax-devstudio/daemon', () => {
     });
     const headers = { Authorization: `Bearer ${localToken}`, 'Content-Type': 'application/json' };
 
-    const studio = await fetch(`${baseUrl}/m/v1/app/views/devstudio`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; data: { sessions: unknown[] } }>);
+    const studio = await fetch(`${baseUrl}/m/v1/app/views/devstudio`, { headers }).then((r) => r.json() as Promise<{ ok: boolean; data: { sessions: unknown[]; hosts: Record<string, unknown>[] } }>);
+    expect(studio.data.hosts[0]).toMatchObject({ loadAvg1m: expect.any(Number), cpuCount: expect.any(Number), totalMemMb: expect.any(Number), freeMemMb: expect.any(Number) });
     expect(studio.ok).toBe(true);
     expect(Array.isArray(studio.data.sessions)).toBe(true);
 

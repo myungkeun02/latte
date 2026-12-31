@@ -19,11 +19,12 @@ extension RateLimitBarItem.Level {
 }
 
 extension DevHost {
-    var healthTint: Color {
-        switch resolvedHealth {
-        case "healthy": .green
-        case "degraded": .orange
-        default: .gray
+    var statusTint: Color {
+        switch statusLevel {
+        case .healthy: .green
+        case .offline: .gray
+        case .warning: .orange
+        case .critical: .red
         }
     }
     var loadTint: Color {
@@ -336,11 +337,7 @@ struct HostHealthStrip: View {
     }
 
     private func hostChipsRow(maxVisible: Int, workingByHost: [String: Int], telemetry: Telemetry = .none) -> some View {
-        let ordered = dev.hosts.sorted { a, b in
-            let aPri = (dev.hostFilter == a.id ? 2 : 0) + ((!a.online || a.isDegraded || a.hasResourcePressure) ? 1 : 0)
-            let bPri = (dev.hostFilter == b.id ? 2 : 0) + ((!b.online || b.isDegraded || b.hasResourcePressure) ? 1 : 0)
-            return aPri != bPri ? aPri > bPri : a.label < b.label
-        }
+        let ordered = DevHost.stripOrder(dev.hosts, selected: dev.hostFilter)
         let shown = Array(ordered.prefix(maxVisible))
         let hidden = max(0, ordered.count - shown.count)
         return HStack(spacing: 6) {
@@ -350,9 +347,11 @@ struct HostHealthStrip: View {
                 Button { toggleHostFilter(h.id) } label: {
                     HStack(spacing: 5) {
                         if selected {
-                            Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(Color.accentColor)
+                            // Takes the dot's place, so it has to carry the pressure tint too.
+                            Image(systemName: "checkmark.circle.fill").font(.caption2)
+                                .foregroundStyle(h.hasResourcePressure ? h.statusTint : .accentColor)
                         } else {
-                            Circle().fill(h.healthTint).frame(width: 7, height: 7)
+                            Circle().fill(h.statusTint).frame(width: 7, height: 7)
                         }
                         Text(h.label).font(.caption2.weight(.semibold)).lineLimit(1)
                         if !h.latencyLabel.isEmpty {
