@@ -57,10 +57,17 @@ public enum DevPreviewTarget: Equatable, Sendable {
         if let m = bare.firstMatch(of: /^(\d{2,5})(\/.*)?$/), let port = Int(m.1), Self.isAllowedProxyPort(port) {
             return .proxied(host: defaultHost, port: port, path: m.2.map(String.init) ?? "/")
         }
-        guard let url = URL(string: trimmed.contains("://") ? trimmed : "http://" + trimmed),
+        let detectedScheme = DevPreviewLinkRouter.leadingScheme(of: trimmed)
+        if let detectedScheme, !(detectedScheme.hasAuthoritySlashes && (detectedScheme.scheme == "http" || detectedScheme.scheme == "https")) {
+            return nil
+        }
+        let hasLeadingScheme = detectedScheme != nil
+        guard let url = URL(string: hasLeadingScheme ? trimmed : "http://" + trimmed),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased() else { return nil }
-        if ["localhost", "127.0.0.1", "::1"].contains(host), let port = url.port, Self.isAllowedProxyPort(port) {
+              let host = DevPreviewLinkRouter.normalizedHost(url.host) else { return nil }
+        if ["localhost", "127.0.0.1", "::1"].contains(host),
+           let port = url.port ?? (hasLeadingScheme ? DevBrowserNavigationPolicy.effectivePort(for: url) : nil),
+           Self.isAllowedProxyPort(port) {
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             var path = comps?.percentEncodedPath ?? ""
             if path.isEmpty { path = "/" }

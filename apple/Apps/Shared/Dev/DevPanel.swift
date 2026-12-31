@@ -138,6 +138,11 @@ struct DevUnifiedPreviewPane: View {
             }
         }
         .onChange(of: initialSubTab) { _, next in subTab = next }
+        .onChange(of: browserController?.requestedTargetNonce ?? 0) { _, _ in
+            if browserController?.requestedTarget != nil && subTab != .web {
+                subTab = .web
+            }
+        }
     }
 }
 
@@ -728,6 +733,7 @@ struct SessionsPanel: View {
                     DevOrchestrationCard(coordinator: s, summary: s.orchestration, workers: kids, insideCoordinator: true)
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                         .listRowBackground(Color.clear)
+                        .selectionDisabled(true)
                 }
             }
             if let p = s?.parentId {

@@ -20,6 +20,10 @@ struct DevSessionView: View {
     var hasListColumn: Bool = false
 
     @State private var panel = false
+    #if os(iOS)
+    @State private var showWebPreviewSheet = false
+    @State private var pendingOpenSimulatorPanel = false
+    #endif
     @State private var lastAppliedPanelToken = -1
     @State private var panelTab: DevPanelTab = .diff
     @State private var panelPreviewSub: DevPreviewSubTab = .web
@@ -153,9 +157,12 @@ struct DevSessionView: View {
                 chatPane.inspector(isPresented: $panel) {
                     devPanelView
                         .inspectorColumnWidth(min: 280, ideal: desktopInspectorWidth, max: 520)
-                        .presentationDetents([.medium, .large], selection: $inspectorDetent)
+                        .presentationDetents(panelTab == .preview ? [.large] : [.medium, .large], selection: $inspectorDetent)
                         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                         .presentationBackground(.background)
+                }
+                .onChange(of: panelTab) { _, next in
+                    if next == .preview { inspectorDetent = .large }
                 }
             } else {
                 chatPane.sheet(isPresented: $panel) {
@@ -212,13 +219,57 @@ struct DevSessionView: View {
         .onChange(of: router.devLayoutNonce) { _, _ in applyRequestedLayout() }
         .latteAsk($latteQuestion)
         .onChange(of: sessionId) { _, next in
+            #if os(iOS)
+            pendingOpenSimulatorPanel = false
+            showWebPreviewSheet = false
+            #endif
             browserController.resetForNewSession()
             workspace = layoutStore.state(for: next)
             showSearch = false; searchQuery = ""; searchIndex = 0; hasUnreadBelow = false
             applyDeepLinkedPanelIfNeeded()
         }
-        .onDisappear { if router.devInspectorOpen { router.devInspectorOpen = false }; dev.close(sessionId) }
+        .onDisappear {
+            if router.devInspectorOpen { router.devInspectorOpen = false }
+            #if os(iOS)
+            pendingOpenSimulatorPanel = false
+            showWebPreviewSheet = false
+            #endif
+            browserController.teardownForSheetDismissal()
+            dev.close(sessionId)
+        }
         .userActivity(Router.devActivity) { a in a.title = session?.title; a.userInfo = ["session": sessionId]; a.isEligibleForHandoff = true }
+        #if os(iOS)
+        .sheet(isPresented: $showWebPreviewSheet, onDismiss: { cleanupWebPreviewSheet() }) {
+            NavigationStack {
+                DevBrowserPreviewView(
+                    sessionId: sessionId,
+                    initialURLText: workspace.previewURL,
+                    initialHost: workspace.previewHost,
+                    externalController: browserController,
+                    onTargetChange: { url, host in
+                        workspace.previewURL = url
+                        workspace.previewHost = host
+                        layoutStore.save(workspace, for: sessionId)
+                    },
+                    onOpenChatPane: { showWebPreviewSheet = false },
+                    onSwitchToSimulator: {
+                        pendingOpenSimulatorPanel = true
+                        showWebPreviewSheet = false
+                    }
+                )
+                .id("ios-web-preview-\(sessionId)")
+                .navigationTitle("웹 미리보기")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { showWebPreviewSheet = false }
+                    }
+                }
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        #endif
         .sheet(item: $activeSheet) { item in
             switch item {
             case .fork: if let s = session { ForkSheet(parent: s) { router.devSession = $0 } }
@@ -228,12 +279,27 @@ struct DevSessionView: View {
             case .subagent(let sub): SubagentSheet(sessionId: sessionId, sub: sub)
             }
         }
-        .onChange(of: supportsSplitWorkspace) { _, canSplit in if canSplit && panel { panel = false } }
+        .onChange(of: supportsSplitWorkspace) { _, canSplit in
+            if canSplit && panel { panel = false }
+            #if os(iOS)
+            if canSplit {
+                pendingOpenSimulatorPanel = false
+                if showWebPreviewSheet { showWebPreviewSheet = false }
+            }
+            #endif
+        }
         .onChange(of: router.sheetDismissToken) { _, token in
             activeSheet = nil
-            if router.devPanel == nil && lastAppliedPanelToken != token { panel = false }
+            if router.devPanel == nil && lastAppliedPanelToken != token {
+                panel = false
+                #if os(iOS)
+                pendingOpenSimulatorPanel = false
+                showWebPreviewSheet = false
+                #endif
+            }
         }
-        .environment(\.openSubagent, { activeSheet = .subagent($0) })
+        .environment(\.openSubagent, OpenSubagentAction { activeSheet = .subagent($0) })
+        .environment(\.openDevPreviewURL, OpenDevPreviewURLAction { openPreviewLink($0) })
         .alert("세션 이름", isPresented: $renaming) {
             TextField("이름", text: $newTitle)
             Button("저장") { Task { await dev.rename(sessionId, title: newTitle) } }
@@ -451,7 +517,7 @@ struct DevSessionView: View {
                 }
                 if let c = session?.collab, hasCollab { CollabStepper(collab: c, dev: dev).padding(.horizontal, 12) }
                 if let s = session, let ul = s.usageLimit { DevUsageLimitBanner(sessionId: sessionId, limit: ul).padding(.horizontal, 12) }
-                if let s = session, hasResumable { DevResumableBanner(sessionId: sessionId).padding(.horizontal, 12) }
+                if session != nil, hasResumable { DevResumableBanner(sessionId: sessionId).padding(.horizontal, 12) }
                 if let s = session, hasWorking { WorkingIndicator(session: s, stop: s.canStop ? { Task { await dev.stop(sessionId) } } : nil).padding(.horizontal, 12) }
                 if let s = session, hasStatusNote, let note = s.statusNote {
                     HStack(spacing: 6) {
@@ -575,6 +641,21 @@ struct DevSessionView: View {
                     }
             }
         }
+        // Direct iPhone Web Preview toolbar action
+        #if os(iOS)
+        if !supportsSplitWorkspace {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Haptics.tap()
+                    openWebPreviewOnIOS()
+                } label: {
+                    Label("웹 미리보기", systemImage: "globe")
+                }
+                .accessibilityLabel("웹 미리보기")
+                .help("내장 웹 미리보기 열기")
+            }
+        }
+        #endif
         // Slot 2: [Inspector / Split Toggle (⌥⌘I)]
         ToolbarItem(placement: .primaryAction) {
             Menu {
@@ -599,9 +680,12 @@ struct DevSessionView: View {
             } primaryAction: { toggleInspector() }
             .accessibilityLabel("인스펙터 분할 패널 토글").help("변경 · 미리보기 · 터미널 · 컨텍스트 패널 (⌥⌘I)")
         }
-        // Slot 3: [More (⋯)] — 5 clean core actions
+        // Slot 3: [More (⋯)] — clean core actions
         ToolbarItem(placement: .primaryAction) {
             Menu {
+                #if os(iOS)
+                Button("웹 미리보기", systemImage: "globe") { openWebPreviewOnIOS() }
+                #endif
                 Button("세션 내 검색 (⌘F)", systemImage: "magnifyingglass") { withAnimation(.snappy) { showSearch = true }; searchFocused = true }
                 Button("교차 리뷰 맡기기", systemImage: "checkmark.bubble") { activeSheet = .review }
                 Button("하위 세션으로 나누기", systemImage: "arrow.triangle.branch") { activeSheet = .fork }
@@ -666,13 +750,92 @@ struct DevSessionView: View {
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
     }
 
-    // MARK: - Panel / Preset Helpers
+    // MARK: - Panel / Preset / Web Preview Helpers
+
+    #if os(iOS)
+    private func openWebPreviewOnIOS() {
+        pendingOpenSimulatorPanel = false
+        if supportsSplitWorkspace {
+            panelPreviewSub = .web
+            if !workspace.root.contains(.preview) && !workspace.root.contains(.simulator) {
+                withAnimation(.snappy) {
+                    workspace.root = workspace.root.ensuring(.preview, axis: .horizontal, ratio: 0.48)
+                }
+                layoutStore.save(workspace, for: sessionId)
+            }
+        } else {
+            panel = false
+            panelPreviewSub = .web
+            showWebPreviewSheet = true
+        }
+    }
+
+    private func cleanupWebPreviewSheet() {
+        showWebPreviewSheet = false
+        browserController.teardownForSheetDismissal()
+        if pendingOpenSimulatorPanel {
+            pendingOpenSimulatorPanel = false
+            panelPreviewSub = .simulator
+            panelTab = .preview
+            inspectorDetent = .large
+            withAnimation(.snappy) { panel = true }
+        }
+    }
+    #endif
+
+    @MainActor
+    private func openPreviewLink(_ url: URL) -> Bool {
+        let defaultHost = session?.host ?? dev.hosts.first?.id ?? "server"
+        guard let target = DevPreviewLinkRouter.route(
+            url: url,
+            defaultHost: defaultHost,
+            hubBaseURL: store.client?.config.baseURL
+        ) else {
+            return false
+        }
+        if case .proxied(let host, _, _) = target {
+            workspace.previewURL = target.displayLabel
+            workspace.previewHost = host
+            layoutStore.save(workspace, for: sessionId)
+        }
+        browserController.requestNavigation(to: target)
+        Haptics.tap()
+        if supportsSplitWorkspace {
+            panelPreviewSub = .web
+            if !workspace.root.contains(.preview) && !workspace.root.contains(.simulator) {
+                withAnimation(.snappy) {
+                    workspace.root = workspace.root.ensuring(.preview, axis: .horizontal, ratio: 0.48)
+                }
+                layoutStore.save(workspace, for: sessionId)
+            }
+        } else {
+            #if os(iOS)
+            panel = false
+            panelPreviewSub = .web
+            showWebPreviewSheet = true
+            #else
+            panelPreviewSub = .web
+            panelTab = .preview
+            withAnimation(.snappy) { panel = true }
+            #endif
+        }
+        return true
+    }
 
     private func openUnifiedTab(_ tab: DevPanelTab) {
         if supportsSplitWorkspace {
             withAnimation(.snappy) { workspace.root = workspace.root.ensuring(tab.primaryPaneKind, axis: .horizontal, ratio: 0.54) }
             layoutStore.save(workspace, for: sessionId)
-        } else { panelTab = tab; withAnimation(.snappy) { panel = true } }
+        } else {
+            #if os(iOS)
+            if tab == .preview {
+                openWebPreviewOnIOS()
+                return
+            }
+            #endif
+            panelTab = tab
+            withAnimation(.snappy) { panel = true }
+        }
     }
 
     private func applyDeepLinkedPanelIfNeeded() {
@@ -684,7 +847,12 @@ struct DevSessionView: View {
         #endif
         router.devPanel = nil; lastAppliedPanelToken = router.sheetDismissToken
         switch req.lowercased() {
-        case "preview": panelPreviewSub = .web; openPaneOrPanel(.preview, tab: .preview, ratio: 0.48)
+        case "preview":
+            panelPreviewSub = .web
+            #if os(iOS)
+            if !supportsSplitWorkspace { openWebPreviewOnIOS(); return }
+            #endif
+            openPaneOrPanel(.preview, tab: .preview, ratio: 0.48)
         case "simulator", "sim": panelPreviewSub = .simulator; openPaneOrPanel(.simulator, tab: .preview, ratio: 0.52)
         case "terminal", "ssh":
             if req.lowercased() == "ssh" { workspace.terminalMode = "ssh"; layoutStore.save(workspace, for: sessionId) }
@@ -713,8 +881,18 @@ struct DevSessionView: View {
         router.devLayoutRequest = nil
         if supportsSplitWorkspace { applyPreset(preset); return }
         switch preset {
-        case .singleChat: withAnimation { panel = false }
-        case .chatPreview, .chatDiffPreview: panelTab = .preview; withAnimation { panel = true }
+        case .singleChat:
+            #if os(iOS)
+            pendingOpenSimulatorPanel = false
+            showWebPreviewSheet = false
+            #endif
+            withAnimation { panel = false }
+        case .chatPreview, .chatDiffPreview:
+            #if os(iOS)
+            openWebPreviewOnIOS()
+            #else
+            panelTab = .preview; withAnimation { panel = true }
+            #endif
         case .chatTerminal, .quad: panelTab = .terminal; withAnimation { panel = true }
         case .chatDiff: panelTab = .diff; withAnimation { panel = true }
         }
@@ -1353,7 +1531,13 @@ struct SubagentSheet: View {
     }
 }
 
-extension EnvironmentValues { @Entry var openSubagent: @MainActor @Sendable (DevSubagent) -> Void = { _ in } }
+struct OpenSubagentAction: Sendable {
+    private let handler: @MainActor @Sendable (DevSubagent) -> Void
+    init(_ handler: @escaping @MainActor @Sendable (DevSubagent) -> Void = { _ in }) { self.handler = handler }
+    @MainActor func callAsFunction(_ sub: DevSubagent) { handler(sub) }
+}
+
+extension EnvironmentValues { @Entry var openSubagent = OpenSubagentAction() }
 
 // MARK: - CollabMode & Frontier Single-Card DevComposer (#06 + #23)
 
@@ -1979,7 +2163,7 @@ struct OwnerAskCard: View {
     @State private var expanded = false
 
     private var busy: Bool { dev.answeringAskIds.contains(ask.id) }
-    private var targetSessionId: String { (ask.sessionId?.isEmpty == false) ? ask.sessionId! : sessionId }
+    private var targetSessionId: String { DevListSelectionGuard.resolveSessionId(for: ask, fallback: sessionId) ?? "" }
     private var draftChoice: String? { dev.askDraft(for: ask.id)?.normalizedChoice }
     private var draftText: String { dev.askDraft(for: ask.id)?.text ?? "" }
     private var draftTextBinding: Binding<String> {
@@ -2030,7 +2214,7 @@ struct OwnerAskCard: View {
                     HStack(spacing: 4) { Image(systemName: "arrow.turn.down.right").font(.caption2); Text(askerDisplayTitle).font(.caption.weight(.semibold)).lineLimit(1) }.foregroundStyle(.secondary)
                 }
             }
-            Text(ask.question).font(compact ? .subheadline.weight(.medium) : .callout.weight(.medium)).lineLimit(compact ? 3 : nil).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text(ask.question).font(compact ? .subheadline.weight(.medium) : .callout.weight(.medium)).foregroundStyle(.primary).lineLimit(compact ? 3 : nil).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if let opts = ask.options, !opts.isEmpty {
                 TodoFlow(spacing: 6, lineSpacing: 6) {
                     ForEach(opts, id: \.self) { opt in
@@ -2174,7 +2358,7 @@ struct OwnerAskBatchCard: View {
     @ViewBuilder
     private func questionRow(ask: DevOwnerAsk, index: Int) -> some View {
         let entry = draft.answer(for: ask.id)
-        let targetSid = (ask.sessionId?.isEmpty == false) ? ask.sessionId! : sessionId
+        let targetSid = DevListSelectionGuard.resolveSessionId(for: ask, fallback: sessionId) ?? ""
         let isFromChild = (viewingSessionId != nil && !targetSid.isEmpty && targetSid != viewingSessionId) || ask.isFromChild
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
@@ -2462,6 +2646,7 @@ struct QueuedMessageEditor: View {
 }
 
 struct SystemNoteView: View {
+    @Environment(\.openDevPreviewURL) private var openDevPreviewURL
     let text: String; @State private var open = false
     var body: some View {
         let parts = text.components(separatedBy: "\n\n")
@@ -2475,7 +2660,12 @@ struct SystemNoteView: View {
                     ScrollView(.horizontal, showsIndicators: false) { Text(rest).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: true, vertical: false) }
                 } label: { Text("출력 보기").font(.caption2.weight(.semibold)) }.tint(.secondary)
             }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
+        .environment(\.openURL, OpenURLAction { url in
+            if let openDevPreviewURL, openDevPreviewURL(url) { return .handled }
+            return .systemAction
+        })
     }
     static func rich(_ s: String) -> AttributedString {
         var out = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)

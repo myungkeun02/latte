@@ -116,6 +116,8 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     var capturedImage: PlatformImage?
     var capturedPNG: Data?
     var capturingSnapshot = false
+    var requestedTarget: DevPreviewTarget?
+    var requestedTargetNonce = 0
 
     @ObservationIgnored weak var webView: WKWebView?
     @ObservationIgnored private var pendingRequest: URLRequest?
@@ -147,8 +149,22 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         view.load(req)
     }
 
-    func resetForNewSession() {
-        webView?.stopLoading()
+    func requestNavigation(to target: DevPreviewTarget) {
+        requestedTarget = target
+        requestedTargetNonce &+= 1
+    }
+
+    func consumeRequestedTarget() -> DevPreviewTarget? {
+        defer { requestedTarget = nil }
+        return requestedTarget
+    }
+
+    func teardownForSheetDismissal() {
+        let wv = webView
+        wv?.stopLoading()
+        wv?.navigationDelegate = nil
+        wv?.uiDelegate = nil
+        webView = nil
         isLoading = false
         designMode = false
         clearCapture()
@@ -161,6 +177,11 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         pendingRequest = nil
         lastRequest = nil
         hubAuthHeaders = [:]
+    }
+
+    func resetForNewSession() {
+        requestedTarget = nil
+        teardownForSheetDismissal()
     }
 
     func load(url: URL, client: APIClient?, allowAuth: Bool, hubBaseURL: URL? = nil) {
@@ -433,6 +454,7 @@ private func dismantleDesignModeWKWebView(_ view: WKWebView) {
     view.navigationDelegate = nil
     view.uiDelegate = nil
     (view as? WindowAwareWKWebView)?.onWindowAttached = nil
+    view.configuration.userContentController.removeAllUserScripts()
     view.configuration.userContentController.removeScriptMessageHandler(forName: DesignModeScripts.handlerName, contentWorld: .defaultClient)
 }
 
@@ -540,11 +562,21 @@ struct DevBrowserPreviewView: View {
             if initializedForSession != key {
                 designNote = ""; showElementDetails = false; activeWeb = nil; activeTarget = nil; urlInput = ""
             }
-            restoreExistingOrSavedTargetIfPossible(for: key)
+            if let requested = browser.consumeRequestedTarget() {
+                initializedForSession = key
+                applyTarget(requested)
+            } else {
+                restoreExistingOrSavedTargetIfPossible(for: key)
+            }
             loadingPreview = activeTarget == nil
             await dev.loadPreview()
             loadingPreview = false
             initializeTargetIfNeeded(for: key)
+        }
+        .onChange(of: browser.requestedTargetNonce) { _, _ in
+            guard let requested = browser.consumeRequestedTarget() else { return }
+            initializedForSession = sessionId ?? "global"
+            applyTarget(requested)
         }
         .onChange(of: browser.currentURL) { _, u in
             guard let u, u.scheme?.lowercased() != "about" else { return }
@@ -1019,12 +1051,7 @@ struct DevBrowserPreviewView: View {
         browser.load(url: u, client: store.client, allowAuth: true, hubBaseURL: store.client?.config.baseURL)
     }
 
-    private func navigateToInput(overrideHost: String? = nil) {
-        let hostForLocal = overrideHost ?? activeWeb?.host ?? initialHost ?? defaultHost
-        guard let target = DevPreviewTarget.parse(urlInput, defaultHost: hostForLocal) else {
-            store.toast = "주소를 읽지 못했어요. localhost:포트 또는 http(s):// 형식으로 입력해 주세요."
-            return
-        }
+    private func applyTarget(_ target: DevPreviewTarget) {
         switch target {
         case .proxied(let host, let port, let path):
             guard let u = dev.proxiedWebURL(host: host, port: port, path: path) else {
@@ -1037,6 +1064,15 @@ struct DevBrowserPreviewView: View {
             activeTarget = target; urlInput = target.displayLabel; persistTarget(target.displayLabel, host: nil); activeWeb = nil
             browser.load(url: url, client: nil, allowAuth: false, hubBaseURL: store.client?.config.baseURL)
         }
+    }
+
+    private func navigateToInput(overrideHost: String? = nil) {
+        let hostForLocal = overrideHost ?? activeWeb?.host ?? initialHost ?? defaultHost
+        guard let target = DevPreviewTarget.parse(urlInput, defaultHost: hostForLocal) else {
+            store.toast = "주소를 읽지 못했어요. localhost:포트 또는 http(s):// 형식으로 입력해 주세요."
+            return
+        }
+        applyTarget(target)
     }
 
     private func sendDesignContext(immediately: Bool, skipScreenshot: Bool = false) {

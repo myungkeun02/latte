@@ -186,7 +186,7 @@ final class Router {
     init(isPrimaryWindow: Bool = false) {
         self.section = isPrimaryWindow ? Self.launchSection : .latte
         #if DEBUG
-        if isPrimaryWindow, let sid = Self.debugArgValue("-ax.devSession"), !sid.isEmpty {
+        if isPrimaryWindow, let sid = DevListSelectionGuard.validSessionId(Self.debugArgValue("-ax.devSession")) {
             self.section = .dev
             self.devSession = sid
         }
@@ -217,9 +217,10 @@ final class Router {
     }
 
     func open(dev id: String) {
+        guard let validId = DevListSelectionGuard.validSessionId(id) else { return }
         beginNavigation()
         section = .dev
-        devSession = id
+        devSession = validId
     }
 
     /// Opens a Dev session from anywhere (Inbox, Latte, Fleet, notifications).
@@ -367,9 +368,10 @@ final class Router {
         case .room(let roomId):
             open(room: roomId)
         case .dev(let devId):
+            let validDevId = DevListSelectionGuard.validSessionId(devId)
             let panel = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "panel" }?.value
-            devPanel = devId == nil ? nil : panel
-            if let devId { open(dev: devId) } else { openDevList() }
+            devPanel = validDevId == nil ? nil : panel
+            if let validDevId { open(dev: validDevId) } else { openDevList() }
         case .section(let key):
             if key == "fleet", let tab = Self.fleetTab(forHost: host, pathId: id) { fleetTab = tab }
             open(sectionKey: key)
@@ -412,6 +414,6 @@ final class Router {
 
     func handoff(_ activity: NSUserActivity) {
         if activity.activityType == Self.roomActivity, let room = activity.userInfo?["room"] as? String { open(room: room) }
-        if activity.activityType == Self.devActivity, let id = activity.userInfo?["session"] as? String { open(dev: id) }
+        if activity.activityType == Self.devActivity, let id = DevListSelectionGuard.validSessionId(activity.userInfo?["session"] as? String) { open(dev: id) }
     }
 }
