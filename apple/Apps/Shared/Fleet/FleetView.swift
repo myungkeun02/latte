@@ -1438,7 +1438,12 @@ private struct SettingsHostCard: View {
                         if host.isDegraded { Text("· 응답이 느려요").foregroundStyle(.orange) }
                     }
                     .font(.caption).foregroundStyle(.secondary)
+                    if host.online {
+                        HostTelemetryText(host: host)
+                    }
                 }
+                .help([host.activeAgents.map { "호스트 활성 에이전트 프로세스 \($0)개" }, host.telemetryDetail]
+                    .compactMap { $0 }.joined(separator: "\n"))
                 Spacer(minLength: 4)
             }
             if host.online {

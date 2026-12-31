@@ -739,7 +739,7 @@ struct DevListView: View {
             if dev.hosts.count > 1 {
                 Section("맥") {
                     Button { pickHost(nil) } label: { Label("모든 맥", systemImage: dev.hostFilter == nil ? "checkmark" : "desktopcomputer") }
-                    ForEach(dev.hosts) { h in Button { pickHost(h.id) } label: { Label("\(h.label)\(h.online ? "" : " (오프라인)")", systemImage: dev.hostFilter == h.id ? "checkmark" : (h.id == "server" ? "server.rack" : "laptopcomputer")) } }
+                    ForEach(dev.hosts) { h in Button { pickHost(h.id) } label: { Label("\(h.label)\(h.online ? "" : " (오프라인)")\(h.telemetryMenuSuffix)", systemImage: dev.hostFilter == h.id ? "checkmark" : (h.id == "server" ? "server.rack" : "laptopcomputer")) } }
                 }
             }
             Section("어디서 시작했나") {

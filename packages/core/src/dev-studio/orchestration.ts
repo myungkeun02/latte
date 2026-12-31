@@ -147,6 +147,7 @@ export interface OrchestrationTask {
   emptyPatch?: boolean; emptyPatchReason?: string; toolSummary?: string; hasDiffChanges?: boolean;
   pendingGate?: OrchestrationDecisionGate; gateAnswer?: string;
   childSessionId?: string; branch?: string; reused?: boolean; queued?: boolean; queuedItemId?: string;
+  offloadedTo?: string;
   attempts: number; maxAttempts: number; result?: string; error?: string; updatedAt: string;
 }
 export interface OrchestrationRun {
@@ -257,6 +258,7 @@ export function summaryOfRun(run: OrchestrationRun): DevOrchestrationSummary {
       ...(t.qualityVerdict ? { qualityVerdict: t.qualityVerdict } : {}),
       ...(t.reviewedHead ? { reviewedHead: t.reviewedHead } : {}),
       ...(t.outOfScopeNotes?.length ? { outOfScopeNotes: [...t.outOfScopeNotes] } : {}),
+      ...(t.offloadedTo ? { offloadedTo: t.offloadedTo } : {}),
       ...(t.error ? { error: clip(maskSecrets(t.error), 200) } : {}),
     })),
   };

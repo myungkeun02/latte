@@ -481,7 +481,8 @@ struct DevOrchestrationCard: View {
         let showIdBadge = !task.id.isEmpty && !task.title.isEmpty && task.id != task.title
         let shortId = task.id.count > 12 ? String(task.id.prefix(11)) + "…" : task.id
         let hasUsageBadge = workerSid.flatMap { dev.usageForSession($0) }.map { $0.tokens > 0 } ?? false
-        let hasBadgeRow = workerAlertBadge != nil || task.retryLabel != nil || hasUsageBadge
+        let offloadedHost = task.offloadedHostId.map { dev.host($0)?.label ?? $0 }
+        let hasBadgeRow = workerAlertBadge != nil || task.retryLabel != nil || hasUsageBadge || offloadedHost != nil
         let content = VStack(alignment: .leading, spacing: 4) {
             // Row 1: keep narrow-sidebar safe (only icon, capped id, title with layoutPriority, status, chevron)
             HStack(spacing: 6) {
@@ -523,6 +524,12 @@ struct DevOrchestrationCard: View {
                     }
                     if let retry = task.retryLabel {
                         Pill(text: retry, tint: task.isFailed ? .red : .orange)
+                    }
+                    if let offloadedHost {
+                        Pill(text: offloadedHost, symbol: "server.rack", tint: .indigo, shrinks: true)
+                            .help("원격 실행: \(offloadedHost)에 맡긴 작업이에요")
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("원격 실행: \(offloadedHost)")
                     }
                     if let sid = workerSid {
                         DevSessionUsageBadge(sessionId: sid)

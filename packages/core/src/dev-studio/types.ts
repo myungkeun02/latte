@@ -257,6 +257,7 @@ export interface DevHost {
   id: HostId; label: string; online: boolean; lastSeenAt?: string; latencyMs?: number;
   activeAgents?: number; uptimeSec?: number; health?: DevHostHealth; lastError?: string;
   consecutiveFailures?: number; codexEnabled?: boolean; codexModel?: string;
+  loadAvg1m?: number; cpuCount?: number; totalMemMb?: number; freeMemMb?: number;
 }
 
 export interface DevRepoInfo { id: string; name: string; path: string; host?: HostId; branch: string; dirtyCount: number; remote?: string }
@@ -353,6 +354,7 @@ export interface DevOrchestrationTaskSummary {
   id: string; title: string; status: 'pending' | 'ready' | 'dispatched' | 'completed' | 'failed' | 'blocked';
   attempts: number; maxAttempts: number; deps: string[]; workerSessionId?: string;
   feature?: string; role?: DevWorkerRole; reused?: boolean; branch?: string; repo?: string; model?: string; error?: string;
+  offloadedTo?: string;
 }
 
 export interface DevOrchestrationSummary {
