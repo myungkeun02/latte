@@ -1,5 +1,17 @@
 import Foundation
 
+/// A single rendered turn paired with its stable turn identity (`turn.id`) and current index in the full array.
+public struct DevTranscriptWindowEntry: Identifiable, Equatable, Sendable {
+    public let index: Int
+    public let turn: DevTurn
+    public var id: String { turn.id }
+
+    public init(index: Int, turn: DevTurn) {
+        self.index = index
+        self.turn = turn
+    }
+}
+
 /// Tracks which turns of a long session the transcript stack renders: the tail, plus any turns revealed upward.
 public struct DevTranscriptWindow: Equatable, Sendable {
     /// Turns rendered by default, and per upward reveal.
@@ -20,6 +32,12 @@ public struct DevTranscriptWindow: Equatable, Sendable {
         if turns.count <= Self.size { return 0 }
         if let startId, let i = turns.firstIndex(where: { $0.id == startId }) { return i }
         return turns.count - Self.size
+    }
+
+    /// Returns the visible turns keyed by stable `turn.id` so prepending earlier turns preserves SwiftUI row `@State`.
+    public func visibleEntries(in turns: [DevTurn]) -> [DevTranscriptWindowEntry] {
+        let first = start(in: turns)
+        return turns[first...].indices.map { DevTranscriptWindowEntry(index: $0, turn: turns[$0]) }
     }
 
     public mutating func pin(to id: String?) {

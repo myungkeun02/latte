@@ -3,7 +3,11 @@ import Synchronization
 import XCTest
 @testable import StudioCore
 
-private final class IntegrityStubProtocol: URLProtocol, @unchecked Sendable {
+private struct WeakStubRef: @unchecked Sendable {
+    weak var value: IntegrityStubProtocol?
+}
+
+private final class IntegrityStubProtocol: URLProtocol {
     struct Reply: Sendable {
         var status: Int = 200
         var headers: [String: String] = ["Content-Type": "application/json"]
@@ -28,15 +32,16 @@ private final class IntegrityStubProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let reply = handler(request)
-        let deliver: @Sendable () -> Void = { [weak self] in
-            guard let self, !self.cancelled.withLock({ $0 }) else { return }
+        let ref = WeakStubRef(value: self)
+        let deliver: @Sendable () -> Void = {
+            guard let proto = ref.value, !proto.cancelled.withLock({ $0 }) else { return }
             let resp = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: nil, headerFields: reply.headers)!
-            self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            proto.client?.urlProtocol(proto, didReceive: resp, cacheStoragePolicy: .notAllowed)
             if !reply.body.isEmpty {
-                self.client?.urlProtocol(self, didLoad: reply.body)
+                proto.client?.urlProtocol(proto, didLoad: reply.body)
             }
             if !reply.keepOpen {
-                self.client?.urlProtocolDidFinishLoading(self)
+                proto.client?.urlProtocolDidFinishLoading(proto)
             }
         }
         if reply.delay > 0 {
@@ -202,6 +207,65 @@ final class LatteSSEIntegrityTests: XCTestCase {
         )
         XCTAssertEqual(outcome, .needsResync(fallbackEventID: "53"))
         XCTAssertEqual(cursor, "50")
+    }
+
+    func testCoalescedDeltaReplayDoesNotTriggerResyncStorm() async throws {
+        let api = makeClient()
+        let dev = DevStore(client: { api }, cacheURL: nil)
+        defer { dev.disconnect() }
+        dev.details["s"] = try decode(
+            DevSession.self,
+            #"{"id":"s","status":"running","streamSeq":1,"turns":[{"id":"t1","role":"assistant","text":"Hi","status":"running"}]}"#
+        )
+        let snapshots = AtomicCounter(), streamOpens = AtomicCounter()
+        IntegrityStubProtocol.setHandler { req in
+            guard req.url?.lastPathComponent == "stream" else {
+                snapshots.bump()
+                return jsonReply(#"{"data":{"session":{"id":"s","status":"running","streamSeq":6,"turns":[{"id":"t1","role":"assistant","text":"snapshot","status":"running"}]}}}"#)
+            }
+            streamOpens.bump()
+            // DevBus.replay() folds consecutive deltas (seq 2..5) under the last seq (5), followed by status at seq 6.
+            return sseReply("""
+            id: 5
+            event: delta
+            data: {"turnId":"t1","text":", world!"}
+
+            id: 6
+            event: status
+            data: {"sessionId":"s","status":"idle"}
+
+
+            """)
+        }
+        dev.follow("s")
+        await eventually("coalesced delta and status applied") { dev.details["s"]?.status == "idle" }
+        XCTAssertEqual(dev.details["s"]?.turns?.first?.text, "Hi, world!")
+        XCTAssertEqual(dev.lastEventIds["s"], "6")
+        XCTAssertEqual(snapshots.count, 0, "Coalesced delta replay must not trigger any snapshot resync")
+        XCTAssertEqual(streamOpens.count, 1, "Stream must stay open without reconnecting")
+    }
+
+    func testPersistentGapResyncRespectsBoundedBackoff() async throws {
+        let api = makeClient()
+        let dev = DevStore(client: { api }, cacheURL: nil)
+        defer { dev.disconnect() }
+        dev.sessionRetryDelay = .milliseconds(200)
+        dev.details["s"] = try decode(DevSession.self, #"{"id":"s","status":"running","streamSeq":1,"turns":[]}"#)
+        let snapshots = AtomicCounter(), streamOpens = AtomicCounter()
+        IntegrityStubProtocol.setHandler { req in
+            if req.url?.lastPathComponent == "stream" {
+                streamOpens.bump()
+                return sseReply("id: 10\nevent: status\ndata: {\"sessionId\":\"s\",\"status\":\"running\"}\n\n")
+            }
+            snapshots.bump()
+            // Server keeps returning stale streamSeq=1 to simulate a persistent resync loop condition.
+            return jsonReply(#"{"data":{"session":{"id":"s","status":"running","streamSeq":1,"turns":[]}}}"#)
+        }
+        dev.follow("s")
+        try await Task.sleep(for: .milliseconds(800))
+        // Bounded backoff (~200ms, ~250ms, ~500ms) prevents a zero-delay storm (would be dozens without backoff).
+        XCTAssertLessThanOrEqual(snapshots.count, 4, "Persistent gap resync must back off (got \(snapshots.count))")
+        XCTAssertLessThanOrEqual(streamOpens.count, 5, "Stream reconnects must back off (got \(streamOpens.count))")
     }
 
     // MARK: 2. REST vs live SSE overwrite races

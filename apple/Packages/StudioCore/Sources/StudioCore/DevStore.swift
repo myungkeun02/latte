@@ -1324,6 +1324,8 @@ public final class DevStore {
     /// - gapped `.unknown` events never hide a real gap
     /// - malformed payloads never advance `lastId`
     /// - duplicate/stale numeric IDs (`seq <= prev`) are ignored without regressing `lastId`
+    /// - coalesced `delta` frames from `DevBus.replay()` (whose `seq` is the last folded delta, so `seq > prev + 1`)
+    ///   apply cleanly without triggering a resync when their target turn already exists locally
     func applySessionMessage(_ m: SSEMessage, to id: String, lastId: inout String?) -> SessionFrameOutcome {
         let ownId = m.eventId
         switch DevStreamEvent.parseResult(m) {
@@ -1339,7 +1341,13 @@ public final class DevStore {
         case .event(let ev):
             if let eid = ownId, let seq = Int(eid), let prev = lastId.flatMap(Int.init) {
                 if seq > prev + 1 {
-                    return .needsResync(fallbackEventID: eid)
+                    let isCoalescedDeltaForKnownTurn: Bool = {
+                        guard case .delta(let turnId, _) = ev else { return false }
+                        return _details[id]?.turns?.contains(where: { $0.id == turnId }) == true
+                    }()
+                    if !isCoalescedDeltaForKnownTurn {
+                        return .needsResync(fallbackEventID: eid)
+                    }
                 }
                 if seq <= prev {
                     return .continued
@@ -1359,6 +1367,8 @@ public final class DevStore {
         defer { if sessionStreamIds[id] == taskId { sessionStreams[id] = nil; sessionStreamIds[id] = nil } }
         let connGen = connectionGen
         var lastId = resolvedLastEventId(for: id), reconnect = reconnecting, needsResync = false
+        var resyncFallbackId: String?
+        var consecutiveResyncs = 0
         var baseDelay = sessionRetryDelay, delay = baseDelay
         let maxDelay = max(baseDelay, .seconds(30))
         while !Task.isCancelled && connGen == connectionGen {
@@ -1381,11 +1391,23 @@ public final class DevStore {
                 }
             }
             if needsResync {
-                needsResync = false
                 if let fresh: DevSessionDetail = try? await client.view("devstudio", query: ["session": id, "limit": "30"]), let s = fresh.session {
                     guard !Task.isCancelled, connGen == connectionGen, _details[id] != nil else { return }
                     applyDetailSnapshot(id, s, keepPages: true)
-                    if let seq = s.streamSeq { lastId = recordSequenceReset(for: id, to: seq) }
+                    if let seq = s.streamSeq {
+                        lastId = recordSequenceReset(for: id, to: seq)
+                    } else if let fallback = resyncFallbackId {
+                        lastId = fallback
+                        lastEventIds[id] = fallback
+                    }
+                    needsResync = false
+                    resyncFallbackId = nil
+                } else {
+                    guard !Task.isCancelled, connGen == connectionGen else { return }
+                    let floor = max(delay, .milliseconds(250))
+                    try? await Task.sleep(for: Self.jitteredDelay(floor))
+                    delay = Self.doubledDelay(floor, cap: maxDelay)
+                    continue
                 }
             }
             reconnect = true
@@ -1396,12 +1418,22 @@ public final class DevStore {
                     guard !Task.isCancelled, connGen == connectionGen else { return }
                     if let retryMs = m.retry { baseDelay = .seconds(min(60, max(0.1, Double(retryMs) / 1000.0))) }
                     if m.event == SSE.openEvent { delay = baseDelay; continue }
-                    if case .needsResync = applySessionMessage(m, to: id, lastId: &lastId) {
+                    if case .needsResync(let fallback) = applySessionMessage(m, to: id, lastId: &lastId) {
                         needsResync = true
+                        resyncFallbackId = fallback
+                        consecutiveResyncs = min(consecutiveResyncs + 1, 10)
                         break
                     }
+                    consecutiveResyncs = 0
                 }
-                if needsResync { continue }
+                if needsResync {
+                    // Exponential backoff keyed on `consecutiveResyncs` (not reset by HTTP 200 `openEvent`)
+                    // so a persistent gap never tight-loops REST/SSE.
+                    let shift = min(max(0, consecutiveResyncs - 1), 8)
+                    let resyncSeconds = min(Self.seconds(of: maxDelay), 0.2 * Double(1 << shift))
+                    try? await Task.sleep(for: Self.jitteredDelay(.seconds(resyncSeconds)))
+                    continue
+                }
             } catch APIError.notFound {
                 while !Task.isCancelled && connGen == connectionGen {
                     if !isAppActive { await waitUntilAppActive(); if Task.isCancelled || connGen != connectionGen { break } }

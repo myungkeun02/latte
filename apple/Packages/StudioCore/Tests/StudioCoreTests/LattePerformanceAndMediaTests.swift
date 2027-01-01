@@ -192,6 +192,28 @@ final class LatteTranscriptWindowTests: XCTestCase {
         window.endPrepend(old)
         XCTAssertTrue(window.prepending)
     }
+
+    func testVisibleEntriesPreserveStableTurnIdentityAcrossPrepends() {
+        let base = turns(100)
+        var window = DevTranscriptWindow()
+        let before = window.visibleEntries(in: base)
+        XCTAssertEqual(before.count, 60)
+        XCTAssertEqual(before.first?.id, "t40")
+        XCTAssertEqual(before.first?.index, 40)
+
+        // Prepend 40 earlier turns (e.g. server `loadEarlier`) and reveal from the beginning.
+        let earlier = (0..<40).map { DevTurn(id: "earlier-\($0)", role: "assistant", text: "") }
+        let expanded = earlier + base
+        _ = window.beginPrepend(from: expanded.first?.id)
+        let after = window.visibleEntries(in: expanded)
+        XCTAssertEqual(after.count, 140)
+
+        // Previously visible turns shifted array indices (+40), but every entry's `id` stayed equal to `turn.id`.
+        let shiftedSlice = Array(after.suffix(60))
+        XCTAssertEqual(shiftedSlice.map(\.id), before.map(\.id), "Stable turn IDs must survive prepending earlier turns")
+        XCTAssertEqual(shiftedSlice.first?.index, 80)
+        XCTAssertEqual(shiftedSlice.first?.id, "t40")
+    }
 }
 
 final class LatteFileCacheSeedCapTests: XCTestCase {

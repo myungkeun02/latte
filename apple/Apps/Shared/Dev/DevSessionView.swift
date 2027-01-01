@@ -373,9 +373,11 @@ struct DevSessionView: View {
                         let canGo = s.isPlanMode && !s.isRunning && dev.host(s.host)?.online != false
                         let matchSet = Set(matchingTurnIds)
                         let currentMatch = currentSearchTurnId
+                        let visibleEntries = window.visibleEntries(in: turns)
                         let childSenderIds = dev.childSenders(of: sessionId, in: visibleTurns)
-                        ForEach(Array(visibleTurns.indices), id: \.self) { i in
-                            let t = turns[i]
+                        ForEach(visibleEntries) { entry in
+                            let i = entry.index
+                            let t = entry.turn
                             let retryPrompt: String? = t.status == "error" ? turns[..<i].last(where: { $0.role == "user" })?.text : nil
                             let fromChild = t.from.map { childSenderIds.contains($0.sessionId) } ?? false
                             DevTurnRow(
