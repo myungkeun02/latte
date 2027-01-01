@@ -4,7 +4,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fsSync from 'node:fs';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -162,14 +162,40 @@ export function isAllowedHostHeader(
   return false;
 }
 
-function clientIpOf(req: http.IncomingMessage): string {
-  const remote = req.socket?.remoteAddress ?? 'unknown';
-  if (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1') {
-    const cf = req.headers['cf-connecting-ip'];
-    if (typeof cf === 'string' && cf.trim()) return cf.trim();
-    const xff = req.headers['x-forwarded-for'];
-    const first = typeof xff === 'string' ? xff.split(',')[0]?.trim() : '';
-    if (first) return first;
+function normalizeIp(raw: string | undefined): string {
+  if (!raw) return '';
+  let s = raw.trim().toLowerCase();
+  if (!s) return '';
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    if (end !== -1) s = s.slice(1, end);
+  }
+  const pct = s.indexOf('%');
+  if (pct !== -1) s = s.slice(0, pct);
+  if (s.startsWith('::ffff:')) {
+    const v4 = s.slice(7);
+    if (net.isIPv4(v4)) s = v4;
+  }
+  return net.isIP(s) !== 0 ? s : '';
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.');
+}
+
+export function clientIpOf(req: http.IncomingMessage): string {
+  const rawRemote = req.socket?.remoteAddress ?? '';
+  const remote = normalizeIp(rawRemote) || rawRemote || 'unknown';
+  if (isLoopbackIp(remote)) {
+    const rawXff = req.headers['x-forwarded-for'];
+    const xff = Array.isArray(rawXff) ? rawXff.join(',') : rawXff;
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',');
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const ip = normalizeIp(parts[i]);
+        if (ip && !isLoopbackIp(ip)) return ip;
+      }
+    }
   }
   return remote;
 }
@@ -207,10 +233,9 @@ const constantTimeEquals = (a: string, b: string): boolean => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 const extractBearer = (header?: string): string | undefined => header ? /^Bearer\s+(\S+)$/i.exec(header.trim())?.[1] : undefined;
-const isHttpsRequest = (req: http.IncomingMessage): boolean =>
-  String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https' ||
-  String(req.headers.host ?? '').toLowerCase().endsWith('.ts.net') ||
-  'cf-connecting-ip' in req.headers;
+export const isHttpsRequest = (req: http.IncomingMessage): boolean =>
+  String(req.headers['x-forwarded-proto'] ?? '').trim().toLowerCase() === 'https' ||
+  (extractHostnameFromHostHeader(String(req.headers.host ?? ''))?.endsWith('.ts.net') ?? false);
 
 function cookieValue(req: http.IncomingMessage, name: string): string | undefined {
   for (const part of (req.headers.cookie ?? '').split(';')) {
@@ -251,6 +276,17 @@ function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse): void
   const drop = () => { try { req.destroy(); } catch { /* ignore */ } };
   if (!res.headersSent && !res.writableEnded) { res.once('finish', drop); errJson(res, 413, 'too_large', undefined, undefined, { Connection: 'close' }); }
   else drop();
+}
+
+function sendRequestTimeout(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const drop = () => { try { req.destroy(); } catch { /* ignore */ } };
+  if (!res.headersSent && !res.writableEnded) {
+    req.pause();
+    res.once('finish', drop);
+    errJson(res, 408, 'request_timeout', undefined, undefined, { Connection: 'close' });
+  } else {
+    drop();
+  }
 }
 
 function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | 'too_large'> {
@@ -412,6 +448,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     streamsByDevice.delete(deviceId);
     ptyBridge.closeDevice(deviceId);
     for (const [k, v] of webSessions) if (v.caller.deviceId === deviceId) webSessions.delete(k);
+    for (const [k, v] of openFiles) if (v.deviceId === deviceId) openFiles.delete(k);
     opts.activity?.unregister(deviceId);
   };
 
@@ -574,7 +611,14 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     }],
     [['GET'], 'doctor', async ({ res, url, caller }) => {
       if (!caller.local) return errJson(res, 403, 'local_only');
-      okJson(res, { report: await runDoctor({ userHome: opts.userHome, scanSessions: url.searchParams.get('scan') !== '0' }) });
+      okJson(res, {
+        report: await runDoctor({
+          axHome: path.dirname(opts.devices.file),
+          userHome: opts.userHome,
+          hub: opts.hub,
+          scanSessions: url.searchParams.get('scan') !== '0',
+        }),
+      });
     }],
     [['GET'], 'cli-tools', async ({ res, url }) => okJson(res, { data: await checkCliUpdates({ fresh: url.searchParams.get('fresh') === '1', userHome: opts.userHome }) })],
     [['POST'], 'cli-tools/update', async ({ req, res, caller }) => {
@@ -762,8 +806,15 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
       const expanded = rawPath.startsWith('~/') ? path.join(userHome, rawPath.slice(2)) : rawPath;
       if (!path.isAbsolute(expanded)) return errJson(res, 400, 'absolute_path_required');
       const absPath = path.resolve(expanded), studioDataDir = path.dirname(opts.devices.file);
+      const mediaRoots = [
+        path.join(studioDataDir, 'dev-studio', 'generated'),
+        path.join(studioDataDir, 'dev-studio', 'screenshots'),
+      ];
       const file = await safeReadRepoFile(path.dirname(absPath), path.basename(absPath), {
-        userHome, extraRoots: [...runtimeExtraRoots, path.join(studioDataDir, 'dev-studio', 'generated'), path.join(studioDataDir, 'dev-studio', 'screenshots')], maxBytes: FILE_VIEWER_MAX_BYTES,
+        userHome,
+        extraRoots: [...runtimeExtraRoots, ...mediaRoots],
+        allowSecretPrefixRoots: mediaRoots,
+        maxBytes: FILE_VIEWER_MAX_BYTES,
       });
       sendBin(res, file.bytes, guessContentType(file.name), { 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
     }],
@@ -780,7 +831,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     req.setTimeout(HTTP_REQUEST_TIMEOUT_MS, () => {
-      if (!res.headersSent && !req.complete) { errJson(res, 408, 'request_timeout', undefined, undefined, { Connection: 'close' }); try { req.destroy(); } catch { /* */ } }
+      if (!res.headersSent && !req.complete) sendRequestTimeout(req, res);
     });
     if (!checkAllowedHost(req.headers.host)) return errJson(res, 403, 'invalid_host');
 
@@ -884,7 +935,7 @@ export function createDaemonServer(opts: DaemonServerOptions): DaemonServer {
     async close(): Promise<void> {
       offSettingsChange(); offDeviceRevoke(); ptyBridge.closeAll();
       for (const s of [...activeStreams]) { try { s.end(); } catch { /* */ } }
-      activeStreams.clear(); streamsByDevice.clear();
+      activeStreams.clear(); streamsByDevice.clear(); webSessions.clear(); openFiles.clear();
       await new Promise<void>((resolve) => (server.listening ? server.close(() => resolve()) : resolve()));
     },
   };

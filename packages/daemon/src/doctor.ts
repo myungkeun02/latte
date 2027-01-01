@@ -65,6 +65,7 @@ export async function runDoctor(opts: {
   env?: NodeJS.ProcessEnv;
   exec?: Exec;
   scanSessions?: boolean;
+  hub?: DevHub;
 } = {}): Promise<DoctorReport> {
   const env = opts.env ?? process.env;
   const userHome = opts.userHome ?? env.HOME ?? os.homedir();
@@ -97,14 +98,33 @@ export async function runDoctor(opts: {
   let sampleRepos: string[] = [];
 
   if (opts.scanSessions !== false) {
+    let ownedService: LocalDevService | undefined;
+    let ownedHub: DevHub | undefined;
     try {
-      const service = new LocalDevService({ axHome: studioHome, userHome, hostId: resolveDefaultHostId() });
-      const listed = await new DevHub({ local: service, localLabel: resolveDefaultHostLabel() }).list({ limit: 500 });
+      const hub = opts.hub ?? (() => {
+        ownedService = new LocalDevService({
+          axHome: studioHome,
+          userHome,
+          hostId: resolveDefaultHostId(),
+          readOnly: true,
+          persistCache: false,
+        });
+        ownedHub = new DevHub({ local: ownedService, localLabel: resolveDefaultHostLabel() });
+        return ownedHub;
+      })();
+      const listed = await hub.list({ limit: 500 });
       totalSessions = listed.sessions.length;
       for (const s of listed.sessions) bySource[s.source ?? 'studio'] = (bySource[s.source ?? 'studio'] ?? 0) + 1;
       totalRepos = listed.repos.length;
       sampleRepos = listed.repos.slice(0, 10).map((r) => r.path);
     } catch { /* non-fatal during onboarding probe */ }
+    finally {
+      // Stop any timers/pollers without calling runner.close(): DevRunner.close()
+      // flushes its empty LiveTurnJournal and unlinks a live daemon's live-turns.json.
+      ownedHub?.stopPollers();
+      ownedService?.stopAgyQuotaPoller();
+      ownedService?.runner.subsessions.close();
+    }
   }
 
   return {
