@@ -6,6 +6,7 @@ import {
   extractBearerToken,
   readJsonBody,
   sendJson,
+  sendPayloadTooLarge,
   singleHeader,
   type RelayLogger,
   type RelaySecurityGuards,
@@ -31,7 +32,11 @@ export async function handlePushSendHttp(
   if (!secret) { sendJson(res, 401, { ok: false, error: 'missing_authorization' }); return; }
 
   const body = await readJsonBody(req, MAX_PUSH_JSON_BYTES);
-  if (!body.ok) { sendJson(res, body.status, { ok: false, error: body.error }); return; }
+  if (!body.ok) {
+    if (body.status === 413) sendPayloadTooLarge(req, res, { ok: false, error: body.error });
+    else sendJson(res, body.status, { ok: false, error: body.error });
+    return;
+  }
 
   const raw = body.data as Record<string, unknown> | null;
   const bodyMachineId = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.machineId === 'string' ? raw.machineId.trim() : undefined;

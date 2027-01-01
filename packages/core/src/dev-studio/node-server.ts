@@ -68,47 +68,196 @@ export function bearerMatchesHash(header: string | undefined, hash: string | und
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
-  if (res.headersSent) { try { res.end(); } catch { /* gone */ } return; }
+const TOO_LARGE_DRAIN_MS = 10_000;
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+  if (res.headersSent || res.writableEnded) { try { res.end(); } catch { /* gone */ } return; }
   const text = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'content-length': Buffer.byteLength(text) });
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+    ...extraHeaders,
+  });
   res.end(text);
 }
 
+function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse, error = 'too_large', message?: string): void {
+  const needsDrain = !req.complete && !req.readableEnded && !req.destroyed;
+  if (needsDrain) {
+    const closeAfterDrain = !res.shouldKeepAlive;
+    res.shouldKeepAlive = true;
+    const sock = req.socket;
+    let drainTimer: NodeJS.Timeout | undefined;
+    const stopDrain = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      req.off('end', onEnd);
+      req.off('close', stopDrain);
+      req.off('error', stopDrain);
+      sock?.off('close', stopDrain);
+    };
+    const onEnd = () => {
+      stopDrain();
+      if (closeAfterDrain) {
+        const endSock = () => {
+          try { sock?.end(); } catch { /* ignore */ }
+        };
+        if (res.writableFinished) endSock();
+        else res.once('finish', endSock);
+      }
+    };
+    req.once('end', onEnd);
+    req.once('close', stopDrain);
+    req.once('error', stopDrain);
+    sock?.once('close', stopDrain);
+    drainTimer = setTimeout(() => {
+      stopDrain();
+      try { req.destroy(); } catch { /* ignore */ }
+    }, TOO_LARGE_DRAIN_MS);
+    drainTimer.unref?.();
+    req.resume();
+  }
+  sendJson(res, 413, { ok: false, error, ...(message ? { message } : {}) });
+}
+
 function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
+  const rawLen = Array.isArray(req.headers['content-length']) ? req.headers['content-length'][0] : req.headers['content-length'];
+  if (typeof rawLen === 'string') {
+    const trimmed = rawLen.trim();
+    if (trimmed) {
+      const declared = Number(trimmed);
+      if (Number.isFinite(declared) && declared > limit) {
+        req.pause();
+        return Promise.reject(Object.assign(new Error('too_large'), { status: 413, code: 'too_large' }));
+      }
+    }
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on('data', (c: Buffer) => {
+    let settled = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (c: Buffer) => {
+      if (settled) return;
       size += c.length;
-      if (size > limit) { reject(Object.assign(new Error('too_large'), { status: 413, code: 'too_large' })); req.destroy(); return; }
+      if (size > limit) {
+        settled = true;
+        chunks.length = 0;
+        cleanup();
+        req.pause();
+        reject(Object.assign(new Error('too_large'), { status: 413, code: 'too_large' }));
+        return;
+      }
       chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
-function failed(res: http.ServerResponse, e: unknown): void {
+function failed(req: http.IncomingMessage, res: http.ServerResponse, e: unknown): void {
   const ae = e as { status?: unknown; code?: unknown; easy?: unknown };
   if (typeof ae.status === 'number' && ae.status >= 400 && ae.status < 600 && typeof ae.code === 'string') {
-    return sendJson(res, ae.status, { ok: false, error: ae.code, ...(typeof ae.easy === 'string' ? { message: ae.easy } : {}) });
+    const message = typeof ae.easy === 'string' ? ae.easy : undefined;
+    if (ae.status === 413) {
+      sendTooLarge(req, res, ae.code, message);
+      return;
+    }
+    return sendJson(res, ae.status, { ok: false, error: ae.code, ...(message ? { message } : {}) });
   }
   sendJson(res, 500, { ok: false });
 }
 
 function sse(req: http.IncomingMessage, res: http.ServerResponse, subscribe: (write: (event: string, id: number | undefined, data: unknown) => void) => () => void): void {
-  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-  res.flushHeaders();
-  res.write(': open\n\n');
-  const write = (event: string, id: number | undefined, data: unknown) => {
-    try { res.write(`event: ${event}\n${id !== undefined ? `id: ${id}\n` : ''}data: ${JSON.stringify(data)}\n\n`); } catch { /* gone */ }
+  req.setTimeout?.(0);
+  res.setTimeout?.(0);
+  req.socket?.setNoDelay?.(true);
+  res.writeHead(200, {
+    'content-type': 'text/event-stream',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  res.flushHeaders?.();
+
+  let closed = false;
+  let keep: NodeJS.Timeout | undefined;
+  let off: (() => void) | undefined;
+  let subscribed = false;
+
+  const done = () => {
+    if (closed) return;
+    closed = true;
+    if (keep) {
+      clearInterval(keep);
+      keep = undefined;
+    }
+    req.off('close', done);
+    res.off('close', done);
+    if (subscribed && off) {
+      const fn = off;
+      off = undefined;
+      try { fn(); } catch { /* ignore */ }
+    }
   };
-  const off = subscribe(write);
-  const keep = setInterval(() => { try { res.write(': keepalive\n\n'); } catch { /* gone */ } }, KEEPALIVE_MS);
-  const done = () => { clearInterval(keep); off(); };
+
+  const safeWrite = (chunk: string): boolean => {
+    if (closed || res.writableEnded || res.destroyed) {
+      done();
+      try { res.destroy(); } catch { /* gone */ }
+      return false;
+    }
+    try {
+      res.write(chunk);
+      return true;
+    } catch {
+      done();
+      try { res.destroy(); } catch { /* gone */ }
+      return false;
+    }
+  };
+
   req.on('close', done);
+  res.on('close', done);
   res.on('error', done);
+
+  if (!safeWrite(': open\n\n')) return;
+
+  const write = (event: string, id: number | undefined, data: unknown) => {
+    safeWrite(`event: ${event}\n${id !== undefined ? `id: ${id}\n` : ''}data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  off = subscribe(write);
+  subscribed = true;
+  if (closed) {
+    const fn = off;
+    off = undefined;
+    try { fn(); } catch { /* ignore */ }
+    return;
+  }
+
+  keep = setInterval(() => { safeWrite(': keepalive\n\n'); }, KEEPALIVE_MS);
+  keep.unref?.();
 }
 
 export interface DevNodeServerOptions {
@@ -358,7 +507,7 @@ export function createDevNodeHandler(o: DevNodeServerOptions): http.RequestListe
         if (status >= 500) {
           try { o.onError?.(rest, e); } catch { /* ignore */ }
         }
-        return failed(res, e);
+        return failed(req, res, e);
       }
     })().catch(() => { if (!res.headersSent) sendJson(res, 500, { ok: false }); });
   };
@@ -366,6 +515,7 @@ export function createDevNodeHandler(o: DevNodeServerOptions): http.RequestListe
 
 export async function startDevNodeServer(o: DevNodeServerOptions): Promise<{ port: number; close(): Promise<void> }> {
   const server = http.createServer(createDevNodeHandler(o));
+  server.requestTimeout = 0;
   server.on('clientError', (_e, s) => s.destroy());
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
