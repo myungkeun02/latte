@@ -161,6 +161,8 @@ final class RelayPTYSession: Identifiable {
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 4 * 1024 * 1024
+        // The handshake carries the device token: never let a redirect take it to another tenant or host.
+        task.delegate = APIRedirectDelegate(baseURL: client.config.baseURL)
         urlSession = session
         socket = task
         state = .connecting

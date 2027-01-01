@@ -564,7 +564,7 @@ struct DevSimulatorPaneView: View {
             var query: [String: String] = [:]
             if let udid = activeDevice?.udid { query["udid"] = udid }
             let req = client.request(client.url("simulator/screenshot", query: query))
-            let (data, response) = try await client.urlSession.data(for: req)
+            let (data, response) = try await client.perform(req)
             try client.validateResponse(response, data: data)
             let decoded = await Task.detached(priority: .userInitiated) {
                 PlatformImage(data: data)

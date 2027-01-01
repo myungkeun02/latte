@@ -8,6 +8,8 @@ All notable changes to **Latte** are documented in this file.
 - **Harness core**: `@ax-devstudio/core` exports `.latte/` principle loading, worker and reviewer result contracts with evidence checks, and deterministic pre-PR gates (secrets, protected paths, static rules, bugfix baseline proof).
 - **Host telemetry**: The daemon reports its Mac's live CPU load and available memory, and the host strip's status dot turns orange or red under resource pressure even where the numbers do not fit.
 - **Accessibility**: Host chips read out the host's status and CPU/RAM pressure instead of relying on the dot color. A host reported as offline never counts as under pressure.
+- **Security**: On a shared Cloud Relay, authenticated requests (API, live streams, terminal, simulator screenshots) never follow a redirect out of the paired `/r/<machine>` path, including percent-encoded traversal. File downloads refuse HTTPS to HTTP downgrades and non-HTTP(S) redirects, and drop `CF-Access-Jwt-Assertion` with the other credentials when they leave the server.
+- **Web preview**: Client-side routes (React, Next, Vite) update Back/Forward, the address bar and Reload. Public addresses typed without a scheme open over HTTPS. `localhost` links, redirects and form posts inside a proxied preview go through the hub, and the error and blank-page notices can be closed.
 - **Fix**: The daemon removes temp files left by interrupted state writes, and the session search index waits for a locked database instead of failing.
 - **Fix**: The daemon CLI now also runs when it is started through a symlinked bin (`latte`, `ax-devstudio`).
 

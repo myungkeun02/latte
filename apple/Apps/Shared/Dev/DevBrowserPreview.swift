@@ -124,6 +124,12 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     @ObservationIgnored private var lastRequest: URLRequest?
     @ObservationIgnored private var hubAuthHeaders: [String: String] = [:]
     @ObservationIgnored private var hubBaseURL: URL?
+    /// Builds the hub proxy URL of a dev server, so in-page `localhost` navigations can go through the hub.
+    @ObservationIgnored var resolveProxyURL: (@MainActor (_ host: String, _ port: Int, _ path: String) -> URL?)?
+    /// Host of the proxied preview. Kept while the page hops to an external site (OAuth) and until a direct URL is opened.
+    @ObservationIgnored private var proxyHost: String?
+    @ObservationIgnored private var observations: [NSKeyValueObservation] = []
+    @ObservationIgnored private var emptyCheckTask: Task<Void, Never>?
     @ObservationIgnored private(set) var captureSeq = 0
     #if DEBUG
     @ObservationIgnored private var didRunDesignDemo = false
@@ -135,12 +141,50 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         webView?.url != nil || pendingRequest != nil || lastRequest != nil
     }
 
+    isolated deinit {
+        observations.forEach { $0.invalidate() }
+        emptyCheckTask?.cancel()
+    }
+
     func attach(_ view: WKWebView) {
-        webView = view
+        if webView !== view || observations.isEmpty {
+            stopObserving()
+            webView = view
+            observations = [observe(\.url, of: view), observe(\.title, of: view), observe(\.canGoBack, of: view), observe(\.canGoForward, of: view)]
+        }
         view.navigationDelegate = self
         view.uiDelegate = self
+        // A new, still blank view must not wipe the address: `lastRequest` is about to bring the page back.
+        if view.url != nil { syncNavState(view) }
         if pendingRequest == nil, view.url == nil, let last = lastRequest { pendingRequest = last }
         flushPendingIfNeeded(on: view)
+    }
+
+    /// The view is going away. Ignored when another view already took over (split tree reshape).
+    func detach(_ view: WKWebView) {
+        guard webView === view else { return }
+        stopObserving()
+        cancelEmptyCheck()
+        webView = nil
+    }
+
+    /// `history.pushState`/`replaceState` and hash routes never reach the navigation delegate, only KVO.
+    private func observe<Value>(_ keyPath: KeyPath<WKWebView, Value>, of view: WKWebView) -> NSKeyValueObservation {
+        view.observe(keyPath) { [weak self] view, _ in
+            MainActor.assumeIsolated { self?.observedChange(in: view) }
+        }
+    }
+
+    private func stopObserving() {
+        observations.forEach { $0.invalidate() }
+        observations = []
+    }
+
+    private func observedChange(in view: WKWebView) {
+        guard webView === view else { return }
+        syncNavState(view)
+        // While a load is running `url` is provisional and goes back if it fails: `lastRequest` must stay the one to retry.
+        if !isLoading, !view.isLoading { recordCommittedRequest(view.url) }
     }
 
     func flushPendingIfNeeded(on view: WKWebView) {
@@ -161,6 +205,8 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
 
     func teardownForSheetDismissal() {
         let wv = webView
+        stopObserving()
+        cancelEmptyCheck()
         wv?.stopLoading()
         wv?.navigationDelegate = nil
         wv?.uiDelegate = nil
@@ -177,6 +223,7 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         pendingRequest = nil
         lastRequest = nil
         hubAuthHeaders = [:]
+        proxyHost = nil
     }
 
     func resetForNewSession() {
@@ -184,8 +231,17 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         teardownForSheetDismissal()
     }
 
+    func dismissLoadError() { loadError = nil }
+
+    func dismissEmptyDocument() {
+        cancelEmptyCheck()
+        isEmptyDocument = false
+    }
+
     func load(url: URL, client: APIClient?, allowAuth: Bool, hubBaseURL: URL? = nil) {
         if let base = hubBaseURL ?? client?.config.baseURL { self.hubBaseURL = base }
+        proxyHost = DevBrowserNavigationPolicy.parseProxiedHubURL(url, hubBaseURL: self.hubBaseURL)?.host
+        cancelEmptyCheck()
         let shouldAttachAuth = allowAuth
             && client != nil
             && DevBrowserNavigationPolicy.shouldAttachAuth(url: url, hubBaseURL: client?.config.baseURL)
@@ -204,6 +260,7 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     func reload() {
+        cancelEmptyCheck()
         let hadError = loadError != nil
         loadError = nil
         isEmptyDocument = false
@@ -251,6 +308,58 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         }
     }
 
+    private func authHeaders(for url: URL) -> [String: String] {
+        guard DevBrowserNavigationPolicy.shouldAttachAuth(url: url, hubBaseURL: hubBaseURL) else { return [:] }
+        let source = !hubAuthHeaders.isEmpty ? hubAuthHeaders : (lastRequest?.allHTTPHeaderFields ?? [:])
+        return source.filter { Self.authHeaderKeys.contains($0.key) }
+    }
+
+    /// Remembers the page on screen, SPA routes included, for reload and for a view rebuilt by a split tree reshape.
+    private func recordCommittedRequest(_ url: URL?) {
+        guard let url, url.scheme?.lowercased() != "about" else { return }
+        var request = URLRequest(url: url)
+        for (key, value) in authHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
+        lastRequest = request
+        if let host = DevBrowserNavigationPolicy.parseProxiedHubURL(url, hubBaseURL: hubBaseURL)?.host { proxyHost = host }
+    }
+
+    /// The same request through the hub when it goes to `localhost` of the previewed host. Method, body and content type
+    /// are kept (OAuth `form_post` callbacks); `Origin`, `Referer` and cookies of the sending page are not.
+    private func proxiedLoopbackRequest(for original: URLRequest) -> URLRequest? {
+        guard let resolveProxyURL, let url = DevBrowserNavigationPolicy.rewrittenLoopbackProxyURL(
+            for: original.url, proxyHost: proxyHost, hubBaseURL: hubBaseURL, buildProxyURL: resolveProxyURL
+        ) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = original.httpMethod
+        if let body = original.httpBody { request.httpBody = body } else if let stream = original.httpBodyStream { request.httpBodyStream = stream }
+        for key in ["Content-Type", "Accept"] { request.setValue(original.value(forHTTPHeaderField: key), forHTTPHeaderField: key) }
+        for (key, value) in authHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
+        return request
+    }
+
+    private func cancelEmptyCheck() {
+        emptyCheckTask?.cancel()
+        emptyCheckTask = nil
+    }
+
+    /// Reports a blank page only after a short grace, and keeps looking so a slow SPA mount clears the notice by itself.
+    private func scheduleEmptyCheck(on view: WKWebView) {
+        cancelEmptyCheck()
+        let checkJS = "(function(){var b=document.body;if(!b)return false;if((b.innerText||'').trim().length>0)return true;return b.querySelector('img,svg,canvas,video,iframe,input,button,a')!==null;})();"
+        emptyCheckTask = Task { [weak self, weak view] in
+            for (step, delay) in [0, 350, 1000, 2000, 4000, 8000].enumerated() {
+                if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+                guard !Task.isCancelled, let view else { return }
+                let hasContent = await withCheckedContinuation { cont in
+                    view.evaluateJavaScript(checkJS, in: nil, in: .defaultClient) { cont.resume(returning: (try? $0.get()) as? Bool ?? true) }
+                }
+                guard !Task.isCancelled, let self, self.webView === view, !self.isLoading, self.loadError == nil else { return }
+                if hasContent { self.isEmptyDocument = false; return }
+                if step > 0 { self.isEmptyDocument = true }
+            }
+        }
+    }
+
     // MARK: WKNavigationDelegate
 
     private func hasAuthHeaders(_ req: URLRequest) -> Bool {
@@ -263,6 +372,12 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
         decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
     ) {
         let req = navigationAction.request
+        if navigationAction.targetFrame?.isMainFrame == true, let proxied = proxiedLoopbackRequest(for: req) {
+            decisionHandler(.cancel)
+            lastRequest = proxied
+            webView.load(proxied)
+            return
+        }
         switch DevBrowserNavigationPolicy.evaluate(url: req.url, hasAuthHeaders: hasAuthHeaders(req), hubBaseURL: hubBaseURL) {
         case .allow: decisionHandler(.allow)
         case .cancel: decisionHandler(.cancel)
@@ -277,20 +392,14 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        cancelEmptyCheck()
         isLoading = true; loadError = nil; isEmptyDocument = false; syncNavState(webView)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
         syncNavState(webView)
-        if let committed = webView.url, committed.scheme?.lowercased() != "about" {
-            var updated = URLRequest(url: committed)
-            if DevBrowserNavigationPolicy.shouldAttachAuth(url: committed, hubBaseURL: hubBaseURL) {
-                let authSource = !hubAuthHeaders.isEmpty ? hubAuthHeaders : (lastRequest?.allHTTPHeaderFields ?? [:])
-                for key in Self.authHeaderKeys { if let val = authSource[key] { updated.setValue(val, forHTTPHeaderField: key) } }
-            }
-            lastRequest = updated
-        }
+        recordCommittedRequest(webView.url)
         if designMode { applyDesignModeToWebView() }
         #if DEBUG
         if !didRunDesignDemo, let demoMode = Router.debugArgValue("-ax.designDemo"), !demoMode.isEmpty,
@@ -304,19 +413,17 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             }
         }
         #endif
-        let checkJS = "(function(){var b=document.body;if(!b)return false;if((b.innerText||'').trim().length>0)return true;return b.querySelector('img,svg,canvas,video,iframe,input,button,a')!==null;})();"
-        webView.evaluateJavaScript(checkJS, in: nil, in: .defaultClient) { [weak self] result in
-            guard case .success(let val) = result, let hasContent = val as? Bool else { return }
-            Task { @MainActor [weak self] in
-                guard let self, !self.isLoading, self.loadError == nil else { return }
-                self.isEmptyDocument = !hasContent
-            }
-        }
+        scheduleEmptyCheck(on: webView)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard navigationAction.targetFrame == nil else { return nil }
         let req = navigationAction.request
+        if let proxied = proxiedLoopbackRequest(for: req) {
+            lastRequest = proxied
+            webView.load(proxied)
+            return nil
+        }
         switch DevBrowserNavigationPolicy.evaluate(url: req.url, hasAuthHeaders: hasAuthHeaders(req), hubBaseURL: hubBaseURL) {
         case .allow: lastRequest = req; webView.load(req)
         case .reloadUnauthenticated(let cleanURL): let r = URLRequest(url: cleanURL); lastRequest = r; webView.load(r)
@@ -334,6 +441,7 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
             case NSURLErrorCannotConnectToHost: return "미리보기 서버에 연결할 수 없어요. 개발 서버가 켜져 있는지 확인해 주세요."
             case NSURLErrorCannotFindHost: return "주소를 찾지 못했어요. URL을 다시 확인해 주세요."
             case NSURLErrorTimedOut: return "응답 시간이 초과됐어요."
+            case NSURLErrorAppTransportSecurityRequiresSecureConnection: return "보안 정책 때문에 http:// 주소를 열 수 없어요. https:// 주소로 다시 시도해 주세요."
             case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted: return "보안(HTTPS) 연결을 확인하지 못했어요."
             default: break
             }
@@ -354,7 +462,11 @@ final class DevBrowserController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     }
 
     private func syncNavState(_ webView: WKWebView) {
-        currentURL = webView.url; pageTitle = webView.title ?? ""; canGoBack = webView.canGoBack; canGoForward = webView.canGoForward
+        // Called on every KVO change: write only what changed so views do not refresh for nothing.
+        if currentURL != webView.url { currentURL = webView.url }
+        if pageTitle != webView.title ?? "" { pageTitle = webView.title ?? "" }
+        if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
+        if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
     }
 
     // MARK: WKScriptMessageHandler
@@ -450,6 +562,7 @@ private func makeDesignModeWKWebView(controller: DevBrowserController) -> WKWebV
 
 @MainActor
 private func dismantleDesignModeWKWebView(_ view: WKWebView) {
+    (view.navigationDelegate as? DevBrowserController)?.detach(view)
     view.stopLoading()
     view.navigationDelegate = nil
     view.uiDelegate = nil
@@ -559,6 +672,7 @@ struct DevBrowserPreviewView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, w in if w > 0 { paneWidth = w } }
         .task(id: sessionId ?? "global") {
             let key = sessionId ?? "global"
+            connectProxyRewrite()
             if initializedForSession != key {
                 designNote = ""; showElementDetails = false; activeWeb = nil; activeTarget = nil; urlInput = ""
             }
@@ -592,7 +706,7 @@ struct DevBrowserPreviewView: View {
             activeTarget = .direct(u)
             activeWeb = nil
             let normalized = DevDesignModeFormatter.normalizePageURL(u.absoluteString, proxyHost: nil, proxyPort: nil, hubBaseURL: hubBase)
-            let display = normalized.hasPrefix("http://") ? String(normalized.dropFirst(7)) : normalized
+            let display = DevPreviewTarget.addressLabel(for: normalized)
             urlInput = display
             persistTarget(display, host: nil)
         }
@@ -818,9 +932,9 @@ struct DevBrowserPreviewView: View {
                 }
 
                 if let err = browser.loadError {
-                    statusOverlay(title: "페이지를 불러오지 못했어요", symbol: "exclamationmark.triangle.fill", tint: .orange, detail: err, button: "다시 시도")
+                    statusOverlay(title: "페이지를 불러오지 못했어요", symbol: "exclamationmark.triangle.fill", tint: .orange, detail: err, button: "다시 시도", dismiss: browser.dismissLoadError)
                 } else if browser.isEmptyDocument && !browser.isLoading {
-                    statusOverlay(title: "페이지가 비어 있어요", symbol: "doc.text.magnifyingglass", tint: .secondary, detail: "개발 서버가 빈 문서를 반환했거나 아직 렌더링 중이에요.", button: "다시 불러오기")
+                    statusOverlay(title: "페이지가 비어 있어요", symbol: "doc.text.magnifyingglass", tint: .secondary, detail: "개발 서버가 빈 문서를 반환했거나 아직 렌더링 중이에요.", button: "다시 불러오기", dismiss: browser.dismissEmptyDocument)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -886,11 +1000,15 @@ struct DevBrowserPreviewView: View {
         }
     }
 
-    private func statusOverlay(title: String, symbol: String, tint: Color, detail: String, button: String) -> some View {
+    private func statusOverlay(title: String, symbol: String, tint: Color, detail: String, button: String, dismiss: @escaping () -> Void) -> some View {
         VStack(spacing: 8) {
             Label(title, systemImage: symbol).font(.subheadline.weight(.semibold)).foregroundStyle(tint)
             Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button(button) { browser.reload() }.buttonStyle(.glass).controlSize(.small)
+            HStack(spacing: 8) {
+                Button(button) { browser.reload() }
+                Button("닫기", action: dismiss)
+            }
+            .buttonStyle(.glass).controlSize(.small)
         }
         .padding(16).card(cornerRadius: 12).padding()
     }
@@ -1006,6 +1124,10 @@ struct DevBrowserPreviewView: View {
 
     // MARK: - Actions
 
+    private func connectProxyRewrite() {
+        browser.resolveProxyURL = { [weak dev] host, port, path in dev?.proxiedWebURL(host: host, port: port, path: path) }
+    }
+
     private func persistTarget(_ label: String, host: String?) {
         onURLChange?(label); onTargetChange?(label, host)
     }
@@ -1024,7 +1146,7 @@ struct DevBrowserPreviewView: View {
                 return
             }
             let norm = DevDesignModeFormatter.normalizePageURL(existingURL.absoluteString, proxyHost: activeWeb?.host ?? initialHost, proxyPort: activeWeb?.port, hubBaseURL: hubBase)
-            urlInput = norm.hasPrefix("http://") ? String(norm.dropFirst(7)) : norm
+            urlInput = DevPreviewTarget.addressLabel(for: norm)
             if let parsed = DevPreviewTarget.parse(urlInput, defaultHost: activeWeb?.host ?? initialHost ?? defaultHost) {
                 activeTarget = parsed
                 if !browser.hasPendingOrActiveLoad { navigateToInput(overrideHost: activeWeb?.host ?? initialHost) }
