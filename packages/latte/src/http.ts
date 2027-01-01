@@ -59,24 +59,36 @@ const sendErr = (res: http.ServerResponse, status: number, error: string, messag
 function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse, error = 'too_large'): void {
   const needsDrain = !req.complete && !req.readableEnded && !req.destroyed;
   if (needsDrain) {
+    const closeAfterDrain = !res.shouldKeepAlive;
+    res.shouldKeepAlive = true;
+    const sock = req.socket;
     let drainTimer: NodeJS.Timeout | undefined;
     const stopDrain = () => {
       if (drainTimer) {
         clearTimeout(drainTimer);
         drainTimer = undefined;
       }
-      req.off('end', stopDrain);
+      req.off('end', onEnd);
       req.off('close', stopDrain);
       req.off('error', stopDrain);
+      sock?.off('close', stopDrain);
     };
-    req.once('end', stopDrain);
+    const onEnd = () => {
+      stopDrain();
+      if (closeAfterDrain) {
+        const endSock = () => {
+          try { sock?.end(); } catch { /* ignore */ }
+        };
+        if (res.writableFinished) endSock();
+        else res.once('finish', endSock);
+      }
+    };
+    req.once('end', onEnd);
     req.once('close', stopDrain);
     req.once('error', stopDrain);
+    sock?.once('close', stopDrain);
     drainTimer = setTimeout(() => {
-      drainTimer = undefined;
-      req.off('end', stopDrain);
-      req.off('close', stopDrain);
-      req.off('error', stopDrain);
+      stopDrain();
       try { req.destroy(); } catch { /* ignore */ }
     }, TOO_LARGE_DRAIN_MS);
     drainTimer.unref?.();

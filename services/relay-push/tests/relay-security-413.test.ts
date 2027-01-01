@@ -394,5 +394,40 @@ describe('Relay P1 security & 413 reliability', () => {
       const body = (await tunnelCl.json()) as { ok: boolean; error: string };
       expect(body).toMatchObject({ ok: false, error: 'payload_too_large' });
     }
+
+    // 5. Connection: close client (http.request({ agent: false })) sending 3 MB & 13 MB
+    const sendAgentFalse = (reqPath: string, payload: Buffer, contentType: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: addr.port,
+            method: 'POST',
+            path: reqPath,
+            agent: false,
+            headers: { 'content-type': contentType, 'content-length': String(payload.length) },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          },
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+
+    const threeMbBuf = Buffer.from(threeMbJson, 'utf8');
+    const thirteenMbBuf = Buffer.from(thirteenMb);
+    for (let i = 0; i < 5; i++) {
+      const regRes = await sendAgentFalse('/v1/machines/register', threeMbBuf, 'application/json');
+      expect(regRes.status).toBe(413);
+      expect(JSON.parse(regRes.body)).toEqual({ ok: false, error: 'payload_too_large' });
+    }
+    for (let i = 0; i < 5; i++) {
+      const tunRes = await sendAgentFalse('/r/mac-push413/dev/v1/upload', thirteenMbBuf, 'application/octet-stream');
+      expect(tunRes.status).toBe(413);
+      expect(JSON.parse(tunRes.body)).toMatchObject({ ok: false, error: 'payload_too_large' });
+    }
   });
 });

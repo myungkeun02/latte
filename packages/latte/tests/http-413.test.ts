@@ -111,5 +111,43 @@ describe('Latte HTTP 413 body limit reliability', () => {
       expect(uploadChunked.status).toBe(413);
       expect(await uploadChunked.json()).toEqual({ ok: false, error: 'too_large' });
     }
+
+    // 4. Connection: close client (http.request({ agent: false })) sending 3 MB & 13 MB
+    const sendAgentFalse = (reqPath: string, payload: Buffer, headers: Record<string, string>) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            method: 'POST',
+            path: reqPath,
+            agent: false,
+            headers: { 'content-length': String(payload.length), ...headers },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          },
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+
+    const threeMbBuf = Buffer.from(threeMbPayload, 'utf8');
+    const thirteenMbBuf = Buffer.from(thirteenMb);
+    for (let i = 0; i < 5; i++) {
+      const msgClose = await sendAgentFalse('/m/v1/app/messages', threeMbBuf, { 'content-type': 'application/json' });
+      expect(msgClose.status).toBe(413);
+      expect(JSON.parse(msgClose.body)).toEqual({ ok: false, error: 'too_large' });
+    }
+    for (let i = 0; i < 5; i++) {
+      const attClose = await sendAgentFalse('/m/v1/app/latte/attach', thirteenMbBuf, {
+        'content-type': 'application/octet-stream',
+        'x-file-name': 'big.bin',
+      });
+      expect(attClose.status).toBe(413);
+      expect(JSON.parse(attClose.body)).toEqual({ ok: false, error: 'too_large' });
+    }
   });
 });
