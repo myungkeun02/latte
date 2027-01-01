@@ -71,9 +71,9 @@ public enum AppIdentity {
 }
 
 /// Shared `URLSessionTaskDelegate` that enforces `APIClient.isOwnURL(_:baseURL:)` on HTTP redirects.
-/// On cross-origin, cross-tenant (e.g. `/r/alice` -> `/r/bob`), or HTTPS -> HTTP downgrade redirects,
-/// either blocks the redirect completely (for API/SSE/pairing requests) or strips sensitive auth/access headers
-/// (for external file downloads).
+/// On cross-origin or cross-tenant (e.g. `/r/alice` -> `/r/bob`) redirects it either blocks the redirect completely
+/// (API/SSE/pairing/terminal requests) or strips sensitive auth/access headers (external file downloads).
+/// HTTPS -> HTTP downgrades and non-HTTP(S) targets are never followed, on any hop.
 public final class APIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     public let baseURL: URL
     public let blockExternal: Bool
@@ -82,6 +82,7 @@ public final class APIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
         "Authorization",
         "CF-Access-Client-Id",
         "CF-Access-Client-Secret",
+        "CF-Access-Jwt-Assertion",
         "X-App-Version",
         "X-App-Platform",
     ]
@@ -92,23 +93,48 @@ public final class APIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
     }
 
     /// Evaluates whether a redirect from `originalURL` to `newRequest` stays within `baseURL`'s origin/tenant boundary.
-    public func evaluateRedirect(originalURL: URL?, newRequest: URLRequest) -> URLRequest? {
-        guard let dest = newRequest.url else { return nil }
-        let initialScheme = originalURL?.scheme?.lowercased()
-        let destScheme = dest.scheme?.lowercased()
-        let downgradedFromInitial = initialScheme == "https" && destScheme == "http"
-        let staysOwn = !downgradedFromInitial && APIClient.isOwnURL(dest, baseURL: baseURL)
-        if staysOwn {
-            return newRequest
+    /// `hopURL` is the URL that answered with this redirect, when it differs from `originalURL` (multi-hop chains).
+    /// `originalHeaders` restores the credentials Foundation drops from every redirected request, only while the whole
+    /// step stays inside the tenant.
+    public func evaluateRedirect(
+        originalURL: URL?, newRequest: URLRequest, hopURL: URL? = nil, originalHeaders: [String: String] = [:]
+    ) -> URLRequest? {
+        guard let dest = newRequest.url.map(Self.httpEquivalent) else { return nil }
+        let sources = [originalURL, hopURL].compactMap { $0.map(Self.httpEquivalent) }
+        // Stripping credentials is not enough here: the fetched bytes would still be shown as the requested resource.
+        let cameFromHTTPS = sources.contains { $0.scheme?.lowercased() == "https" }
+        switch dest.scheme?.lowercased() {
+        case "https": break
+        case "http" where !cameFromHTTPS: break
+        default: return nil
         }
-        if blockExternal || downgradedFromInitial {
-            return nil
+        var next = newRequest
+        if APIClient.isOwnURL(dest, baseURL: baseURL) {
+            if sources.allSatisfy({ APIClient.isOwnURL($0, baseURL: baseURL) }) {
+                for header in Self.sensitiveHeaders where next.value(forHTTPHeaderField: header) == nil {
+                    if let value = originalHeaders[header] { next.setValue(value, forHTTPHeaderField: header) }
+                }
+            }
+            return next
         }
-        var stripped = newRequest
+        if blockExternal { return nil }
         for header in Self.sensitiveHeaders {
-            stripped.setValue(nil, forHTTPHeaderField: header)
+            next.setValue(nil, forHTTPHeaderField: header)
         }
-        return stripped
+        return next
+    }
+
+    /// A WebSocket handshake is an HTTP request to the same server: judge `ws`/`wss` as `http`/`https`.
+    private static func httpEquivalent(_ url: URL) -> URL {
+        let scheme: String
+        switch url.scheme?.lowercased() {
+        case "ws": scheme = "http"
+        case "wss": scheme = "https"
+        default: return url
+        }
+        var comps = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        comps?.scheme = scheme
+        return comps?.url ?? url
     }
 
     public func urlSession(
@@ -118,7 +144,10 @@ public final class APIRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        completionHandler(evaluateRedirect(originalURL: task.originalRequest?.url, newRequest: request))
+        completionHandler(evaluateRedirect(
+            originalURL: task.originalRequest?.url, newRequest: request, hopURL: response.url,
+            originalHeaders: task.originalRequest?.allHTTPHeaderFields ?? [:]
+        ))
     }
 }
 
@@ -207,7 +236,7 @@ public final class APIClient: Sendable {
     /// Whether `url` belongs to this server with matching host/port, non-downgraded scheme
     /// (same scheme with matching effective port, or `http -> https` upgrade; never `https -> http` downgrade,
     /// external hosts, or hostless URLs), and matching base path prefix when `baseURL` is path-scoped
-    /// (e.g. `/r/alice` on a shared Cloud Relay). Path traversal (`..`, `%2e%2e`, `%2f`) is normalized first.
+    /// (e.g. `/r/alice` on a shared Cloud Relay). Path traversal (`..`, `%2e%2e`, `..%2f`) is rejected there.
     public func isOwnURL(_ url: URL) -> Bool {
         Self.isOwnURL(url, baseURL: config.baseURL)
     }
@@ -241,10 +270,25 @@ public final class APIClient: Sendable {
         }
         guard originMatches else { return false }
 
-        let basePrefix = normalizedPathPrefix(of: baseURL)
-        if basePrefix.isEmpty { return true }
-        let targetPath = normalizedPathPrefix(of: url)
-        return targetPath == basePrefix || targetPath.hasPrefix(basePrefix + "/")
+        if normalizedPathPrefix(of: baseURL).isEmpty { return true }
+        // Judge the path as it is sent, not as it normalizes: URLSession keeps `/r/bob/..%2Falice/x` as written, so a
+        // relay routing on the raw path hands it to bob although it normalizes into alice. A path whose meaning depends
+        // on who decodes it (any dot-segment, encoded or not) is never ours.
+        let target = decodedPathSegments(of: url)
+        let isAmbiguous = target.contains { segment in
+            segment.split(whereSeparator: { $0 == "/" || $0 == "\\" }).contains { $0 == "." || $0 == ".." }
+        }
+        guard !isAmbiguous else { return false }
+        var base = decodedPathSegments(of: baseURL)
+        while base.last == "" { base.removeLast() }
+        return target.starts(with: base)
+    }
+
+    /// Path segments split on the literal `/` of the encoded path, then percent-decoded: an encoded `%2F` stays inside
+    /// its segment and empty segments are kept, so `//r/alice` and `/r%2Falice` do not look like `/r/alice`.
+    private static func decodedPathSegments(of url: URL) -> [String] {
+        url.absoluteURL.path(percentEncoded: true).split(separator: "/", omittingEmptySubsequences: false)
+            .dropFirst().map { $0.removingPercentEncoding ?? String($0) }
     }
 
     /// Normalizes a URL's path by standardizing dot-segments (including percent-decoded `.` / `..` / `%2f`)
@@ -315,7 +359,8 @@ public final class APIClient: Sendable {
         try check(response, data)
     }
 
-    /// Underlying URLSession used for streaming file downloads.
+    /// Underlying URLSession used for streaming file downloads. It knows nothing about this server's tenant boundary:
+    /// send authenticated requests through `perform(_:)` instead.
     public var urlSession: URLSession { session }
 
     public func view<T: Decodable>(_ name: String, query: [String: String] = [:], as type: T.Type = T.self) async throws -> T {
@@ -336,7 +381,9 @@ public final class APIClient: Sendable {
         return try await send(r)
     }
 
-    func perform(_ r: URLRequest, allowExternalRedirect: Bool = false) async throws -> (Data, URLResponse) {
+    /// Sends `r` and returns the raw response. A redirect out of this server's origin + path prefix is refused, or
+    /// followed without credentials when `allowExternalRedirect` is set.
+    public func perform(_ r: URLRequest, allowExternalRedirect: Bool = false) async throws -> (Data, URLResponse) {
         let delegate = allowExternalRedirect ? downloadRedirectDelegate : apiRedirectDelegate
         do { return try await session.data(for: r, delegate: delegate) }
         catch let e as URLError { throw Self.mapURLError(e) }

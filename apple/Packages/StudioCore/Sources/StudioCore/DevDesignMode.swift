@@ -51,6 +51,34 @@ public enum DevPreviewTarget: Equatable, Sendable {
         return .proxied(host: String(m.1), port: port, path: rest)
     }
 
+    /// Whether an address typed without a scheme means `http://`: loopback, `.local`, `.ts.net`, private/link-local/CGNAT
+    /// IP literals and dotless LAN names (`devmac:3000`). Anything else is a public name, where App Transport Security
+    /// refuses plain HTTP (-1022).
+    private static func prefersHTTPDefault(for host: String) -> Bool {
+        let host = host.hasSuffix(".") ? String(host.dropLast()) : host
+        if host.contains(":") {
+            guard host != "::1" else { return true }
+            guard let first = host.split(separator: ":", omittingEmptySubsequences: false).first.flatMap({ UInt16($0, radix: 16) }) else { return false }
+            return first & 0xFE00 == 0xFC00 || first & 0xFFC0 == 0xFE80
+        }
+        if !host.contains(".") { return true }
+        if [".local", ".localhost", ".ts.net"].contains(where: host.hasSuffix) { return true }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false).map { UInt8($0) }
+        guard octets.count == 4, !octets.contains(nil), let a = octets[0], let b = octets[1] else { return false }
+        switch (a, b) {
+        case (127, _), (10, _), (172, 16...31), (192, 168), (169, 254), (100, 64...127): return true
+        default: return false
+        }
+    }
+
+    /// Address bar text for a page URL. Hides `http://` only where `parse` puts it back, so a saved address reopens the same URL.
+    public static func addressLabel(for url: String) -> String {
+        guard url.hasPrefix("http://"), let host = DevPreviewLinkRouter.normalizedHost(URL(string: url)?.host),
+              prefersHTTPDefault(for: host) else { return url }
+        return String(url.dropFirst(7))
+    }
+
+    /// Parses an address typed without or with a scheme: `3000`, `:5173/settings`, `localhost:3000/app`, `devmac:3000`, `example.com`.
     public static func parse(_ raw: String, defaultHost: String) -> DevPreviewTarget? {
         guard let trimmed = raw.nonEmptyTrimmed else { return nil }
         let bare = trimmed.hasPrefix(":") ? String(trimmed.dropFirst()) : trimmed
@@ -75,6 +103,7 @@ public enum DevPreviewTarget: Equatable, Sendable {
             if let f = comps?.percentEncodedFragment, !f.isEmpty { path += "#" + f }
             return .proxied(host: defaultHost, port: port, path: path)
         }
+        if !hasLeadingScheme && !prefersHTTPDefault(for: host) { return URL(string: "https://" + trimmed).map { .direct($0) } }
         return .direct(url)
     }
 }
@@ -230,6 +259,21 @@ public enum DevBrowserNavigationPolicy {
     public static func parseProxiedHubURL(_ url: URL, hubBaseURL: URL? = nil) -> (host: String, port: Int, path: String)? {
         guard case .proxied(let host, let port, let path) = DevPreviewTarget.parseProxiedHubURL(url, hubBaseURL: hubBaseURL) else { return nil }
         return (host, port, path)
+    }
+
+    /// The hub proxy URL for an in-page navigation to a loopback dev server (`http://localhost:3000/callback`) while a preview
+    /// of `proxyHost` is on screen: `localhost` there means that host, not the device showing the page.
+    /// `nil` for anything else, including the hub itself when it runs on loopback.
+    public static func rewrittenLoopbackProxyURL(
+        for url: URL?, proxyHost: String?, hubBaseURL: URL?,
+        buildProxyURL: (_ host: String, _ port: Int, _ path: String) -> URL?
+    ) -> URL? {
+        guard let url, url.user == nil, url.password == nil, let proxyHost, let hub = hubBaseURL,
+              !(url.host?.lowercased() == hub.host?.lowercased() && effectivePort(for: url) == effectivePort(for: hub)),
+              url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https",
+              case .proxied(let host, let port, let path) = DevPreviewLinkRouter.route(url: url, defaultHost: proxyHost, hubBaseURL: hub)
+        else { return nil }
+        return buildProxyURL(host, port, path)
     }
 
     public static func isDirectSendAllowed(activeTarget: DevPreviewTarget?, capturedPageURL: String?, hubBaseURL: URL?) -> Bool {

@@ -69,6 +69,8 @@ public actor FileCache {
         init(configuration: URLSessionConfiguration) {
             self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         }
+        /// A URLSession retains its delegate (and itself) until it is invalidated.
+        deinit { session.finishTasksAndInvalidate() }
     }
 
     private func pooledSession(for sourceSession: URLSession, allowsExpensive: Bool, allowsConstrained: Bool) -> PooledDownloadSession {
@@ -84,6 +86,7 @@ public actor FileCache {
     }
 
     internal var pooledSessionCount: Int { sessionPool.count }
+    internal var pooledDelegates: [PooledDownloadSessionDelegate] { sessionPool.values.map(\.delegate) }
 
     private struct CoalescedWaiter { var continuation: CheckedContinuation<URL, Error>; var onProgress: (@Sendable (FileDownloadProgress) -> Void)? }
     private final class CoalescedEntry {
@@ -471,7 +474,6 @@ final class StreamingFileDownloader: @unchecked Sendable {
     private var handle: FileHandle?; private var expectedBytes: Int64?; private var receivedBytes: Int64 = 0
     private var errorBuffer = Data(); private var failingResponse: URLResponse?; private var terminalError: Error?
     private var finished = false; private var lastProgressReport: TimeInterval = 0
-    private var initialOrigin: (scheme: String?, host: String?, port: Int?)?
 
     init(session: URLSession, muxDelegate: PooledDownloadSessionDelegate, destination: URL, maxBytes: Int64,
          baseURL: URL? = nil, validate: @escaping @Sendable (URLResponse, Data) throws -> Void, onProgress: (@Sendable (FileDownloadProgress) -> Void)?) {
@@ -485,7 +487,6 @@ final class StreamingFileDownloader: @unchecked Sendable {
                 let started: URLSessionDataTask? = lock.withLock {
                     if finished { cont.resume(throwing: terminalError ?? CancellationError()); return nil }
                     continuation = cont
-                    if let u = request.url { initialOrigin = (u.scheme?.lowercased(), u.host?.lowercased(), DevBrowserNavigationPolicy.effectivePort(for: u)) }
                     let t = session.dataTask(with: request)
                     task = t; taskIdentifier = t.taskIdentifier
                     muxDelegate.register(self, for: t.taskIdentifier)
@@ -530,19 +531,11 @@ final class StreamingFileDownloader: @unchecked Sendable {
     }
 
     func handleRedirection(_ session: URLSession, task: URLSessionTask, response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        let (origin, isDone) = lock.withLock { (initialOrigin, finished) }
-        guard !isDone else { completionHandler(nil); return }
-        var next = request
-        if let dest = request.url {
-            let stays: Bool
-            if let pairedBase = baseURL {
-                stays = !(origin?.scheme == "https" && dest.scheme?.lowercased() == "http") && APIClient.isOwnURL(dest, baseURL: pairedBase)
-            } else if let origin {
-                stays = dest.scheme?.lowercased() == origin.scheme && dest.host?.lowercased() == origin.host && DevBrowserNavigationPolicy.effectivePort(for: dest) == origin.port
-            } else { stays = false }
-            if !stays { for header in APIRedirectDelegate.sensitiveHeaders { next.setValue(nil, forHTTPHeaderField: header) } }
-        }
-        completionHandler(next)
+        // Without a paired server the boundary is the origin of the first request.
+        guard !lock.withLock({ finished }), let original = task.originalRequest?.url,
+              let boundary = baseURL ?? URL(string: "/", relativeTo: original)?.absoluteURL else { completionHandler(nil); return }
+        APIRedirectDelegate(baseURL: boundary, blockExternal: false)
+            .urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
     }
 
     func handleResponse(_ session: URLSession, dataTask: URLSessionDataTask, response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

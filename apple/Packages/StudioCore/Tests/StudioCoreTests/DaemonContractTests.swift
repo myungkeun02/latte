@@ -495,7 +495,6 @@ final class DaemonContractTests: XCTestCase {
         XCTAssertTrue(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/")!))
         XCTAssertTrue(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/m/v1/app/files/1")!))
         XCTAssertTrue(aliceClient.isOwnURL(URL(string: "https://relay.example.com:443/r/alice/m/v1/app/files/1")!))
-        XCTAssertTrue(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/sub/../m/v1/app/files/1")!))
 
         // Blocked URLs: sibling tenant, prefix collision, root, and traversal bypass attempts
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/bob/m/v1/app/files/1")!))
@@ -503,6 +502,8 @@ final class DaemonContractTests: XCTestCase {
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice-other/m/v1/app/files/1")!))
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/")!))
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/m/v1/app/files/1")!))
+        // Dot-segments mean different tenants to different decoders, so they are refused even when they stay inside.
+        XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/sub/../m/v1/app/files/1")!))
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/../bob/m/v1/app/files/1")!))
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/../../r/bob/m/v1/app/files/1")!))
         XCTAssertFalse(aliceClient.isOwnURL(URL(string: "https://relay.example.com/r/alice/%2e%2e/bob/m/v1/app/files/1")!))
