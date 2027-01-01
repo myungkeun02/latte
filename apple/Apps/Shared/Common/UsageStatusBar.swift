@@ -282,7 +282,7 @@ struct HostHealthStrip: View {
     private var shouldShow: Bool {
         guard !dev.hosts.isEmpty else { return false }
         if sizeClass != .compact { return true }
-        return dev.hostFilter != nil || dev.hosts.contains { !$0.online || $0.isDegraded || $0.hasResourcePressure }
+        return dev.hostFilter != nil || dev.hosts.contains { $0.statusLevel != .healthy }
     }
 
     var body: some View {
@@ -367,7 +367,14 @@ struct HostHealthStrip: View {
                     .background(Capsule().fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
-                .help("\(h.label)\(h.online ? "" : " (연결 끊김)")\(h.latencyLabel.isEmpty ? "" : " · 응답 시간 \(h.latencyLabel)")\(h.telemetryDetail.map { " · \($0)" } ?? "")\(working > 0 ? " · 작업 중인 메인 세션 \(working)개" : "")\n누르면 이 맥의 세션만 봐요\(selected ? " (다시 누르면 전체)" : "").")
+                .help("\(h.label)\(h.statusLevel == .offline ? " (연결 끊김)" : "")\(h.latencyLabel.isEmpty ? "" : " · 응답 시간 \(h.latencyLabel)")\(h.telemetryDetail.map { " · \($0)" } ?? "")\(working > 0 ? " · 작업 중인 메인 세션 \(working)개" : "")\n누르면 이 맥의 세션만 봐요\(selected ? " (다시 누르면 전체)" : "").")
+                // The label replaces the chip's texts, so what it leaves out goes into the value.
+                .accessibilityLabel(h.chipAccessibilityLabel)
+                .accessibilityValue([
+                    h.statusLevel == .offline || h.latencyLabel.isEmpty ? nil : "응답 시간 \(h.latencyLabel)",
+                    working > 0 ? "작업 중인 메인 세션 \(working)개" : nil,
+                ].compactMap { $0 }.joined(separator: ", "))
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
             if hidden > 0 {
                 Menu {

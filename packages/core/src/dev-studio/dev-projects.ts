@@ -422,7 +422,7 @@ export class DevProjectStore {
 
   private async writeAtomic(projects: DevStudioProject[]): Promise<void> {
     const rawText = JSON.stringify({ version: 1, projects }, null, 2);
-    await writeJsonAtomic(this.file, null, { raw: rawText, unlinkOnError: true });
+    await writeJsonAtomic(this.file, null, { raw: rawText });
     this._revision += 1;
     const contentHash = hashText(rawText);
     this.lastContentHash = contentHash;
@@ -436,7 +436,7 @@ export class DevProjectStore {
     if (skipped > 0 && rawText !== undefined) {
       const bak = `${this.file}.bak`;
       try {
-        await writeJsonAtomic(bak, null, { raw: rawText, unlinkOnError: true });
+        await writeJsonAtomic(bak, null, { raw: rawText });
         console.error(`[dev-studio] projects.json had ${skipped} skipped entr${skipped === 1 ? 'y' : 'ies'}; backed up raw file to ${bak} before write`);
       } catch (e) {
         console.error('[dev-studio] failed to write projects.json.bak:', e);

@@ -237,6 +237,7 @@ export class SessionSearchIndex {
       fsSync.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.initSchema();
   }
 
