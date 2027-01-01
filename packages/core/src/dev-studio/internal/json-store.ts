@@ -57,7 +57,7 @@ export async function runPool<T, R>(items: readonly T[], concurrency: number, fn
 export async function writeJsonAtomic(
   file: string,
   data: unknown,
-  opts: { pretty?: boolean; raw?: string; unlinkOnError?: boolean } = {},
+  opts: { pretty?: boolean; raw?: string } = {},
 ): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const text = opts.raw ?? JSON.stringify(data, null, opts.pretty ? 2 : undefined);
@@ -66,8 +66,24 @@ export async function writeJsonAtomic(
     await fs.writeFile(tmp, text, { mode: 0o600 });
     await fs.rename(tmp, file);
   } catch (e) {
-    if (opts.unlinkOnError) await fs.unlink(tmp).catch(() => undefined);
+    await fs.unlink(tmp).catch(() => undefined);
     throw e;
+  }
+}
+
+const ORPHAN_TMP_AGE_MS = 3_600_000;
+
+/**
+ * Removes temp files (`<name>.json.<pid>….tmp`) that a process killed in the middle of an atomic write left in `dir`.
+ * A write takes far less than an hour, so younger files may belong to another live process and stay. Never rejects.
+ */
+export async function sweepOrphanTmpFiles(dir: string): Promise<void> {
+  const cutoff = Date.now() - ORPHAN_TMP_AGE_MS;
+  for (const e of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isFile() || !/\.json\..+\.tmp$/.test(e.name)) continue;
+    const file = path.join(dir, e.name);
+    const st = await fs.stat(file).catch(() => null);
+    if (st && st.mtimeMs < cutoff) await fs.unlink(file).catch(() => undefined);
   }
 }
 
@@ -107,7 +123,7 @@ export class JsonFileStore<T> {
     const file = this.file;
     const run = this.saving.catch(() => undefined).then(async () => {
       try {
-        await writeJsonAtomic(file, data, { pretty: opts.pretty, unlinkOnError: true });
+        await writeJsonAtomic(file, data, { pretty: opts.pretty });
       } catch (e) {
         opts.logError?.(e);
         if (!opts.swallowErrors) throw e;

@@ -35,7 +35,7 @@ import { AUTO_FALLBACK_MIN_WAIT_MS, pickFallbackModel, suggestFallbackModel, typ
 import { defaultCoordinatorBlock, recommendOrchestrationRoles } from './harness.js';
 import { isHubUnreachableError, type DevApiCaller } from './hub-api-proxy.js';
 import { execGitReadOnly } from './internal/git-exec.js';
-import { KeyedMutex, lruSet, oneLine, readJsonFile, rec } from './internal/json-store.js';
+import { KeyedMutex, lruSet, oneLine, readJsonFile, rec, sweepOrphanTmpFiles } from './internal/json-store.js';
 import { buildInvocation } from './invocation.js';
 import { interruptedResumePrompt, isSessionResumable, LiveTurnJournal, MAX_RESUME_ATTEMPTS } from './live-journal.js';
 import { devRateLimitKey } from './opencode-usage.js';
@@ -44,7 +44,7 @@ import { expandSlashCommand, loadRepoPluginManifest } from './plugin-manifest.js
 import type { PrCache } from './prs.js';
 import {
   ExternalScanner, externalSummary, gitCmd, gitSnapshot, isAllowedRepoPath, listStudioSessions, loadStudioSession,
-  mergeTurns, overlaySummary, saveStudioSession, sourceOfId, studioSummary,
+  mergeTurns, overlaySummary, saveStudioSession, sourceOfId, studioSessionsDir, studioSummary,
 } from './scanner.js';
 import { mergeClaudeRateLimit, StreamParser, type RunEvent } from './stream-parse.js';
 import { findMatchingChild, normalizeFeatureKey, SubsessionDesk, type FindReusableChildQuery } from './subsessions.js';
@@ -360,7 +360,11 @@ export class DevRunner {
     this.bus = deps.bus ?? new DevBus();
     const devDir = path.join(deps.axHome, 'dev-studio');
     this.journal = new LiveTurnJournal(devDir, deps.journalFlushMs);
-    if (!deps.readOnly) { this.recovered = this.recoverInterrupted(devDir); this.track(this.recovered); }
+    if (!deps.readOnly) {
+      this.recovered = this.recoverInterrupted(devDir);
+      this.track(this.recovered);
+      for (const dir of [devDir, studioSessionsDir(deps.axHome)]) this.track(sweepOrphanTmpFiles(dir));
+    }
     this.scanner = deps.scanner ?? new ExternalScanner(this.userHome);
     this.collab = new CollabRunner(this);
     this.subsessions = new SubsessionDesk(this);

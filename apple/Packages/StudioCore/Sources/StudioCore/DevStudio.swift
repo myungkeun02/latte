@@ -145,6 +145,15 @@ public enum DevHostPressure: Sendable, Hashable {
 /// What a host's status dot says, from calm to alarming.
 public enum DevHostStatusLevel: Sendable, Hashable {
     case healthy, offline, warning, critical
+
+    public var label: String {
+        switch self {
+        case .healthy: "정상"
+        case .offline: "연결 끊김"
+        case .warning: "주의"
+        case .critical: "위험"
+        }
+    }
 }
 
 /// CPU / RAM telemetry. Every value is nil when the server did not send it, sent nonsense, or the host is offline
@@ -159,13 +168,13 @@ extension DevHost {
     static let criticalFreeMemMb = 1024
 
     private var validLoad: Double? {
-        guard online, let l = loadAvg1m, l.isFinite, l >= 0 else { return nil }
+        guard resolvedHealth != "offline", let l = loadAvg1m, l.isFinite, l >= 0 else { return nil }
         return l
     }
     private var validCpuCount: Int? { cpuCount.flatMap { $0 > 0 ? $0 : nil } }
     private var validTotalMemMb: Int? { totalMemMb.flatMap { $0 > 0 ? $0 : nil } }
     private var validFreeMemMb: Int? {
-        guard online, let free = freeMemMb, free >= 0 else { return nil }
+        guard resolvedHealth != "offline", let free = freeMemMb, free >= 0 else { return nil }
         return validTotalMemMb.map { min($0, free) } ?? free
     }
 
@@ -234,6 +243,11 @@ extension DevHost {
             return "여유 메모리 \(Self.memoryLabel(mb: free))\(total)\(isLowMemory ? ", 부족" : "")"
         }
         return Self.joined([load, memory])
+    }
+
+    /// Everything a host chip shows by color alone: "개발 맥, 주의, CPU 부하 14.0 (코어 10개), 높음".
+    public var chipAccessibilityLabel: String {
+        [label, statusLevel.label, telemetryDetail].compactMap { $0 }.joined(separator: ", ")
     }
 
     private static func memoryLabel(mb: Int) -> String {

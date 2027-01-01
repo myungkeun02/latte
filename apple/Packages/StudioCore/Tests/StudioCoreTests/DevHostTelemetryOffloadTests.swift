@@ -162,6 +162,22 @@ struct DevHostTelemetryOffloadTests {
         #expect(try decodeHost(#""health":"offline""#).statusLevel == .offline)
     }
 
+    /// `online: true` with `health: "offline"` contradicts itself: the host counts as offline everywhere.
+    @Test func offlineHealthOutranksResourcePressure() throws {
+        var gone = try decodeHost(#""health":"offline","loadAvg1m":40,"cpuCount":10,"totalMemMb":18432,"freeMemMb":100"#)
+        #expect(gone.online)
+        #expect(gone.statusLevel == .offline)
+        #expect(!gone.hasResourcePressure)
+        #expect(gone.telemetryLabel == nil)
+        #expect(gone.telemetryAlertLabel == nil)
+        #expect(gone.telemetryDetail == nil)
+
+        gone.id = "gone"; gone.label = "A"
+        var warn = host(load: 14, cpus: 10)
+        warn.id = "warn"; warn.label = "Z"
+        #expect(DevHost.stripOrder([gone, warn], selected: nil).map(\.id) == ["warn", "gone"])
+    }
+
     @Test func stripShowsPressuredHostsBeforeTheOverflowMenu() {
         func named(_ id: String, _ label: String, load: Double = 1, free: Int = 8192, online: Bool = true) -> DevHost {
             var h = host(load: load, cpus: 10, total: 18432, free: free, online: online)
@@ -198,6 +214,17 @@ struct DevHostTelemetryOffloadTests {
         #expect(host(load: 9, cpus: 10).telemetryDetail == "CPU 부하 9.0 (코어 10개), 바쁨")
         #expect(host(load: 14, cpus: 10, total: 8192, free: 900).telemetryDetail
             == "CPU 부하 14.0 (코어 10개), 높음 · 여유 메모리 900MB / 전체 8GB, 부족")
+    }
+
+    @Test func chipAccessibilityLabelSaysWhatTheDotColorShows() throws {
+        #expect(host().chipAccessibilityLabel == "개발 맥, 정상")
+        #expect(host(load: 2.2, cpus: 11, total: 18432, free: 5734).chipAccessibilityLabel
+            == "개발 맥, 정상, CPU 부하 2.2 (코어 11개) · 여유 메모리 5.6GB / 전체 18GB")
+        #expect(host(load: 14, cpus: 10).chipAccessibilityLabel == "개발 맥, 주의, CPU 부하 14.0 (코어 10개), 높음")
+        #expect(host(free: 900).chipAccessibilityLabel == "개발 맥, 위험, 여유 메모리 900MB, 부족")
+        // offline hosts drop their stale readings
+        #expect(host(load: 40, cpus: 10, free: 100, online: false).chipAccessibilityLabel == "개발 맥, 연결 끊김")
+        #expect(try decodeHost(#""health":"offline","loadAvg1m":40,"cpuCount":10"#).chipAccessibilityLabel == "개발 맥, 연결 끊김")
     }
 
     // MARK: offload attribution

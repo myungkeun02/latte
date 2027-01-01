@@ -106,7 +106,7 @@ export async function trustWorktreeConfig(axHome: string, repoRoot: string, hash
   const current: Record<string, string> = {};
   for (const [k, v] of Object.entries(rec(await readJsonFile<unknown>(file)))) if (typeof v === 'string') current[k] = v;
   current[resolveRealSync(repoRoot)] = hash;
-  await writeJsonAtomic(file, current, { pretty: true, unlinkOnError: true });
+  await writeJsonAtomic(file, current, { pretty: true });
 }
 
 /** Resolves a relative path strictly inside canonical `realpath(root)`, rejecting traversal, symlink escapes, `.git`, and private keys. */
