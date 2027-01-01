@@ -39,6 +39,7 @@ const formatMaxFileSize = (maxBytes: number): string =>
   : `${maxBytes}B`;
 
 const BLOCKED_BASENAME_RE = /^(?:\.env(?:\..+)?|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|\.netrc|\.npmrc|credentials\.json)$|\.(?:pem|key|p8|p12|pfx)$/i;
+const STUDIO_SECRET_BASENAMES = new Set(['devices.json', 'relay.json', 'local.token']);
 const BLOCKED_DIR_SEGMENTS = new Set(['.aws', '.ssh', '.ax-devstudio', '.claude', '.gnupg']);
 const BLOCKED_PAIR_SEGMENTS = new Set(['.git/config', '.codex/auth.json', '.docker/config.json', '.kube/config']);
 const SKIP_WALK_DIRS = new Set(['.git', 'node_modules', 'dist', '.ax-worktrees']);
@@ -57,6 +58,13 @@ export function isBlockedSecretPath(relPath: string, realPath?: string): boolean
 export interface SafeReadRepoFileOptions {
   userHome?: string;
   extraRoots?: string[];
+  /**
+   * Explicitly whitelisted root directories (such as `<studioHome>/dev-studio/generated` and
+   * `<studioHome>/dev-studio/screenshots`) whose own prefix may contain a blocked directory
+   * segment like `.ax-devstudio`. Secret-path checks still run on all path segments inside
+   * the whitelisted root, and containment/symlink protections remain enforced.
+   */
+  allowSecretPrefixRoots?: string[];
   maxBytes?: number;
 }
 
@@ -71,6 +79,25 @@ export interface SafeReadRepoFileResult {
 }
 
 const isContainedIn = (target: string, root: string): boolean => target === root || target.startsWith(`${root}${path.sep}`);
+
+async function matchAllowSecretPrefixRoot(
+  realRoot: string,
+  realTarget: string,
+  allowSecretPrefixRoots?: string[],
+): Promise<string | null> {
+  if (!allowSecretPrefixRoots?.length) return null;
+  for (const rawRoot of allowSecretPrefixRoots) {
+    if (!rawRoot) continue;
+    const resolvedAllowed = path.resolve(rawRoot);
+    const lst = await fs.lstat(resolvedAllowed).catch(() => null);
+    if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
+    const realAllowed = await fs.realpath(resolvedAllowed).catch(() => null);
+    if (realAllowed && isContainedIn(realRoot, realAllowed) && isContainedIn(realTarget, realAllowed)) {
+      return realAllowed;
+    }
+  }
+  return null;
+}
 
 export async function safeReadRepoFile(
   repoRoot: string,
@@ -105,7 +132,14 @@ export async function safeReadRepoFile(
   }
 
   const relFromRealRoot = path.relative(realRoot, realTarget);
-  if (isBlockedSecretPath(relFromRealRoot, realTarget)) {
+  const matchedPrefixRoot = await matchAllowSecretPrefixRoot(realRoot, realTarget, opts.allowSecretPrefixRoots);
+  if (matchedPrefixRoot) {
+    const relFromPrefixRoot = path.relative(matchedPrefixRoot, realTarget);
+    const baseName = path.basename(realTarget).toLowerCase();
+    if (STUDIO_SECRET_BASENAMES.has(baseName) || isBlockedSecretPath(relFromRealRoot) || isBlockedSecretPath(relFromPrefixRoot)) {
+      throw new DaemonHttpError(403, 'forbidden_secret', '보안상 민감한 파일은 열 수 없어요.');
+    }
+  } else if (isBlockedSecretPath(relFromRealRoot, realTarget)) {
     throw new DaemonHttpError(403, 'forbidden_secret', '보안상 민감한 파일은 열 수 없어요.');
   }
 
