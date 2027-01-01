@@ -410,7 +410,7 @@ export function writeUpgradeError(
   socket.destroy();
 }
 
-const PAYLOAD_TOO_LARGE_DRAIN_MS = 2_000;
+const PAYLOAD_TOO_LARGE_DRAIN_MS = 10_000;
 
 export function sendPayloadTooLarge(
   req: http.IncomingMessage,
@@ -418,43 +418,32 @@ export function sendPayloadTooLarge(
   body: unknown = { ok: false, error: 'payload_too_large' },
   drainTimeoutMs = PAYLOAD_TOO_LARGE_DRAIN_MS,
 ): void {
-  req.pause();
-  let destroyed = false;
-  const destroyReq = () => {
-    if (destroyed) return;
-    destroyed = true;
-    try { req.destroy(); } catch { /* ignore */ }
-  };
-  if (res.headersSent || res.writableEnded) {
-    destroyReq();
-    return;
-  }
-  let drainTimer: NodeJS.Timeout | undefined;
-  const clearDrainTimer = () => {
-    if (drainTimer) {
-      clearTimeout(drainTimer);
+  const needsDrain = !req.complete && !req.readableEnded && !req.destroyed;
+  if (needsDrain) {
+    let drainTimer: NodeJS.Timeout | undefined;
+    const stopDrain = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      req.off('end', stopDrain);
+      req.off('close', stopDrain);
+      req.off('error', stopDrain);
+    };
+    req.once('end', stopDrain);
+    req.once('close', stopDrain);
+    req.once('error', stopDrain);
+    drainTimer = setTimeout(() => {
       drainTimer = undefined;
-    }
-  };
-  const onFinish = () => {
-    clearDrainTimer();
-    res.off('close', onClose);
-    destroyReq();
-  };
-  const onClose = () => {
-    clearDrainTimer();
-    res.off('finish', onFinish);
-  };
-  res.once('finish', onFinish);
-  res.once('close', onClose);
-  drainTimer = setTimeout(() => {
-    drainTimer = undefined;
-    res.off('finish', onFinish);
-    res.off('close', onClose);
-    destroyReq();
-  }, drainTimeoutMs);
-  drainTimer.unref?.();
-  sendJson(res, 413, body, { connection: 'close' });
+      req.off('end', stopDrain);
+      req.off('close', stopDrain);
+      req.off('error', stopDrain);
+      try { req.destroy(); } catch { /* ignore */ }
+    }, drainTimeoutMs);
+    drainTimer.unref?.();
+    req.resume();
+  }
+  sendJson(res, 413, body);
 }
 
 export function readJsonBody(

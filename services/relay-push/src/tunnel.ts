@@ -612,10 +612,11 @@ export class TunnelManager {
       stream.drainTimer.unref?.();
     };
 
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       if (uploadAborted || stream.finished) return;
       if ((uploadedBytes += chunk.length) > this.limits.maxUploadBytes) {
         uploadAborted = true;
+        req.off('data', onData);
         this.finishHttpStream(tunnel, stream, 'upload_too_large');
         sendPayloadTooLarge(req, res, { ok: false, error: 'payload_too_large', maxBytes: this.limits.maxUploadBytes });
         return;
@@ -625,7 +626,8 @@ export class TunnelManager {
         if (!this.sendFrame(tunnel, { type: 'req_chunk', streamId, data: slice })) { uploadAborted = true; return; }
       }
       if (tunnel.ws.bufferedAmount > this.limits.tunnelHighWaterMarkBytes) pauseForTunnelDrain();
-    });
+    };
+    req.on('data', onData);
     req.on('end', () => { if (!uploadAborted && !stream.finished) this.sendFrame(tunnel, { type: 'req_end', streamId }); });
     req.on('error', () => this.finishHttpStream(tunnel, stream, 'client_request_error'));
   }

@@ -185,7 +185,8 @@ function authorizeFederation(
 ): { ok: true } | { ok: false; status: number; text: string; error: string; retryAfterSec?: number } {
   const sourceId = singleHeader(req.headers['x-relay-machine-id']) ?? singleHeader(req.headers['x-machine-id']);
   const explicit = singleHeader(req.headers['x-relay-machine-secret']);
-  const secret = explicit ? (extractBearerToken(explicit) ?? explicit) : extractBearerToken(req.headers.authorization);
+  const bearerToken = extractBearerToken(req.headers.authorization);
+  const secret = explicit ? (extractBearerToken(explicit) ?? explicit) : bearerToken;
 
   if (!sourceId || !secret || !deps.registry.verify(sourceId, secret)) {
     deps.log({ level: 'warn', event: isWs ? 'federation_ws_auth_failed' : 'federation_auth_failed', machineId: targetMachineId });
@@ -200,7 +201,9 @@ function authorizeFederation(
     return { ok: false, status: 429, text: 'Too Many Requests', error: 'rate_limited', retryAfterSec: rate.retryAfterSec };
   }
   delete req.headers['x-relay-machine-secret'];
-  if (!explicit) delete req.headers.authorization;
+  if (!explicit || (bearerToken && (constantTimeStringEqual(bearerToken, secret) || deps.registry.verify(sourceId, bearerToken)))) {
+    delete req.headers.authorization;
+  }
   return { ok: true };
 }
 

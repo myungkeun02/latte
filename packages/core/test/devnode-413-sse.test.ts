@@ -38,7 +38,7 @@ describe('DevNode server 413 body limit & SSE hardening', () => {
     while (closers.length) await closers.pop()!();
   });
 
-  it('returns clean HTTP 413 JSON with Connection: close for Content-Length and chunked oversized bodies', async () => {
+  it('returns 100% HTTP 413 JSON for repeated multi-MB Content-Length and chunked oversized bodies without TCP RST', async () => {
     const started = await startDevNodeServer({
       backend: createMockBackend(),
       axHome: '/tmp/unused-devnode-test',
@@ -48,47 +48,66 @@ describe('DevNode server 413 body limit & SSE hardening', () => {
     });
     closers.push(started.close);
 
-    // 1. Oversized Content-Length (> 64KB MAX_JSON on /dev/v1/act/ping)
-    const bigPayload = JSON.stringify({ data: 'x'.repeat(128 * 1024) });
-    const clRes = await fetch(`http://127.0.0.1:${started.port}/dev/v1/act/ping`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${TEST_TOKEN}`,
-        'content-type': 'application/json',
-      },
-      body: bigPayload,
-    });
-    expect(clRes.status).toBe(413);
-    expect(clRes.headers.get('connection')?.toLowerCase()).toBe('close');
-    expect(await clRes.json()).toEqual({ ok: false, error: 'too_large' });
+    // 1. Repeated 3 MB Content-Length (> 64KB MAX_JSON on /dev/v1/act/ping)
+    const threeMbPayload = JSON.stringify({ data: 'x'.repeat(3 * 1024 * 1024) });
+    for (let i = 0; i < 5; i++) {
+      const clRes = await fetch(`http://127.0.0.1:${started.port}/dev/v1/act/ping`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: threeMbPayload,
+      });
+      expect(clRes.status).toBe(413);
+      expect(await clRes.json()).toEqual({ ok: false, error: 'too_large' });
+    }
 
-    // 2. Oversized Transfer-Encoding: chunked (> 64KB MAX_JSON)
-    let sent = 0;
-    const stream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (sent === 0) controller.enqueue(new TextEncoder().encode('{"pad":"'));
-        if (sent < 16) {
-          sent++;
-          controller.enqueue(new Uint8Array(8192).fill(0x61));
-        } else {
-          controller.enqueue(new TextEncoder().encode('"}'));
-          controller.close();
-        }
-      },
-    });
-    const chunkedRes = await fetch(`http://127.0.0.1:${started.port}/dev/v1/act/ping`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${TEST_TOKEN}`,
-        'content-type': 'application/json',
-      },
-      body: stream,
-      // @ts-expect-error Node fetch supports half-duplex streaming request bodies
-      duplex: 'half',
-    });
-    expect(chunkedRes.status).toBe(413);
-    expect(chunkedRes.headers.get('connection')?.toLowerCase()).toBe('close');
-    expect(await chunkedRes.json()).toEqual({ ok: false, error: 'too_large' });
+    // 2. Repeated 3 MB Transfer-Encoding: chunked (> 64KB MAX_JSON)
+    const chunk64k = new Uint8Array(64 * 1024).fill(0x61);
+    for (let i = 0; i < 5; i++) {
+      let sent = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent === 0) controller.enqueue(new TextEncoder().encode('{"pad":"'));
+          if (sent < 48) {
+            sent++;
+            controller.enqueue(chunk64k);
+          } else {
+            controller.enqueue(new TextEncoder().encode('"}'));
+            controller.close();
+          }
+        },
+      });
+      const chunkedRes = await fetch(`http://127.0.0.1:${started.port}/dev/v1/act/ping`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: stream,
+        // @ts-expect-error Node fetch supports half-duplex streaming request bodies
+        duplex: 'half',
+      });
+      expect(chunkedRes.status).toBe(413);
+      expect(await chunkedRes.json()).toEqual({ ok: false, error: 'too_large' });
+    }
+
+    // 3. Repeated 13 MB upload (> 12MB MAX_UPLOAD on /dev/v1/attach)
+    const thirteenMb = new Uint8Array(13 * 1024 * 1024).fill(0x41);
+    for (let i = 0; i < 3; i++) {
+      const attRes = await fetch(`http://127.0.0.1:${started.port}/dev/v1/attach`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_TOKEN}`,
+          'content-type': 'application/octet-stream',
+          'x-file-name': 'big.bin',
+        },
+        body: thirteenMb,
+      });
+      expect(attRes.status).toBe(413);
+      expect(await attRes.json()).toEqual({ ok: false, error: 'too_large' });
+    }
   });
 
   it('disables server.requestTimeout for long-lived SSE and sets X-Accel-Buffering: no', async () => {

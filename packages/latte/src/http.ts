@@ -39,7 +39,7 @@ const readIntParam = (url: URL, key: string): number | undefined => {
 
 const extractMime = (raw: unknown): string => MIME_RE.exec(String(raw ?? '').trim())?.[0]?.toLowerCase() ?? 'application/octet-stream';
 
-const TOO_LARGE_DRAIN_MS = 2_000;
+const TOO_LARGE_DRAIN_MS = 10_000;
 
 function sendJson(res: http.ServerResponse, status: number, body: Record<string, unknown>, extraHeaders?: Record<string, string>): void {
   if (res.headersSent || res.writableEnded) return;
@@ -57,43 +57,32 @@ const sendErr = (res: http.ServerResponse, status: number, error: string, messag
   sendJson(res, status, { ok: false, error, ...(message ? { message } : {}) }, extraHeaders);
 
 function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse, error = 'too_large'): void {
-  req.pause();
-  let destroyed = false;
-  const destroyReq = () => {
-    if (destroyed) return;
-    destroyed = true;
-    try { req.destroy(); } catch { /* ignore */ }
-  };
-  if (res.headersSent || res.writableEnded) {
-    destroyReq();
-    return;
-  }
-  let drainTimer: NodeJS.Timeout | undefined;
-  const clearDrainTimer = () => {
-    if (drainTimer) {
-      clearTimeout(drainTimer);
+  const needsDrain = !req.complete && !req.readableEnded && !req.destroyed;
+  if (needsDrain) {
+    let drainTimer: NodeJS.Timeout | undefined;
+    const stopDrain = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      req.off('end', stopDrain);
+      req.off('close', stopDrain);
+      req.off('error', stopDrain);
+    };
+    req.once('end', stopDrain);
+    req.once('close', stopDrain);
+    req.once('error', stopDrain);
+    drainTimer = setTimeout(() => {
       drainTimer = undefined;
-    }
-  };
-  const onFinish = () => {
-    clearDrainTimer();
-    res.off('close', onClose);
-    destroyReq();
-  };
-  const onClose = () => {
-    clearDrainTimer();
-    res.off('finish', onFinish);
-  };
-  res.once('finish', onFinish);
-  res.once('close', onClose);
-  drainTimer = setTimeout(() => {
-    drainTimer = undefined;
-    res.off('finish', onFinish);
-    res.off('close', onClose);
-    destroyReq();
-  }, TOO_LARGE_DRAIN_MS);
-  drainTimer.unref?.();
-  sendErr(res, 413, error, undefined, { connection: 'close' });
+      req.off('end', stopDrain);
+      req.off('close', stopDrain);
+      req.off('error', stopDrain);
+      try { req.destroy(); } catch { /* ignore */ }
+    }, TOO_LARGE_DRAIN_MS);
+    drainTimer.unref?.();
+    req.resume();
+  }
+  sendErr(res, 413, error);
 }
 
 function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer | { status: number; error: string }> {

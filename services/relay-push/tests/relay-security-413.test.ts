@@ -273,7 +273,7 @@ describe('Relay P1 security & 413 reliability', () => {
     expect(daemon.wsHeadersSeen).toHaveLength(1);
     expect(daemon.wsHeadersSeen[0]?.['authorization']).toBeUndefined();
 
-    // 3. Control: explicit x-relay-machine-secret preserves target Authorization header
+    // 3. Control: explicit x-relay-machine-secret preserves distinct target Authorization header
     const explicitRes = await sendHttp({
       port: addr.port,
       path: '/v1/federation/mac-dst2/dev/v1/sessions',
@@ -287,13 +287,33 @@ describe('Relay P1 security & 413 reliability', () => {
     const explicitEchoed = JSON.parse(explicitRes.body) as { headers: Record<string, string | undefined> };
     expect(explicitEchoed.headers['authorization']).toBe('Bearer target-only-token');
     expect(explicitEchoed.headers['x-relay-machine-secret']).toBeUndefined();
+
+    // 4. Explicit x-relay-machine-secret + duplicate source secret in Authorization still strips Authorization
+    const dupSecretRes = await sendHttp({
+      port: addr.port,
+      path: '/v1/federation/mac-dst2/dev/v1/sessions',
+      headers: {
+        'x-relay-machine-id': 'mac-src1',
+        'x-relay-machine-secret': src.machineSecret,
+        authorization: `Bearer ${src.machineSecret}`,
+      },
+    });
+    expect(dupSecretRes.status).toBe(200);
+    const dupSecretEchoed = JSON.parse(dupSecretRes.body) as { headers: Record<string, string | undefined> };
+    expect(dupSecretEchoed.headers['authorization']).toBeUndefined();
+    expect(dupSecretEchoed.headers['x-relay-machine-secret']).toBeUndefined();
   });
 
-  it('returns clean HTTP 413 JSON with Connection: close for both Content-Length and chunked oversized JSON bodies', async () => {
+  it('returns 100% HTTP 413 JSON for repeated multi-MB Content-Length and chunked bodies without TCP RST', async () => {
     relay = createRelayPushServer({
       config: {
         relayBaseDomain: 'relay.localhost',
         allowOpenRegistration: true,
+        limits: {
+          registrationMaxRequestsPerHour: 100,
+          ipMaxRequestsPerMinute: 1000,
+          machineMaxRequestsPerMinute: 1000,
+        },
         apns: { bundleId: 'dev.axstudio.app', dryRun: true },
         enableLogs: false,
       },
@@ -302,12 +322,13 @@ describe('Relay P1 security & 413 reliability', () => {
 
     const makeChunkedStream = (chunkSize: number, chunkCount: number) => {
       let sent = 0;
+      const chunk = new Uint8Array(chunkSize).fill(0x61);
       return new ReadableStream<Uint8Array>({
         pull(controller) {
           if (sent === 0) controller.enqueue(new TextEncoder().encode('{"pad":"'));
           if (sent < chunkCount) {
             sent++;
-            controller.enqueue(new Uint8Array(chunkSize).fill(0x61));
+            controller.enqueue(chunk);
           } else {
             controller.enqueue(new TextEncoder().encode('"}'));
             controller.close();
@@ -316,44 +337,62 @@ describe('Relay P1 security & 413 reliability', () => {
       });
     };
 
-    // 1. Oversized Content-Length (> 16KB limit on /v1/machines/register)
-    const bigBody = JSON.stringify({ label: 'x'.repeat(64 * 1024) });
-    const clRes = await fetch(`http://127.0.0.1:${addr.port}/v1/machines/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: bigBody,
-    });
-    expect(clRes.status).toBe(413);
-    expect(clRes.headers.get('connection')?.toLowerCase()).toBe('close');
-    expect(await clRes.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    // 1. Repeated 3 MB Content-Length (> 16KB limit on /v1/machines/register)
+    const threeMbJson = JSON.stringify({ label: 'x'.repeat(3 * 1024 * 1024) });
+    for (let i = 0; i < 5; i++) {
+      const clRes = await fetch(`http://127.0.0.1:${addr.port}/v1/machines/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: threeMbJson,
+      });
+      expect(clRes.status).toBe(413);
+      expect(await clRes.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    }
 
-    // 2. Oversized Transfer-Encoding: chunked (> 16KB limit on /v1/machines/register)
-    const chunkedRes = await fetch(`http://127.0.0.1:${addr.port}/v1/machines/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: makeChunkedStream(4096, 20), // 80KB > 16KB
-      // @ts-expect-error Node fetch supports half-duplex streaming request bodies
-      duplex: 'half',
-    });
-    expect(chunkedRes.status).toBe(413);
-    expect(chunkedRes.headers.get('connection')?.toLowerCase()).toBe('close');
-    expect(await chunkedRes.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    // 2. Repeated 3 MB Transfer-Encoding: chunked (> 16KB limit on /v1/machines/register)
+    for (let i = 0; i < 5; i++) {
+      const chunkedRes = await fetch(`http://127.0.0.1:${addr.port}/v1/machines/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: makeChunkedStream(64 * 1024, 48), // 3 MB
+        // @ts-expect-error Node fetch supports half-duplex streaming request bodies
+        duplex: 'half',
+      });
+      expect(chunkedRes.status).toBe(413);
+      expect(await chunkedRes.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    }
 
-    // 3. Also test /v1/push/send (> 64KB limit) with chunked oversized body
+    // 3. Repeated 3 MB chunked on /v1/push/send (> 64KB limit)
     const reg = relay.registry.register({ machineId: 'mac-push413' });
-    const pushChunked = await fetch(`http://127.0.0.1:${addr.port}/v1/push/send`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${reg.machineSecret}`,
-        'x-machine-id': 'mac-push413',
-      },
-      body: makeChunkedStream(8192, 16), // 128KB > 64KB
-      // @ts-expect-error Node fetch supports half-duplex streaming request bodies
-      duplex: 'half',
-    });
-    expect(pushChunked.status).toBe(413);
-    expect(pushChunked.headers.get('connection')?.toLowerCase()).toBe('close');
-    expect(await pushChunked.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    for (let i = 0; i < 5; i++) {
+      const pushChunked = await fetch(`http://127.0.0.1:${addr.port}/v1/push/send`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${reg.machineSecret}`,
+          'x-machine-id': 'mac-push413',
+        },
+        body: makeChunkedStream(64 * 1024, 48), // 3 MB
+        // @ts-expect-error Node fetch supports half-duplex streaming request bodies
+        duplex: 'half',
+      });
+      expect(pushChunked.status).toBe(413);
+      expect(await pushChunked.json()).toEqual({ ok: false, error: 'payload_too_large' });
+    }
+
+    // 4. Repeated 13 MB tunnel upload (> default 10MB/12MB upload limit) via /r/<machineId>
+    const daemon = await startEchoDaemon(addr.port, 'mac-push413', reg.machineSecret);
+    daemons.push(daemon);
+    const thirteenMb = new Uint8Array(13 * 1024 * 1024).fill(0x41);
+    for (let i = 0; i < 3; i++) {
+      const tunnelCl = await fetch(`http://127.0.0.1:${addr.port}/r/mac-push413/dev/v1/upload`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: thirteenMb,
+      });
+      expect(tunnelCl.status).toBe(413);
+      const body = (await tunnelCl.json()) as { ok: boolean; error: string };
+      expect(body).toMatchObject({ ok: false, error: 'payload_too_large' });
+    }
   });
 });
