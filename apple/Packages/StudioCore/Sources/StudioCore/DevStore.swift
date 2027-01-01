@@ -1322,17 +1322,28 @@ public final class DevStore {
     /// - frames without their own `eventId` (`rate_limit`, `status_note`, `queue`, etc.) apply outside sequence without dropping
     /// - sequential `.unknown` events advance the cursor cleanly without triggering a resync storm
     /// - gapped `.unknown` events never hide a real gap
-    /// - malformed payloads never advance `lastId`
+    /// - malformed payloads never advance `lastId` and set `sawMalformed = true` so the next sequenced event (including a `.delta`) triggers resync
     /// - duplicate/stale numeric IDs (`seq <= prev`) are ignored without regressing `lastId`
     /// - coalesced `delta` frames from `DevBus.replay()` (whose `seq` is the last folded delta, so `seq > prev + 1`)
-    ///   apply cleanly without triggering a resync when their target turn already exists locally
+    ///   apply cleanly without triggering a resync when `!sawMalformed` and their target turn already exists locally
     func applySessionMessage(_ m: SSEMessage, to id: String, lastId: inout String?) -> SessionFrameOutcome {
+        var sawMalformed = false
+        return applySessionMessage(m, to: id, lastId: &lastId, sawMalformed: &sawMalformed)
+    }
+
+    func applySessionMessage(
+        _ m: SSEMessage,
+        to id: String,
+        lastId: inout String?,
+        sawMalformed: inout Bool
+    ) -> SessionFrameOutcome {
         let ownId = m.eventId
         switch DevStreamEvent.parseResult(m) {
         case .malformed:
+            sawMalformed = true
             return .continued
         case .unknown:
-            guard let eid = ownId else { return .continued }
+            guard !sawMalformed, let eid = ownId else { return .continued }
             if let seq = Int(eid), let prev = lastId.flatMap(Int.init), seq != prev + 1 { return .continued }
             lastId = eid
             lastEventIds[id] = eid
@@ -1340,17 +1351,17 @@ public final class DevStore {
             return .continued
         case .event(let ev):
             if let eid = ownId, let seq = Int(eid), let prev = lastId.flatMap(Int.init) {
-                if seq > prev + 1 {
+                if seq <= prev {
+                    return .continued
+                }
+                if seq > prev + 1 || sawMalformed {
                     let isCoalescedDeltaForKnownTurn: Bool = {
-                        guard case .delta(let turnId, _) = ev else { return false }
+                        guard !sawMalformed, case .delta(let turnId, _) = ev else { return false }
                         return _details[id]?.turns?.contains(where: { $0.id == turnId }) == true
                     }()
                     if !isCoalescedDeltaForKnownTurn {
                         return .needsResync(fallbackEventID: eid)
                     }
-                }
-                if seq <= prev {
-                    return .continued
                 }
             }
             if let eid = ownId {
@@ -1411,20 +1422,21 @@ public final class DevStore {
                 }
             }
             reconnect = true
+            var sawMalformed = false
             var r = client.request(client.url("dev/stream", query: ["session": id]))
             if let lastId { r.setValue(lastId, forHTTPHeaderField: "Last-Event-ID") }
             do {
                 for try await m in SSE.stream(r, session: client.session, baseURL: client.config.baseURL, announceOpen: true) {
                     guard !Task.isCancelled, connGen == connectionGen else { return }
                     if let retryMs = m.retry { baseDelay = .seconds(min(60, max(0.1, Double(retryMs) / 1000.0))) }
-                    if m.event == SSE.openEvent { delay = baseDelay; continue }
-                    if case .needsResync(let fallback) = applySessionMessage(m, to: id, lastId: &lastId) {
+                    if m.event == SSE.openEvent { delay = baseDelay; sawMalformed = false; continue }
+                    if case .needsResync(let fallback) = applySessionMessage(m, to: id, lastId: &lastId, sawMalformed: &sawMalformed) {
                         needsResync = true
                         resyncFallbackId = fallback
                         consecutiveResyncs = min(consecutiveResyncs + 1, 10)
                         break
                     }
-                    consecutiveResyncs = 0
+                    if !sawMalformed { consecutiveResyncs = 0 }
                 }
                 if needsResync {
                     // Exponential backoff keyed on `consecutiveResyncs` (not reset by HTTP 200 `openEvent`)

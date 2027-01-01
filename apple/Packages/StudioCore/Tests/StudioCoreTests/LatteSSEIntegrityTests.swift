@@ -209,6 +209,102 @@ final class LatteSSEIntegrityTests: XCTestCase {
         XCTAssertEqual(cursor, "50")
     }
 
+    func testMalformedFrameFollowedByDeltaTriggersResyncWhileCleanCoalescedDeltaContinues() throws {
+        let dev = DevStore(client: { nil }, cacheURL: nil)
+        defer { dev.disconnect() }
+        dev.details["s"] = try decode(
+            DevSession.self,
+            #"{"id":"s","status":"running","streamSeq":50,"turns":[{"id":"t1","role":"assistant","text":"Hi","status":"running"}]}"#
+        )
+
+        // 1) Normal coalesced delta replay (sawMalformed == false): prev=50 -> seq=53 delta continues with 0 resyncs.
+        var cleanCursor: String? = "50"
+        var cleanMalformed = false
+        let cleanOutcome = dev.applySessionMessage(
+            SSEMessage(event: "delta", id: "53", data: #"{"turnId":"t1","text":"!"}"#),
+            to: "s",
+            lastId: &cleanCursor,
+            sawMalformed: &cleanMalformed
+        )
+        XCTAssertEqual(cleanOutcome, .continued)
+        XCTAssertEqual(cleanCursor, "53")
+        XCTAssertFalse(cleanMalformed)
+        XCTAssertEqual(dev.details["s"]?.turns?.first?.text, "Hi!")
+
+        // 2) Cursor=50 -> seq=51 malformed -> seq=52 delta for known turn MUST trigger resync (never silently skip 51).
+        var cursor: String? = "50"
+        var sawMalformed = false
+        let malformedOutcome = dev.applySessionMessage(
+            SSEMessage(event: "turn", id: "51", data: "{not valid json"),
+            to: "s",
+            lastId: &cursor,
+            sawMalformed: &sawMalformed
+        )
+        XCTAssertEqual(malformedOutcome, .continued)
+        XCTAssertEqual(cursor, "50", "Malformed frame must not advance cursor")
+        XCTAssertTrue(sawMalformed, "Malformed frame must mark stream as having lost a frame")
+
+        let deltaAfterMalformed = dev.applySessionMessage(
+            SSEMessage(event: "delta", id: "52", data: #"{"turnId":"t1","text":"?"}"#),
+            to: "s",
+            lastId: &cursor,
+            sawMalformed: &sawMalformed
+        )
+        XCTAssertEqual(deltaAfterMalformed, .needsResync(fallbackEventID: "52"))
+        XCTAssertEqual(cursor, "50", "Cursor must not skip past malformed seq 51")
+        XCTAssertEqual(dev.details["s"]?.turns?.first?.text, "Hi!", "Delta after malformed frame must wait for resync")
+    }
+
+    func testLiveStreamMalformedFollowedByDeltaResyncsThenResetsFlag() async throws {
+        let api = makeClient()
+        let dev = DevStore(client: { api }, cacheURL: nil)
+        defer { dev.disconnect() }
+        dev.details["s"] = try decode(
+            DevSession.self,
+            #"{"id":"s","status":"running","streamSeq":50,"turns":[{"id":"t1","role":"assistant","text":"Hi","status":"running"}]}"#
+        )
+        let snapshots = AtomicCounter(), streamOpens = AtomicCounter()
+        IntegrityStubProtocol.setHandler { req in
+            if req.url?.lastPathComponent == "stream" {
+                let open = streamOpens.bump()
+                if open == 1 {
+                    return sseReply("""
+                    id: 51
+                    event: turn
+                    data: {broken
+
+                    id: 52
+                    event: delta
+                    data: {"turnId":"t1","text":" skipped"}
+
+
+                    """)
+                }
+                // After resync to seq 52, a normal coalesced delta jump (52 -> 55) must continue with 0 extra resyncs.
+                return sseReply("""
+                id: 55
+                event: delta
+                data: {"turnId":"t1","text":" done"}
+
+                id: 56
+                event: status
+                data: {"sessionId":"s","status":"idle"}
+
+
+                """)
+            }
+            snapshots.bump()
+            return jsonReply(#"{"data":{"session":{"id":"s","status":"running","streamSeq":52,"turns":[{"id":"t1","role":"assistant","text":"Hi recovered","status":"running"}]}}}"#)
+        }
+        dev.follow("s")
+        await eventually("recovered after malformed resync and subsequent coalesced delta") {
+            dev.details["s"]?.status == "idle"
+        }
+        XCTAssertEqual(snapshots.count, 1, "Exactly one resync must recover malformed seq 51")
+        XCTAssertEqual(dev.details["s"]?.turns?.first?.text, "Hi recovered done")
+        XCTAssertEqual(dev.lastEventIds["s"], "56")
+    }
+
     func testCoalescedDeltaReplayDoesNotTriggerResyncStorm() async throws {
         let api = makeClient()
         let dev = DevStore(client: { api }, cacheURL: nil)
