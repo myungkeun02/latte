@@ -39,17 +39,17 @@ struct AttachMenu: View {
             let baseCount = files.count
             Task {
                 var added: [OutgoingFile] = []
+                var skipped = 0
                 for (offset, item) in items.enumerated() {
-                    guard let data = try? await item.loadTransferable(type: Data.self) else { continue }
-                    let encoded = await Task.detached(priority: .userInitiated) { () -> (Data, PlatformImage)? in
-                        guard let img = PlatformImage(data: data), let jpeg = img.jpegData() else { return nil }
-                        return (jpeg, img)
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { skipped += 1; continue }
+                    let fallback = "photo-\(baseCount + offset + 1)"
+                    let prepared = await Task.detached(priority: .userInitiated) {
+                        OutgoingImageEncoder.prepare(data, suggestedName: nil, fallbackBase: fallback)
                     }.value
-                    if let (jpeg, img) = encoded {
-                        added.append(OutgoingFile(data: jpeg, name: "photo-\(baseCount + offset + 1).jpg", contentType: "image/jpeg", thumbnail: img))
-                    }
+                    if let prepared { added.append(prepared) } else { skipped += 1 }
                 }
                 if !added.isEmpty { files.append(contentsOf: added) }
+                if skipped > 0 { onSkipped?(skipped) }
                 photoItems = []
             }
         }
@@ -71,8 +71,12 @@ struct AttachMenu: View {
                 showCamera = false
                 guard let img else { return }
                 Task.detached(priority: .userInitiated) {
-                    guard let jpeg = img.jpegData() else { return }
-                    await MainActor.run { files.append(OutgoingFile(data: jpeg, name: "camera.jpg", contentType: "image/jpeg", thumbnail: img)) }
+                    guard let jpeg = img.jpegData(), jpeg.count <= OutgoingImage.maxUploadBytes else {
+                        await MainActor.run { onSkipped?(1) }
+                        return
+                    }
+                    let thumb = ImageDownsampler.image(from: jpeg, maxPixel: OutgoingImageEncoder.previewMaxPixel) ?? img
+                    await MainActor.run { files.append(OutgoingFile(data: jpeg, name: "camera.jpg", contentType: "image/jpeg", thumbnail: thumb)) }
                 }
             }
             .ignoresSafeArea()
@@ -81,23 +85,31 @@ struct AttachMenu: View {
     }
 
     func pasteImage() {
-        #if os(iOS)
-        guard let img = UIPasteboard.general.image else { return }
-        Task.detached(priority: .userInitiated) {
-            guard let jpeg = img.jpegData() else { return }
-            await MainActor.run { files.append(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
+        Task {
+            let (added, skipped) = await OutgoingFile.fromClipboard()
+            if !added.isEmpty { files.append(contentsOf: added) }
+            if skipped > 0 { onSkipped?(skipped) }
         }
-        #else
-        guard OutgoingFile.hasPasteboardAttachment(.general) else { return }
-        let changeCount = NSPasteboard.general.changeCount
-        Task.detached(priority: .userInitiated) {
-            guard let pasted = OutgoingFile.fromPasteboard(.general, expectedChangeCount: changeCount) else { return }
-            await MainActor.run {
-                if !pasted.files.isEmpty { files.append(contentsOf: pasted.files) }
-                if pasted.skipped > 0 { onSkipped?(pasted.skipped) }
-            }
-        }
-        #endif
+    }
+}
+
+/// Wraps `OutgoingImage.prepare` (12 MB limit + GPS stripping) with a downsampled thumbnail preview.
+enum OutgoingImageEncoder {
+    static let maxUploadBytes = OutgoingImage.maxUploadBytes
+    static let maxInputBytes = OutgoingImage.maxInputBytes
+    static let previewMaxPixel: CGFloat = 1024
+
+    static func prepare(_ data: Data, suggestedName: String?, fallbackBase: String) -> OutgoingFile? {
+        guard let sent = OutgoingImage.prepare(data) else { return nil }
+        let leaf = suggestedName.map { URL(fileURLWithPath: $0).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+        let stem = (leaf as NSString).deletingPathExtension
+        let base = (stem.isEmpty || stem == "." || stem == "..") ? fallbackBase : stem
+        return OutgoingFile(
+            data: sent.data,
+            name: "\(base).\(sent.format.ext)",
+            contentType: sent.format.mime,
+            thumbnail: ImageDownsampler.image(from: sent.data, maxPixel: previewMaxPixel)
+        )
     }
 }
 
@@ -131,12 +143,14 @@ extension OutgoingFile {
         }
         guard let available = pasteboard.availableType(from: pasteboardImageTypes) else { return nil }
         let stamp = Int(Date().timeIntervalSince1970)
-        if let pngData = pasteboard.data(forType: .png), pngData.count <= 12_000_000, let img = PlatformImage(data: pngData) {
-            return ([OutgoingFile(data: pngData, name: "paste-\(stamp).png", contentType: "image/png", thumbnail: img)], 0)
+        if let pngData = pasteboard.data(forType: .png),
+           let prepared = OutgoingImageEncoder.prepare(pngData, suggestedName: nil, fallbackBase: "paste-\(stamp)") {
+            return ([prepared], 0)
         }
         let rawData = pasteboard.data(forType: available) ?? pasteboardImageTypes.lazy.compactMap { pasteboard.data(forType: $0) }.first
-        if let rawData, let img = PlatformImage(data: rawData), let jpeg = img.jpegData(), jpeg.count <= 12_000_000 {
-            return ([OutgoingFile(data: jpeg, name: "paste-\(stamp).jpg", contentType: "image/jpeg", thumbnail: img)], 0)
+        if let rawData,
+           let prepared = OutgoingImageEncoder.prepare(rawData, suggestedName: nil, fallbackBase: "paste-\(stamp)") {
+            return ([prepared], 0)
         }
         return ([], 1)
     }
@@ -148,15 +162,54 @@ extension OutgoingFile {
                     guard let url, let f = OutgoingFile.from(url: url) else { return }
                     Task { @MainActor in onLoaded(f) }
                 }
+            } else if p.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
+                let suggested = p.suggestedName
+                p.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
+                    guard let data, let f = OutgoingImageEncoder.prepare(data, suggestedName: suggested, fallbackBase: "paste") else { return }
+                    Task { @MainActor in onLoaded(f) }
+                }
             } else {
+                let suggested = p.suggestedName
                 p.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data, let img = PlatformImage(data: data), let jpeg = img.jpegData() else { return }
-                    Task { @MainActor in onLoaded(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
+                    guard let data, let f = OutgoingImageEncoder.prepare(data, suggestedName: suggested, fallbackBase: "paste") else { return }
+                    Task { @MainActor in onLoaded(f) }
                 }
             }
         }
     }
     #endif
+
+    /// Loads clipboard images or files across macOS and iOS with 12 MB limit and GPS stripping.
+    @MainActor
+    static func fromClipboard() async -> (files: [OutgoingFile], skipped: Int) {
+        #if os(macOS)
+        guard hasPasteboardAttachment(.general) else { return ([], 0) }
+        let changeCount = NSPasteboard.general.changeCount
+        return await Task.detached(priority: .userInitiated) {
+            fromPasteboard(.general, expectedChangeCount: changeCount) ?? ([], 0)
+        }.value
+        #else
+        let stamp = Int(Date().timeIntervalSince1970)
+        let pb = UIPasteboard.general
+        let rawTypes = ["public.png", "public.jpeg", "org.webmproject.webp", "com.compuserve.gif", "public.heic", "public.image"]
+        for typeId in rawTypes {
+            if let data = pb.data(forPasteboardType: typeId) {
+                return await Task.detached(priority: .userInitiated) {
+                    if let prepared = OutgoingImageEncoder.prepare(data, suggestedName: nil, fallbackBase: "paste-\(stamp)") {
+                        return ([prepared], 0)
+                    }
+                    return ([], 1)
+                }.value
+            }
+        }
+        guard let img = pb.image else { return ([], 0) }
+        return await Task.detached(priority: .userInitiated) {
+            guard let jpeg = img.jpegData(), jpeg.count <= OutgoingImage.maxUploadBytes else { return ([], 1) }
+            let thumb = ImageDownsampler.image(from: jpeg, maxPixel: OutgoingImageEncoder.previewMaxPixel) ?? img
+            return ([OutgoingFile(data: jpeg, name: "paste-\(stamp).jpg", contentType: "image/jpeg", thumbnail: thumb)], 0)
+        }.value
+        #endif
+    }
 
     static func evictPreviewCache(_ files: [OutgoingFile]) {
         let keys = files.map(\.previewCacheKey)
@@ -176,19 +229,14 @@ extension OutgoingFile {
         let displayName = preferredName ?? url.lastPathComponent
         let ext = (displayName as NSString).pathExtension.isEmpty ? url.pathExtension : (displayName as NSString).pathExtension
         let type = UTType(filenameExtension: ext) ?? .data
-        let isImage = type.conforms(to: .image), maxInputSize = isImage ? 50_000_000 : 12_000_000
+        let isImage = type.conforms(to: .image)
+        let maxInputSize = isImage ? OutgoingImageEncoder.maxInputBytes : OutgoingImageEncoder.maxUploadBytes
         guard vals?.isRegularFile == true, let size = vals?.fileSize, size > 0, size <= maxInputSize,
               let data = try? Data(contentsOf: url), data.count <= maxInputSize else { return nil }
-        if isImage, let img = PlatformImage(data: data) {
-            if ["gif", "webp", "png"].contains(ext.lowercased()), data.count <= 12_000_000 {
-                return OutgoingFile(data: data, name: displayName, contentType: type.preferredMIMEType ?? "image/png", thumbnail: img)
-            }
-            if let jpeg = img.jpegData(), jpeg.count <= 12_000_000 {
-                let base = (displayName as NSString).deletingPathExtension
-                return OutgoingFile(data: jpeg, name: "\(base.isEmpty ? "image" : base).jpg", contentType: "image/jpeg", thumbnail: img)
-            }
+        if isImage, let prepared = OutgoingImageEncoder.prepare(data, suggestedName: displayName, fallbackBase: "image") {
+            return prepared
         }
-        guard data.count <= 12_000_000 else { return nil }
+        guard OutgoingImage.maySendUnchanged(data) else { return nil }
         return OutgoingFile(data: data, name: displayName, contentType: type.preferredMIMEType ?? "application/octet-stream")
     }
 }
@@ -466,7 +514,8 @@ struct Composer: View {
             store.send(t, in: roomId, replyTo: reply)
         } else {
             let pending = files.map { PendingAttachment(name: $0.name, contentType: $0.contentType, data: $0.data) }
-            store.sendWithAttachments(t, files: pending, in: roomId, replyTo: reply) { ImageLoader.shared.seed($0, data: $1) }
+            let client = store.client
+            store.sendWithAttachments(t, files: pending, in: roomId, replyTo: reply) { ImageLoader.shared.seed($0, data: $1, client: client) }
         }
         let sentFiles = files
         store.replyDraft[roomId] = nil; text = ""; files = []

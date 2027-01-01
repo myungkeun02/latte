@@ -45,10 +45,13 @@ struct DevSessionView: View {
     @State private var chatPaneWidth: CGFloat = 600
     @State private var detailWidth: CGFloat = 0
     @State private var nearBottom = true
+    @State private var atBottom = true
     @State private var hasUnreadBelow = false
     @State private var userScrolled = false
+    @State private var scrollIntentSeq = 0
     @State private var scrollBusy = false
     @State private var followPending = false
+    @State private var window = DevTranscriptWindow()
     @State private var keyboardUp = false
     @State private var scrollToAskNonce = 0
     @State private var droppedFiles: [OutgoingFile] = []
@@ -117,7 +120,7 @@ struct DevSessionView: View {
         return ids.isEmpty ? nil : ids[min(max(searchIndex, 0), ids.count - 1)]
     }
 
-    func waitingOf(_ s: DevSession) -> DevWaiting? { s.waiting ?? dev.sessions.first { $0.id == s.id }?.waiting }
+    func waitingOf(_ s: DevSession) -> DevWaiting? { s.waiting ?? dev.sessionSummary(s.id)?.waiting }
 
     func pendingPermission(_ s: DevSession, _ w: DevWaiting) -> DevPermission? {
         if let p = s.turns?.lazy.compactMap({ $0.permissions?.first { $0.id == w.id } }).first { return p.isPending ? p : nil }
@@ -338,41 +341,54 @@ struct DevSessionView: View {
         }
     }
 
+    /// Turns rendered by default; long 500+ turn sessions render the latest `turnWindow` turns and reveal older ones on demand.
+    static let turnWindow = DevTranscriptWindow.size
+
+    private func windowStart(_ turns: [DevTurn]) -> Int { window.start(in: turns) }
+
+    private var canRewindow: Bool {
+        window.canRewindow(session?.turns ?? [], nearBottom: nearBottom && atBottom, scrollBusy: scrollBusy)
+    }
+
+    private struct WindowTrigger: Equatable {
+        var sessionId: String
+        var count: Int
+    }
+
     private var chatScrollBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let s = session {
                         let turns = s.turns ?? []
-                        if s.hasMore == true { loadEarlierButton(turns: turns, proxy: proxy) }
+                        let start = windowStart(turns)
+                        let visibleTurns = turns[start...]
+                        if start > 0 {
+                            revealEarlierButton(turns: turns, start: start, proxy: proxy)
+                        } else if s.hasMore == true {
+                            loadEarlierButton(turns: turns, proxy: proxy)
+                        }
                         let lastAnswer = turns.lastIndex(where: { $0.role == "assistant" })
                         let lastOwner = turns.lastIndex(where: { $0.role == "user" }) ?? -1
                         let canGo = s.isPlanMode && !s.isRunning && dev.host(s.host)?.online != false
                         let matchSet = Set(matchingTurnIds)
                         let currentMatch = currentSearchTurnId
-                        ForEach(Array(turns.enumerated()), id: \.element.id) { i, t in
+                        let visibleEntries = window.visibleEntries(in: turns)
+                        let childSenderIds = dev.childSenders(of: sessionId, in: visibleTurns)
+                        ForEach(visibleEntries) { entry in
+                            let i = entry.index
+                            let t = entry.turn
                             let retryPrompt: String? = t.status == "error" ? turns[..<i].last(where: { $0.role == "user" })?.text : nil
+                            let fromChild = t.from.map { childSenderIds.contains($0.sessionId) } ?? false
                             DevTurnRow(
                                 turn: t, sessionId: sessionId, isLatest: i == turns.count - 1,
                                 showPlanGo: canGo && i == lastAnswer && i > lastOwner && t.status != "error" && (s.clearedAt == nil || t.at > s.clearedAt!),
-                                retryPrompt: retryPrompt, isSearchMatch: matchSet.contains(t.id), isCurrentSearchMatch: currentMatch == t.id
+                                retryPrompt: retryPrompt, isSearchMatch: matchSet.contains(t.id), isCurrentSearchMatch: currentMatch == t.id,
+                                fromChild: fromChild
                             )
                             .equatable().id(t.id)
                         }
-                        let extraAsks = dev.extraAsks(for: sessionId)
-                        let pendingExtraAsks = extraAsks.filter(\.isPending)
-                        let settledExtraAsks = extraAsks.filter { !$0.isPending }
-                        if pendingExtraAsks.count >= 2 {
-                            OwnerAskBatchCard(asks: pendingExtraAsks, sessionId: sessionId, viewingSessionId: sessionId)
-                                .id("ask-batch-pending")
-                        } else {
-                            ForEach(pendingExtraAsks) { ask in
-                                OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
-                            }
-                        }
-                        ForEach(settledExtraAsks) { ask in
-                            OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
-                        }
+                        ExtraAskCards(sessionId: sessionId)
                         if s.turns == nil {
                             if let why = dev.openFailed[sessionId] { OpenFailedView(why: why) { Task { await dev.open(sessionId) } } }
                             else { loadingPlaceholder(topPadding: 60) }
@@ -396,17 +412,43 @@ struct DevSessionView: View {
                 if dist < 160 && !nearBottom { nearBottom = true; hasUnreadBelow = false }
                 else if dist > 260 && nearBottom { nearBottom = false }
             }
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.contentSize.height + g.contentInsets.bottom - g.visibleRect.maxY <= 1
+            } action: { _, at in
+                if atBottom != at { atBottom = at }
+            }
             .onScrollPhaseChange { _, phase in
-                if phase == .interacting { userScrolled = true }
+                if phase == .interacting { userScrolled = true; scrollIntentSeq &+= 1 }
                 scrollBusy = phase != .idle
                 if phase == .idle {
                     if followPending && nearBottom { proxy.scrollTo("end", anchor: .bottom) }
                     followPending = false
                 }
             }
+            .onChange(of: WindowTrigger(sessionId: sessionId, count: session?.turns?.count ?? 0), initial: true) { old, new in
+                let turns = session?.turns ?? []
+                let n = turns.count
+                guard n > 0 else { window.pin(to: nil); return }
+                if n <= Self.turnWindow {
+                    window.pin(to: turns.first?.id)
+                    return
+                }
+                if old.sessionId == new.sessionId, old.count > 0, old.count <= Self.turnWindow {
+                    window.pin(to: turns.first?.id)
+                    return
+                }
+                if let id = window.startId, turns.contains(where: { $0.id == id }) { return }
+                window.pin(to: turns[n - Self.turnWindow].id)
+            }
+            .onChange(of: canRewindow, initial: true) { _, can in
+                if can { window.rewindow(session?.turns ?? [], nearBottom: nearBottom && atBottom, scrollBusy: scrollBusy) }
+            }
             .onChange(of: session?.turns?.last?.text.count) { _, _ in if nearBottom { follow(proxy, animated: false) } else { hasUnreadBelow = true } }
             .onChange(of: session?.turns?.last?.id) { _, _ in if nearBottom { follow(proxy, animated: true) } else { hasUnreadBelow = true } }
-            .onChange(of: dev.sentNonce[sessionId] ?? 0) { _, _ in nearBottom = true; hasUnreadBelow = false; proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: dev.sentNonce[sessionId] ?? 0) { _, _ in
+                scrollIntentSeq &+= 1
+                nearBottom = true; hasUnreadBelow = false; proxy.scrollTo("end", anchor: .bottom)
+            }
             .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { old, new in if abs(new - old) > 1 { follow(proxy, animated: false) } }
             #if os(iOS)
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -418,7 +460,12 @@ struct DevSessionView: View {
             .onChange(of: scrollToAskNonce) { _, _ in
                 let targetId: String = {
                     guard let s = session, let w = waitingOf(s) else { return "end" }
-                    if let tid = s.turns?.first(where: { $0.ownerAsks?.contains(where: { $0.id == w.id }) == true })?.id { return tid }
+                    let turns = s.turns ?? []
+                    if let idx = turns.firstIndex(where: { $0.ownerAsks?.contains(where: { $0.id == w.id }) == true }) {
+                        let tid = turns[idx].id
+                        if idx < windowStart(turns) { window.pin(to: tid) }
+                        return tid
+                    }
                     let extras = dev.extraAsks(for: sessionId)
                     let pendingExtras = extras.filter(\.isPending)
                     if pendingExtras.count >= 2 && pendingExtras.contains(where: { $0.id == w.id }) { return "ask-batch-pending" }
@@ -427,11 +474,19 @@ struct DevSessionView: View {
                 withAnimation(.snappy) { proxy.scrollTo(targetId, anchor: targetId == "end" ? .bottom : .center) }
             }
             .onChange(of: searchJumpNonce) { _, _ in
-                if let id = currentSearchTurnId { nearBottom = false; withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) } }
+                if let id = currentSearchTurnId {
+                    let turns = session?.turns ?? []
+                    if let idx = turns.firstIndex(where: { $0.id == id }), idx < windowStart(turns) {
+                        window.pin(to: id)
+                    }
+                    nearBottom = false
+                    withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) }
+                }
             }
             .onChange(of: searchQuery) { _, _ in searchIndex = 0; if !matchingTurnIds.isEmpty { searchJumpNonce += 1 } }
             .task(id: sessionId) {
-                nearBottom = true; userScrolled = false; hasUnreadBelow = false
+                nearBottom = true; userScrolled = false; hasUnreadBelow = false; followPending = false
+                window.cancelPrepend()
                 for delay in [0, 120, 400] {
                     if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
                     guard !Task.isCancelled, !userScrolled else { return }
@@ -441,6 +496,7 @@ struct DevSessionView: View {
             .overlay(alignment: .bottomTrailing) {
                 if !nearBottom && (session?.turns?.isEmpty == false) {
                     Button {
+                        scrollIntentSeq &+= 1
                         nearBottom = true; hasUnreadBelow = false
                         withAnimation(.snappy) { proxy.scrollTo("end", anchor: .bottom) }
                     } label: {
@@ -457,15 +513,47 @@ struct DevSessionView: View {
         }
     }
 
+    private func revealEarlierButton(turns: [DevTurn], start: Int, proxy: ScrollViewProxy) -> some View {
+        let count = min(start, Self.turnWindow)
+        return Button {
+            let next = max(0, start - Self.turnWindow)
+            let anchorId = turns[start].id
+            nearBottom = false
+            followPending = false
+            let reveal = window.beginPrepend(from: turns[next].id)
+            let intent = scrollIntentSeq
+            Task {
+                await Task.yield()
+                if scrollIntentSeq == intent { proxy.scrollTo(anchorId, anchor: .top) }
+                try? await Task.sleep(for: .milliseconds(250))
+                window.endPrepend(reveal)
+            }
+        } label: {
+            Label("이전 대화 \(count)턴 더 보기", systemImage: "chevron.up.circle").font(.footnote)
+        }
+        .buttonStyle(.glass).frame(maxWidth: .infinity)
+    }
+
     private func loadEarlierButton(turns: [DevTurn], proxy: ScrollViewProxy) -> some View {
         Button {
             guard !loadingEarlier else { return }
             let anchorId = turns.first?.id
-            nearBottom = false; suppressAutoFollow = true; loadingEarlier = true
+            let countBefore = turns.count
+            let firstBefore = turns.first?.id
+            nearBottom = false; followPending = false; suppressAutoFollow = true; loadingEarlier = true
+            let intent = scrollIntentSeq
             Task {
-                await dev.loadEarlier(sessionId); loadingEarlier = false; await Task.yield()
-                if let anchorId { proxy.scrollTo(anchorId, anchor: .top) }
-                try? await Task.sleep(for: .milliseconds(200)); suppressAutoFollow = false
+                await dev.loadEarlier(sessionId)
+                let updated = session?.turns ?? []
+                var merge: Int?
+                if updated.count > countBefore && updated.first?.id != firstBefore {
+                    merge = window.beginPrepend(from: updated.first?.id)
+                    await Task.yield()
+                    if scrollIntentSeq == intent, let anchorId { proxy.scrollTo(anchorId, anchor: .top) }
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+                loadingEarlier = false; suppressAutoFollow = false
+                if let merge { window.endPrepend(merge) }
             }
         } label: {
             HStack(spacing: 6) {
@@ -482,7 +570,7 @@ struct DevSessionView: View {
     }
 
     private func follow(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard nearBottom, !loadingEarlier, !suppressAutoFollow else { return }
+        guard nearBottom, !loadingEarlier, !suppressAutoFollow, !window.prepending else { return }
         if scrollBusy { followPending = true; return }
         if animated { withAnimation(.snappy) { proxy.scrollTo("end", anchor: .bottom) } } else { proxy.scrollTo("end", anchor: .bottom) }
     }
@@ -1057,14 +1145,39 @@ struct SessionContextPopover: View {
     }
 }
 
+/// Extra asks for this session not already embedded inside a loaded turn, isolated so fleet ask updates don't invalidate the transcript.
+private struct ExtraAskCards: View {
+    @Environment(DevStore.self) private var dev
+    var sessionId: String
+
+    var body: some View {
+        let extraAsks = dev.extraAsks(for: sessionId)
+        let pendingExtraAsks = extraAsks.filter(\.isPending)
+        let settledExtraAsks = extraAsks.filter { !$0.isPending }
+        if pendingExtraAsks.count >= 2 {
+            OwnerAskBatchCard(asks: pendingExtraAsks, sessionId: sessionId, viewingSessionId: sessionId)
+                .id("ask-batch-pending")
+        } else {
+            ForEach(pendingExtraAsks) { ask in
+                OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
+            }
+        }
+        ForEach(settledExtraAsks) { ask in
+            OwnerAskCard(ask: ask, sessionId: ask.sessionId ?? sessionId, viewingSessionId: sessionId).id("ask-\(ask.id)")
+        }
+    }
+}
+
 // MARK: - Turn Row & Turn View (#30)
 
 struct DevTurnRow: View, Equatable {
     var turn: DevTurn; var sessionId: String; var isLatest: Bool; var showPlanGo: Bool
     var retryPrompt: String? = nil; var isSearchMatch: Bool = false; var isCurrentSearchMatch: Bool = false
+    var fromChild: Bool = false
     var body: some View {
         DevTurnView(turn: turn, sessionId: sessionId, isLatest: isLatest, showPlanGo: showPlanGo,
-                    retryPrompt: retryPrompt, isSearchMatch: isSearchMatch, isCurrentSearchMatch: isCurrentSearchMatch)
+                    retryPrompt: retryPrompt, isSearchMatch: isSearchMatch, isCurrentSearchMatch: isCurrentSearchMatch,
+                    fromChild: fromChild)
     }
 }
 
@@ -1075,6 +1188,7 @@ struct DevTurnView: View {
     @Environment(\.openFile) private var openFile
     var turn: DevTurn; var sessionId: String; var isLatest = true; var showPlanGo = false
     var retryPrompt: String? = nil; var isSearchMatch = false; var isCurrentSearchMatch = false
+    var fromChild: Bool = false
 
     @State private var showTools = false; @State private var expanded = false
     @State private var startingPlan = false; @State private var applyingReview = false
@@ -1368,8 +1482,6 @@ struct DevTurnView: View {
         }
         return out
     }
-
-    var fromChild: Bool { turn.from.map { dev.session($0.sessionId)?.parentId == sessionId } ?? false }
 }
 
 // MARK: - Tool Summary, Diff & Working Indicator
@@ -1477,7 +1589,7 @@ struct WorkingIndicator: View {
     var body: some View {
         let running = session.turns?.last(where: \.isRunning)
         let tool = running?.tools?.last(where: { $0.status == "running" }) ?? running?.tools?.last
-        let waiting = session.waiting ?? dev.sessions.first { $0.id == session.id }?.waiting
+        let waiting = session.waiting ?? dev.sessionSummary(session.id)?.waiting
         HStack(spacing: 10) {
             AgentLogo(vendor: running?.resolvedVendor ?? session.vendor, size: 18)
             VStack(alignment: .leading, spacing: 1) {
@@ -1731,10 +1843,15 @@ struct DevComposer: View {
 
     private var selectionDraft: DevComposerSelectionDraft { DevComposerSelectionDraft(picked: picked, targets: targets, mode: mode.rawValue, multi: multi) }
 
+    private static func preview(_ data: Data, _ contentType: String) -> PlatformImage? {
+        guard contentType.hasPrefix("image/") else { return nil }
+        return ImageDownsampler.image(from: data, maxPixel: OutgoingImageEncoder.previewMaxPixel)
+    }
+
     private func restoreDraftFromStore() {
         if text.isEmpty, let saved = dev.composerDraftText[session.id], !saved.isEmpty { text = saved }
         if files.isEmpty, let savedFiles = dev.composerDraftFiles[session.id], !savedFiles.isEmpty {
-            files = savedFiles.map { OutgoingFile(data: $0.data, name: $0.name, contentType: $0.contentType, thumbnail: $0.contentType.hasPrefix("image/") ? PlatformImage(data: $0.data) : nil) }
+            files = savedFiles.map { OutgoingFile(data: $0.data, name: $0.name, contentType: $0.contentType, thumbnail: Self.preview($0.data, $0.contentType)) }
         }
         if let sel = dev.composerDraftSelection[session.id] {
             if picked == nil, let p = sel.picked { picked = p }
@@ -1750,7 +1867,7 @@ struct DevComposer: View {
         for item in items {
             if !item.text.isEmpty { text = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? item.text : (text + "\n\n" + item.text) }
             if let data = item.attachmentData, let name = item.attachmentName, let ct = item.attachmentContentType {
-                files.append(OutgoingFile(data: data, name: name, contentType: ct, thumbnail: ct.hasPrefix("image/") ? PlatformImage(data: data) : nil))
+                files.append(OutgoingFile(data: data, name: name, contentType: ct, thumbnail: Self.preview(data, ct)))
             }
         }
         focused = true
@@ -1965,8 +2082,12 @@ struct DevComposer: View {
     func attach(_ providers: [NSItemProvider]) { OutgoingFile.loadFromPaste(providers) { files.append($0) } }
     #else
     func pasteClipboardImage() {
-        if let img = UIPasteboard.general.image, let jpeg = img.jpegData() { files.append(OutgoingFile(data: jpeg, name: "paste.jpg", contentType: "image/jpeg", thumbnail: img)) }
         clipboardImage = false
+        Task {
+            let (added, skipped) = await OutgoingFile.fromClipboard()
+            if !added.isEmpty { files.append(contentsOf: added); Haptics.tap() }
+            if skipped > 0 { dropNote = OutgoingFile.skippedMessage(count: skipped) }
+        }
     }
     #endif
 
@@ -2019,7 +2140,7 @@ struct DevComposer: View {
             var ids: [String] = []; var optRefs: [DevImageRef] = []
             for (draft, item) in zip(pending, uploaded) {
                 let res = item.result; ids.append(res.id)
-                if draft.isImage { ImageLoader.shared.seed(res.url, data: draft.data) }
+                if draft.isImage { ImageLoader.shared.seed(res.url, data: draft.data, client: store.client) }
                 optRefs.append(DevImageRef(id: res.id, url: res.url, name: res.name ?? draft.name, contentType: res.contentType ?? draft.contentType, size: res.size ?? draft.data.count, kind: draft.isImage ? "image" : "file", localData: draft.data))
             }
             for m in t where !cur.participants.contains(m) { await dev.invite(cur.id, model: m) }

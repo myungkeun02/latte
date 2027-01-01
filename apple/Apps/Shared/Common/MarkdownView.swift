@@ -414,7 +414,7 @@ private struct MarkdownInlineImageCard: View {
             let loaded = await Task.detached(priority: .userInitiated) { FileManager.default.fileExists(atPath: url.path) ? PlatformImage(contentsOfFile: url.path) : nil }.value
             if let loaded { ImageLoader.shared.store(loaded, forKey: url.path); image = loaded } else { failed = true }
         case .remote(let ref):
-            if let hit = ImageLoader.shared.cached(ref) { image = hit; return }
+            if let hit = ImageLoader.shared.cached(ref, client: store?.client) { image = hit; return }
             if let loaded = await ImageLoader.shared.load(ref, client: store?.client) { image = loaded } else { failed = true }
         case .data(let data):
             let loaded = await Task.detached(priority: .userInitiated) { PlatformImage(data: data) }.value
