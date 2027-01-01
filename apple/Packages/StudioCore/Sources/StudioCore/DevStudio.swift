@@ -1416,6 +1416,12 @@ public struct DevAttachResult: Decodable, Sendable {
     public var id: String; public var url: String; public var name: String?; public var contentType: String?; public var size: Int?
 }
 
+public enum DevStreamParseResult: Sendable {
+    case event(DevStreamEvent)
+    case malformed(eventName: String)
+    case unknown(eventName: String)
+}
+
 public enum DevStreamEvent: Sendable {
     case status(sessionId: String, status: String)
     case turn(DevTurn)
@@ -1431,8 +1437,16 @@ public enum DevStreamEvent: Sendable {
     case queue(sessionId: String, queue: [DevQueuedMessage])
 
     public static func parse(_ m: SSEMessage) -> DevStreamEvent? {
-        guard let data = m.data.data(using: .utf8) else { return nil }
+        if case .event(let ev) = parseResult(m) { return ev }
+        return nil
+    }
+
+    public static func parseResult(_ m: SSEMessage) -> DevStreamParseResult {
+        guard let data = m.data.data(using: .utf8) else { return .malformed(eventName: m.event) }
         func dec<T: Decodable>(_ t: T.Type) -> T? { try? AXJSON.decoder.decode(t, from: data) }
+        func finish(_ ev: DevStreamEvent?) -> DevStreamParseResult {
+            ev.map(DevStreamParseResult.event) ?? .malformed(eventName: m.event)
+        }
         struct S: Decodable { var sessionId: String; var status: String }
         struct T: Decodable { var turn: DevTurn }
         struct D: Decodable { var turnId: String; var text: String }
@@ -1446,19 +1460,19 @@ public enum DevStreamEvent: Sendable {
         struct RL: Decodable { var reading: DevLiveRateLimitReading }
         struct Q: Decodable { var sessionId: String; var queue: [DevQueuedMessage]? }
         return switch m.event {
-        case "status": dec(S.self).map { .status(sessionId: $0.sessionId, status: $0.status) }
-        case "turn": dec(T.self).map { .turn($0.turn) }
-        case "delta": dec(D.self).map { .delta(turnId: $0.turnId, text: $0.text) }
-        case "tool": dec(To.self).map { .tool(turnId: $0.turnId, tool: $0.tool) }
-        case "session": dec(Se.self).map { .session($0.session) }
-        case "collab": dec(C.self).map { .collab(sessionId: $0.sessionId, collab: $0.collab) }
-        case "permission": dec(Pm.self).map { .permission(turnId: $0.turnId, permission: $0.permission) }
-        case "proposal": dec(Pr.self).map { .proposal(turnId: $0.turnId, proposal: $0.proposal) }
-        case "owner_ask": dec(OA.self).map { .ownerAsk(turnId: $0.turnId ?? $0.ask.id, ask: $0.ask) }
-        case "status_note": dec(SN.self).map { .statusNote(sessionId: $0.sessionId, message: $0.message, phase: $0.phase, progress: $0.progress) }
-        case "rate_limit": (dec(RL.self)?.reading ?? dec(DevLiveRateLimitReading.self)).map { .rateLimit($0) }
-        case "queue": dec(Q.self).map { .queue(sessionId: $0.sessionId, queue: $0.queue ?? []) }
-        default: nil
+        case "status": finish(dec(S.self).map { .status(sessionId: $0.sessionId, status: $0.status) })
+        case "turn": finish(dec(T.self).map { .turn($0.turn) })
+        case "delta": finish(dec(D.self).map { .delta(turnId: $0.turnId, text: $0.text) })
+        case "tool": finish(dec(To.self).map { .tool(turnId: $0.turnId, tool: $0.tool) })
+        case "session": finish(dec(Se.self).map { .session($0.session) })
+        case "collab": finish(dec(C.self).map { .collab(sessionId: $0.sessionId, collab: $0.collab) })
+        case "permission": finish(dec(Pm.self).map { .permission(turnId: $0.turnId, permission: $0.permission) })
+        case "proposal": finish(dec(Pr.self).map { .proposal(turnId: $0.turnId, proposal: $0.proposal) })
+        case "owner_ask": finish(dec(OA.self).map { .ownerAsk(turnId: $0.turnId ?? $0.ask.id, ask: $0.ask) })
+        case "status_note": finish(dec(SN.self).map { .statusNote(sessionId: $0.sessionId, message: $0.message, phase: $0.phase, progress: $0.progress) })
+        case "rate_limit": finish((dec(RL.self)?.reading ?? dec(DevLiveRateLimitReading.self)).map { .rateLimit($0) })
+        case "queue": finish(dec(Q.self).map { .queue(sessionId: $0.sessionId, queue: $0.queue ?? []) })
+        default: .unknown(eventName: m.event)
         }
     }
 }

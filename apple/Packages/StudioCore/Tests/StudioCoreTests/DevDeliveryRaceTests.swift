@@ -107,7 +107,7 @@ final class DevDeliveryRaceTests: XCTestCase {
         dev.apply(.status(sessionId: initial.id, status: "error"), to: initial.id)
         pending.get()?.finish("{\"data\":{\"session\":\(session("idle"))}}")
         let seq = await refresh.value
-        XCTAssertNil(seq)
+        XCTAssertEqual(seq, 12, "the sequence still tells a reconnect whether the server restarted")
         XCTAssertEqual(dev.details[initial.id]?.status, "error")
         XCTAssertEqual(dev.sessions.first?.status, "error")
     }

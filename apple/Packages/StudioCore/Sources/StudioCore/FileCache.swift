@@ -5,12 +5,20 @@ public struct FileCachePolicy: Hashable, Sendable {
     public var maxSingleFileBytes: Int64
     public var maxTotalCacheBytes: Int64
     public var maxAgeSeconds: TimeInterval
+    /// RAM budget for optimistic seeded bytes not yet consumed by a viewer (default: 32 MB).
+    public var maxSeedBytes: Int64
 
-    public init(maxSingleFileBytes: Int64 = 150 * 1_048_576, maxTotalCacheBytes: Int64 = 300 * 1_048_576, maxAgeSeconds: TimeInterval = 7 * 24 * 3600) {
+    public init(
+        maxSingleFileBytes: Int64 = 150 * 1_048_576,
+        maxTotalCacheBytes: Int64 = 300 * 1_048_576,
+        maxAgeSeconds: TimeInterval = 7 * 24 * 3600,
+        maxSeedBytes: Int64 = 32 * 1_048_576
+    ) {
         let single = max(1, maxSingleFileBytes)
         self.maxSingleFileBytes = single
         self.maxTotalCacheBytes = max(single, maxTotalCacheBytes)
         self.maxAgeSeconds = max(1, maxAgeSeconds)
+        self.maxSeedBytes = max(0, maxSeedBytes)
     }
     public static let `default` = FileCachePolicy()
 }
@@ -61,6 +69,12 @@ public actor FileCache {
     private var activeDownloaders: [UUID: StreamingFileDownloader] = [:]
     private var coalesced: [String: CoalescedEntry] = [:]
     private var sessionPool: [SessionPoolKey: PooledDownloadSession] = [:]
+    /// Optimistic bytes uploaded from this app keyed by server-scoped cache key, cleared on server switch.
+    private var seeded: [String: (data: Data, at: Date)] = [:]
+    /// Keys of `seeded`, least recently used first.
+    private var seedOrder: [String] = []
+    /// Total bytes currently held in `seeded`.
+    private var seedBytes: Int64 = 0
 
     private struct SessionPoolKey: Hashable { var allowsExpensive: Bool; var allowsConstrained: Bool; var protocolSignature: String }
     private final class PooledDownloadSession {
@@ -193,10 +207,54 @@ public actor FileCache {
         return dest
     }
 
-    public func evict(key: String) { try? fm.removeItem(at: cacheDirectory(forKey: key)) }
+    public func evict(key: String) {
+        dropSeed(key)
+        try? fm.removeItem(at: cacheDirectory(forKey: key))
+    }
+
+    /// Seeds bytes for a cache key so `resolve` returns them immediately without a network round-trip.
+    /// Least recently used seeds are evicted first once `maxSeedBytes` is exceeded.
+    public func seed(_ data: Data, for key: String) {
+        dropSeed(key)
+        guard !key.isEmpty, !data.isEmpty, Int64(data.count) <= min(policy.maxSingleFileBytes, policy.maxSeedBytes) else { return }
+        seeded[key] = (data, now())
+        seedOrder.append(key)
+        seedBytes += Int64(data.count)
+        while seedBytes > policy.maxSeedBytes, let oldest = seedOrder.first {
+            dropSeed(oldest)
+        }
+    }
+
+    private func dropSeed(_ key: String) {
+        seedOrder.removeAll { $0 == key }
+        if let removed = seeded.removeValue(forKey: key) {
+            seedBytes = max(0, seedBytes - Int64(removed.data.count))
+        }
+    }
+
+    /// Convenience: seeds by a `FileDescriptor` using the same server-scoped key `resolve(_:client:)` uses.
+    public func seed(_ data: Data, for descriptor: FileDescriptor, client: APIClient?) {
+        seed(data, for: Self.scopedKey(for: descriptor, client: client))
+    }
+
+    /// Returns seeded bytes for `key` if still fresh and refreshes LRU recency.
+    public func seededData(forKey key: String) -> Data? {
+        guard let entry = seeded[key] else { return nil }
+        if now().timeIntervalSince(entry.at) > policy.maxAgeSeconds {
+            dropSeed(key)
+            return nil
+        }
+        seedOrder.removeAll { $0 == key }
+        seedOrder.append(key)
+        return entry.data
+    }
+
     public func resetForServerSwitch() { clearAll(force: true) }
 
     public func clearAll(force: Bool = false) {
+        seeded.removeAll()
+        seedOrder.removeAll()
+        seedBytes = 0
         if force {
             purgeGeneration &+= 1
             let active = Array(activeDownloaders.values); activeDownloaders.removeAll()
@@ -303,6 +361,14 @@ public actor FileCache {
         buildRequest: @escaping @Sendable (APIClient) async throws -> (URLRequest, String)
     ) async throws -> URL {
         if !forceRefresh, let hit = cachedURL(forKey: key, fileName: descriptor.name) { return hit }
+        if !forceRefresh, let optimistic = seededData(forKey: key) {
+            if Int64(optimistic.count) > limit {
+                throw FileCacheError.fileTooLarge(actualBytes: Int64(optimistic.count), limitBytes: limit)
+            }
+            let url = try store(data: optimistic, forKey: key, fileName: descriptor.name)
+            dropSeed(key)
+            return url
+        }
         if let expected = descriptor.size, expected > limit { throw FileCacheError.fileTooLarge(actualBytes: expected, limitBytes: limit) }
         guard let client else { throw FileCacheError.missingClient }
         let startGen = purgeGeneration

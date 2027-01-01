@@ -241,10 +241,11 @@ struct AttachmentImageTile: View {
         let key = localCacheKey
         if let hit = ImageLoader.shared.cached(key) { decoded = hit; return }
         let source = descriptor.source
+        let px = ImageLoader.maxPixel
         let img = await Task.detached(priority: .userInitiated) { () -> PlatformImage? in
             switch source {
-            case .data(let data): PlatformImage(data: data)
-            case .local(let url): PlatformImage(contentsOfFile: url.path)
+            case .data(let data): ImageDownsampler.image(from: data, maxPixel: px)
+            case .local(let url): ImageDownsampler.image(from: url, maxPixel: px)
             case .remote, .macFile: nil
             }
         }.value
@@ -302,29 +303,41 @@ private struct AttachmentImageButton: View {
     var descriptor: FileDescriptor, width: CGFloat, height: CGFloat, cornerRadius: CGFloat, action: () -> Void
     @State private var hovering = false
 
-    var body: some View {
+    private var tileContent: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        Button(action: action) {
-            ZStack(alignment: .bottomTrailing) {
-                AttachmentImageTile(descriptor: descriptor, contentMode: .fill)
-                    .frame(width: width, height: height).background(Color.primary.opacity(0.05))
-                    .clipped().clipShape(shape)
-                    .overlay(shape.strokeBorder(hovering ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.10), lineWidth: hovering ? 1.5 : 1))
-                #if os(macOS)
-                if hovering {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
-                        .padding(5).background(Circle().fill(.black.opacity(0.62))).padding(6)
-                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                }
-                #endif
+        return ZStack(alignment: .bottomTrailing) {
+            AttachmentImageTile(descriptor: descriptor, contentMode: .fill)
+                .frame(width: width, height: height).background(Color.primary.opacity(0.05))
+                .clipped().clipShape(shape)
+                .overlay(shape.strokeBorder(hovering ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.10), lineWidth: hovering ? 1.5 : 1))
+            #if os(macOS)
+            if hovering {
+                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
+                    .padding(5).background(Circle().fill(.black.opacity(0.62))).padding(6)
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
             }
-            .contentShape(shape)
+            #endif
         }
-        .buttonStyle(.plain)
+        .contentShape(shape)
+    }
+
+    var body: some View {
+        Group {
+            if case .remote = descriptor.source {
+                RemoteImageButton(open: action) { tileContent }
+            } else {
+                Button(action: action) { tileContent }
+                    .buttonStyle(.plain)
+                    #if os(macOS)
+                    .help("클릭해서 이미지 크게 보기")
+                    #endif
+                    .accessibilityHint("눌러서 이미지 크게 보기")
+            }
+        }
         #if os(macOS)
-        .onHover { hovering = $0 }.animation(.snappy(duration: 0.16), value: hovering).help("클릭해서 이미지 크게 보기")
+        .onHover { hovering = $0 }.animation(.snappy(duration: 0.16), value: hovering)
         #endif
         .desktopHoverLift(cornerRadius: cornerRadius)
-        .accessibilityLabel(descriptor.name).accessibilityHint("눌러서 이미지 크게 보기")
+        .accessibilityLabel(descriptor.name)
     }
 }

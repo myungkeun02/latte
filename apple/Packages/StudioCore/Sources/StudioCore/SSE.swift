@@ -2,16 +2,22 @@ import Foundation
 
 public struct SSEMessage: Sendable, Equatable {
     public var event: String
+    /// The stream's last event id (WHATWG): inherited by frames that carry no `id:` line. Use it to resume.
     public var id: String?
     public var data: String
     /// Optional server-suggested reconnect delay in milliseconds (`retry:` field).
     public var retry: Int?
+    /// False when `id` was already delivered with an earlier frame and this one brought none of its own.
+    var hasOwnId: Bool = true
+    /// This frame's own position in the sequence. `nil` for frames sent outside it (`rate_limit`, `status_note`, `queue`, etc.).
+    public var eventId: String? { hasOwnId ? id : nil }
 
-    public init(event: String, id: String? = nil, data: String, retry: Int? = nil) {
+    public init(event: String, id: String? = nil, data: String, retry: Int? = nil, hasOwnId: Bool = true) {
         self.event = event
         self.id = id
         self.data = data
         self.retry = retry
+        self.hasOwnId = hasOwnId
     }
 }
 
@@ -29,6 +35,8 @@ struct SSEParser: Sendable {
 
     private var eventName = ""
     private var eventId: String?
+    private var deliveredId: String?
+    private var frameHasId = false
     private var dataLines: [String] = []
     private var eventBytes = 0
     private var retryMs: Int?
@@ -140,7 +148,8 @@ struct SSEParser: Sendable {
             dataLines.append(value)
         case "id":
             if !value.contains("\0") {
-                eventId = value
+                eventId = value.isEmpty ? nil : value
+                frameHasId = true
             }
         case "retry":
             if !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }), let ms = Int(value) {
@@ -157,13 +166,19 @@ struct SSEParser: Sendable {
             eventName = ""
             dataLines.removeAll(keepingCapacity: true)
             eventBytes = 0
+            frameHasId = false
         }
         guard !dataLines.isEmpty else { return nil }
+        // WHATWG: the last event ID persists across events and blocks without data (e.g. `id: 7\n\n`).
+        // An id from such a block belongs to the next dispatched frame.
+        let own = frameHasId || eventId != deliveredId
+        deliveredId = eventId
         let msg = SSEMessage(
             event: eventName.isEmpty ? "message" : eventName,
             id: eventId,
             data: dataLines.joined(separator: "\n"),
-            retry: retryMs
+            retry: retryMs,
+            hasOwnId: own
         )
         return msg
     }

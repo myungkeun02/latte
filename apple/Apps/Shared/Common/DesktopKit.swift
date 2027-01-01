@@ -204,11 +204,10 @@ private struct DropAttachmentsModifier: ViewModifier {
                     let leaf = URL(fileURLWithPath: raw).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
                     return (leaf.isEmpty || leaf == "." || leaf == ".." || leaf == "/") ? nil : leaf
                 }
-                if type.conforms(to: .image), let img = PlatformImage(data: data), let jpeg = img.jpegData(), jpeg.count <= 12_000_000 {
-                    let base = sanitizedSuggested ?? "image-\(index)"
-                    let clean = (base as NSString).deletingPathExtension
-                    cont.resume(returning: OutgoingFile(data: jpeg, name: "\(clean.isEmpty ? "image-\(index)" : clean).jpg", contentType: "image/jpeg", thumbnail: img))
-                } else if data.count <= 12_000_000 {
+                if type.conforms(to: .image),
+                   let prepared = OutgoingImageEncoder.prepare(data, suggestedName: sanitizedSuggested, fallbackBase: "image-\(index)") {
+                    cont.resume(returning: prepared)
+                } else if OutgoingImage.maySendUnchanged(data) {
                     let ext = type.preferredFilenameExtension ?? url.pathExtension
                     let fallback = ext.isEmpty ? "file-\(index)" : "file-\(index).\(ext)"
                     let base = sanitizedSuggested ?? fallback

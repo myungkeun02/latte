@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import StudioCore
 #if os(iOS)
 import UIKit
@@ -18,10 +19,11 @@ extension Image {
     }
 }
 
-/// Bounded in-memory image cache for server & local attachments (100 MB / 250 entries).
+/// Bounded, server-scoped in-memory image cache for server & local attachments (100 MB / 250 entries).
 @MainActor
 final class ImageLoader {
     static let shared = ImageLoader()
+    static let maxPixel: CGFloat = 1600
     private let cache = NSCache<NSString, PlatformImage>()
 
     private init() {
@@ -29,55 +31,214 @@ final class ImageLoader {
         cache.countLimit = 250
     }
 
-    func cached(_ key: String) -> PlatformImage? { cache.object(forKey: key as NSString) }
+    static func scope(_ client: APIClient?) -> String {
+        client.map { AppStore.cacheScope($0.config) } ?? ""
+    }
 
-    func store(_ image: PlatformImage, forKey key: String) {
+    private static func key(_ ref: String, scope: String) -> NSString {
+        (scope.isEmpty ? ref : "\(scope)|\(ref)") as NSString
+    }
+
+    func cached(_ ref: String, client: APIClient? = nil) -> PlatformImage? {
+        cache.object(forKey: Self.key(ref, scope: Self.scope(client)))
+    }
+
+    func store(_ image: PlatformImage, forKey key: String, client: APIClient? = nil) {
         guard !key.isEmpty else { return }
-        cache.setObject(image, forKey: key as NSString, cost: image.estimatedByteCost)
+        cache.setObject(image, forKey: Self.key(key, scope: Self.scope(client)), cost: image.estimatedByteCost)
     }
 
-    /// Pre-populates cache from local bytes so newly uploaded attachments render with zero flicker.
-    func seed(_ ref: String, data: Data) {
-        guard !ref.isEmpty, let img = PlatformImage(data: data) else { return }
-        store(img, forKey: ref)
+    /// Pre-populates cache from downsampled local bytes so newly uploaded attachments render with zero flicker.
+    func seed(_ ref: String, data: Data, client: APIClient? = nil) {
+        guard !ref.isEmpty, let img = ImageDownsampler.image(from: data, maxPixel: Self.maxPixel) else { return }
+        store(img, forKey: ref, client: client)
     }
 
-    func load(_ ref: String, client: APIClient?) async -> PlatformImage? {
-        if let hit = cached(ref) { return hit }
+    /// `localData`: bytes just uploaded from this app for `ref`, rendered immediately without a download.
+    func load(_ ref: String, client: APIClient?, localData: Data? = nil) async -> PlatformImage? {
+        let scope = Self.scope(client)
+        let cacheKey = Self.key(ref, scope: scope)
+        if let hit = cache.object(forKey: cacheKey) { return hit }
+        let px = Self.maxPixel
+        if let localData {
+            let local = await Task.detached(priority: .userInitiated) { ImageDownsampler.image(from: localData, maxPixel: px) }.value
+            if let local {
+                cache.setObject(local, forKey: cacheKey, cost: local.estimatedByteCost)
+                return local
+            }
+        }
         let data: Data?
         if let client { data = try? await client.data(ref) }
         else if let u = URL(string: ref) { data = try? await URLSession.shared.data(from: u).0 }
         else { data = nil }
-        guard let data, let img = await Task.detached(priority: .userInitiated, operation: { PlatformImage(data: data) }).value else { return nil }
-        store(img, forKey: ref)
+        guard let data,
+              let img = await Task.detached(priority: .userInitiated, operation: { ImageDownsampler.image(from: data, maxPixel: px) }).value
+        else { return nil }
+        cache.setObject(img, forKey: cacheKey, cost: img.estimatedByteCost)
         return img
     }
 
-    func evict(_ ref: String) { cache.removeObject(forKey: ref as NSString) }
+    func evict(_ ref: String, client: APIClient? = nil) {
+        cache.removeObject(forKey: Self.key(ref, scope: Self.scope(client)))
+    }
 }
 
-/// Loads `ref` (server-relative or absolute) with the device token.
+/// Decodes images at a bounded pixel dimension via ImageIO so large 48 MP photos never spike RAM.
+enum ImageDownsampler {
+    static func image(from data: Data, maxPixel: CGFloat) -> PlatformImage? {
+        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithData(data as CFData, srcOpts) else {
+            return PlatformImage(data: data)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, Int(maxPixel.rounded())),
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return PlatformImage(data: data)
+        }
+        #if os(iOS)
+        return UIImage(cgImage: cg)
+        #else
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        #endif
+    }
+
+    static func image(from url: URL, maxPixel: CGFloat) -> PlatformImage? {
+        let srcOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, srcOpts) else {
+            return PlatformImage(contentsOfFile: url.path)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, Int(maxPixel.rounded())),
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+            return PlatformImage(contentsOfFile: url.path)
+        }
+        #if os(iOS)
+        return UIImage(cgImage: cg)
+        #else
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        #endif
+    }
+}
+
+/// Coordinates retry state between an enclosing `RemoteImageButton` and its `RemoteImage` without nested buttons.
+@MainActor @Observable
+final class RemoteImageRetry {
+    fileprivate(set) var failed = false
+    fileprivate(set) var attempt = 0
+
+    func retry() {
+        failed = false
+        attempt += 1
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var remoteImageRetry: RemoteImageRetry?
+}
+
+/// Single interactive wrapper for a server image: retries on tap if loading failed, otherwise opens the viewer.
+struct RemoteImageButton<Label: View>: View {
+    var open: () -> Void
+    @ViewBuilder var label: () -> Label
+    @State private var retry = RemoteImageRetry()
+
+    var body: some View {
+        Button {
+            if retry.failed { retry.retry() } else { open() }
+        } label: {
+            label().contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(retry.failed ? "다시 불러오기" : "크게 보기")
+        .accessibilityHint(retry.failed ? "눌러서 다시 불러오기" : "눌러서 크게 보기")
+        .environment(\.remoteImageRetry, retry)
+    }
+}
+
+/// Loads `ref` (server-relative or absolute) with the device token. Inside a button, wrap with `RemoteImageButton`.
 struct RemoteImage: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.remoteImageRetry) private var hostRetry
     var ref: String
     var contentMode: ContentMode = .fill
+    var localData: Data? = nil
     @State private var image: PlatformImage?
     @State private var failed = false
+    @State private var attempt = 0
+    @State private var shownRef = ""
+    @State private var shownScope = ""
 
     var body: some View {
         ZStack {
-            if let image { Image(platformImage: image).resizable().aspectRatio(contentMode: contentMode) }
-            else if failed { Image(systemName: "photo.badge.exclamationmark").font(.title2).foregroundStyle(.secondary) }
-            else { Rectangle().fill(.quaternary).overlay(ProgressView()) }
-        }
-        .task(id: ref) {
-            failed = false
-            image = ImageLoader.shared.cached(ref)
-            if image == nil {
-                image = await ImageLoader.shared.load(ref, client: store.client)
-                failed = image == nil
+            if let image = image ?? ImageLoader.shared.cached(ref, client: store.client) {
+                Image(platformImage: image).resizable().aspectRatio(contentMode: contentMode)
+            } else if failed {
+                if hostRetry != nil {
+                    failure.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Button {
+                        attempt += 1
+                    } label: {
+                        failure
+                    }
+                    .buttonStyle(.plain)
+                    .help("다시 불러오기")
+                    .accessibilityHint("눌러서 다시 불러오기")
+                }
+            } else {
+                Rectangle().fill(.quaternary).overlay(ProgressView())
             }
         }
+        .task(id: "\(ref)|\(store.connection.isLive)|\(ImageLoader.scope(store.client))|\(attempt)|\(hostRetry?.attempt ?? 0)") {
+            let current = ref
+            let client = store.client
+            let scope = ImageLoader.scope(client)
+            if shownScope != scope {
+                shownScope = scope
+                image = nil
+            }
+            if shownRef != current {
+                shownRef = current
+                image = nil
+            }
+            setFailed(false)
+            if let hit = ImageLoader.shared.cached(current, client: client) {
+                image = hit
+                return
+            }
+            guard image == nil else { return }
+            let loaded = await ImageLoader.shared.load(current, client: client, localData: localData)
+            guard !Task.isCancelled, shownRef == current, ImageLoader.scope(store.client) == scope else { return }
+            image = loaded
+            setFailed(loaded == nil)
+        }
+    }
+
+    private func setFailed(_ value: Bool) {
+        if failed != value { failed = value }
+        if let hostRetry, hostRetry.failed != value { hostRetry.failed = value }
+    }
+
+    private var failure: some View {
+        VStack(spacing: 4) {
+            Image(systemName: "photo.badge.exclamationmark").font(.title2)
+            Label("다시 시도", systemImage: "arrow.clockwise")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.tint)
+        }
+        .foregroundStyle(.secondary)
+        .padding(6)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("이미지를 불러오지 못했어요")
     }
 }
 
