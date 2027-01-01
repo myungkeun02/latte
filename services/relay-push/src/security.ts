@@ -410,30 +410,91 @@ export function writeUpgradeError(
   socket.destroy();
 }
 
+const PAYLOAD_TOO_LARGE_DRAIN_MS = 2_000;
+
+export function sendPayloadTooLarge(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  body: unknown = { ok: false, error: 'payload_too_large' },
+  drainTimeoutMs = PAYLOAD_TOO_LARGE_DRAIN_MS,
+): void {
+  req.pause();
+  let destroyed = false;
+  const destroyReq = () => {
+    if (destroyed) return;
+    destroyed = true;
+    try { req.destroy(); } catch { /* ignore */ }
+  };
+  if (res.headersSent || res.writableEnded) {
+    destroyReq();
+    return;
+  }
+  let drainTimer: NodeJS.Timeout | undefined;
+  const clearDrainTimer = () => {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
+  };
+  const onFinish = () => {
+    clearDrainTimer();
+    res.off('close', onClose);
+    destroyReq();
+  };
+  const onClose = () => {
+    clearDrainTimer();
+    res.off('finish', onFinish);
+  };
+  res.once('finish', onFinish);
+  res.once('close', onClose);
+  drainTimer = setTimeout(() => {
+    drainTimer = undefined;
+    res.off('finish', onFinish);
+    res.off('close', onClose);
+    destroyReq();
+  }, drainTimeoutMs);
+  drainTimer.unref?.();
+  sendJson(res, 413, body, { connection: 'close' });
+}
+
 export function readJsonBody(
   req: http.IncomingMessage,
   maxBytes: number,
 ): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+  const rawLen = singleHeader(req.headers['content-length']);
+  if (rawLen !== undefined) {
+    const declared = Number(rawLen);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      req.pause();
+      return Promise.resolve({ ok: false, status: 413, error: 'payload_too_large' });
+    }
+  }
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
     const finish = (result: { ok: true; data: unknown } | { ok: false; status: number; error: string }) => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(result);
     };
-
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       if (settled) return;
       if ((total += chunk.length) > maxBytes) {
+        chunks.length = 0;
+        req.pause();
         finish({ ok: false, status: 413, error: 'payload_too_large' });
-        req.destroy();
       } else {
         chunks.push(chunk);
       }
-    });
-    req.on('end', () => {
+    };
+    const onEnd = () => {
       if (settled) return;
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
@@ -441,8 +502,12 @@ export function readJsonBody(
       } catch {
         finish({ ok: false, status: 400, error: 'invalid_json' });
       }
-    });
-    req.on('error', () => finish({ ok: false, status: 400, error: 'body_read_error' }));
+    };
+    const onError = () => finish({ ok: false, status: 400, error: 'body_read_error' });
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 

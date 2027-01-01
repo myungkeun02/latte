@@ -13,6 +13,7 @@ import {
   isRequestFromTrustedProxy,
   readJsonBody,
   sendJson,
+  sendPayloadTooLarge,
   singleHeader,
   writeUpgradeError,
   type RelayLogger,
@@ -156,7 +157,11 @@ async function parseValidatedBody<T>(
   errorCode: string,
 ): Promise<T | null> {
   const body = await readJsonBody(req, 16 * 1024);
-  if (!body.ok) { sendJson(res, body.status, { ok: false, error: body.error }); return null; }
+  if (!body.ok) {
+    if (body.status === 413) sendPayloadTooLarge(req, res, { ok: false, error: body.error });
+    else sendJson(res, body.status, { ok: false, error: body.error });
+    return null;
+  }
   const parsed = schema.safeParse(body.data);
   if (!parsed.success) {
     sendJson(res, 400, { ok: false, error: errorCode, issues: parsed.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message })) });
@@ -195,6 +200,7 @@ function authorizeFederation(
     return { ok: false, status: 429, text: 'Too Many Requests', error: 'rate_limited', retryAfterSec: rate.retryAfterSec };
   }
   delete req.headers['x-relay-machine-secret'];
+  if (!explicit) delete req.headers.authorization;
   return { ok: true };
 }
 

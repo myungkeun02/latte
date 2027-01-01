@@ -39,28 +39,107 @@ const readIntParam = (url: URL, key: string): number | undefined => {
 
 const extractMime = (raw: unknown): string => MIME_RE.exec(String(raw ?? '').trim())?.[0]?.toLowerCase() ?? 'application/octet-stream';
 
-function sendJson(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
-  if (res.writableEnded) return;
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(JSON.stringify(body));
+const TOO_LARGE_DRAIN_MS = 2_000;
+
+function sendJson(res: http.ServerResponse, status: number, body: Record<string, unknown>, extraHeaders?: Record<string, string>): void {
+  if (res.headersSent || res.writableEnded) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(payload)),
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(payload);
 }
 
-const sendErr = (res: http.ServerResponse, status: number, error: string, message?: string) =>
-  sendJson(res, status, { ok: false, error, ...(message ? { message } : {}) });
+const sendErr = (res: http.ServerResponse, status: number, error: string, message?: string, extraHeaders?: Record<string, string>) =>
+  sendJson(res, status, { ok: false, error, ...(message ? { message } : {}) }, extraHeaders);
 
-async function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer | { status: number; error: string }> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  try {
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      if ((total += buf.length) > maxBytes) return { status: 413, error: 'too_large' };
-      chunks.push(buf);
-    }
-  } catch {
-    return { status: 400, error: 'body_read_failed' };
+function sendTooLarge(req: http.IncomingMessage, res: http.ServerResponse, error = 'too_large'): void {
+  req.pause();
+  let destroyed = false;
+  const destroyReq = () => {
+    if (destroyed) return;
+    destroyed = true;
+    try { req.destroy(); } catch { /* ignore */ }
+  };
+  if (res.headersSent || res.writableEnded) {
+    destroyReq();
+    return;
   }
-  return Buffer.concat(chunks);
+  let drainTimer: NodeJS.Timeout | undefined;
+  const clearDrainTimer = () => {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = undefined;
+    }
+  };
+  const onFinish = () => {
+    clearDrainTimer();
+    res.off('close', onClose);
+    destroyReq();
+  };
+  const onClose = () => {
+    clearDrainTimer();
+    res.off('finish', onFinish);
+  };
+  res.once('finish', onFinish);
+  res.once('close', onClose);
+  drainTimer = setTimeout(() => {
+    drainTimer = undefined;
+    res.off('finish', onFinish);
+    res.off('close', onClose);
+    destroyReq();
+  }, TOO_LARGE_DRAIN_MS);
+  drainTimer.unref?.();
+  sendErr(res, 413, error, undefined, { connection: 'close' });
+}
+
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer | { status: number; error: string }> {
+  const rawLen = Array.isArray(req.headers['content-length']) ? req.headers['content-length'][0] : req.headers['content-length'];
+  if (typeof rawLen === 'string') {
+    const trimmed = rawLen.trim();
+    if (trimmed) {
+      const declared = Number(trimmed);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        req.pause();
+        return Promise.resolve({ status: 413, error: 'too_large' });
+      }
+    }
+  }
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const finish = (result: Buffer | { status: number; error: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if ((total += buf.length) > maxBytes) {
+        chunks.length = 0;
+        req.pause();
+        finish({ status: 413, error: 'too_large' });
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => finish(Buffer.concat(chunks));
+    const onError = () => finish({ status: 400, error: 'body_read_failed' });
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
 }
 
 function parseAttachments(raw: unknown): MessageAttachment[] | undefined {
@@ -181,7 +260,11 @@ export function createLatteHttpHandler(service: LatteService, opts: LatteHttpHan
 
   const parseJson = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<Record<string, unknown> | null> => {
     const raw = await readRawBody(req, maxBodyBytes);
-    if (!Buffer.isBuffer(raw)) { sendErr(res, raw.status, raw.error); return null; }
+    if (!Buffer.isBuffer(raw)) {
+      if (raw.status === 413) sendTooLarge(req, res, raw.error);
+      else sendErr(res, raw.status, raw.error);
+      return null;
+    }
     const text = raw.toString('utf8').trim();
     if (!text) return {};
     try {
@@ -215,7 +298,11 @@ export function createLatteHttpHandler(service: LatteService, opts: LatteHttpHan
   ) =>
     guard(route, res, async () => {
       const raw = await readRawBody(req, MAX_LATTE_ATTACH_BYTES);
-      if (!Buffer.isBuffer(raw)) return sendErr(res, raw.status, raw.error);
+      if (!Buffer.isBuffer(raw)) {
+        if (raw.status === 413) sendTooLarge(req, res, raw.error);
+        else sendErr(res, raw.status, raw.error);
+        return;
+      }
       const att = await service.saveAttachment(raw, extractMime(req.headers['content-type']), decodeHeader(req.headers['x-file-name']) || 'file');
       await onSaved(att);
     }, fallbackMsg);

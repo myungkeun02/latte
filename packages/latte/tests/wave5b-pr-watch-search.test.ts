@@ -81,7 +81,7 @@ describe('Wave 5B: pr-watch.ts single-owner state machine & safety caps', () => 
 
     // Human takeover pause blocks wakes until resumed
     machine.watch('acme/api#44', 'sess-1');
-    const paused = machine.humanTakeoverPause('acme/api#44', { actor: 'theo', reason: 'pushed manual fix' });
+    const paused = machine.humanTakeoverPause('acme/api#44', { actor: 'owner', reason: 'pushed manual fix' });
     expect(paused?.status).toBe('paused_human_takeover');
     expect(machine.onCiFailure('acme/api#44', 'sess-1').action).toBe('noop');
     expect(machine.resume('acme/api#44')?.status).toBe('watching');

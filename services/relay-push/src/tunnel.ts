@@ -21,6 +21,7 @@ import {
   extractBearerToken,
   filterForwardHeaders,
   sendJson,
+  sendPayloadTooLarge,
   singleHeader,
   writeUpgradeError,
   type RelayLogger,
@@ -140,6 +141,9 @@ function headerValueLower(headers: HeaderMap, name: string): string {
 
 function buildForwardedHeaders(req: http.IncomingMessage, opts: ProxyHttpOptions): HeaderMap {
   const headers = filterForwardHeaders(req.headers);
+  delete headers['cf-connecting-ip'];
+  delete headers['x-real-ip'];
+  delete headers['x-forwarded-for'];
   headers['x-forwarded-proto'] = opts.forwardedProto;
   if (opts.forwardedHost) headers['x-forwarded-host'] = opts.forwardedHost;
   if (opts.forwardedFor) headers['x-forwarded-for'] = opts.forwardedFor;
@@ -555,7 +559,7 @@ export class TunnelManager {
     }
     const declaredLen = Number(req.headers['content-length']);
     if (Number.isFinite(declaredLen) && declaredLen > this.limits.maxUploadBytes) {
-      sendJson(res, 413, { ok: false, error: 'payload_too_large', maxBytes: this.limits.maxUploadBytes });
+      sendPayloadTooLarge(req, res, { ok: false, error: 'payload_too_large', maxBytes: this.limits.maxUploadBytes });
       return;
     }
 
@@ -613,8 +617,7 @@ export class TunnelManager {
       if ((uploadedBytes += chunk.length) > this.limits.maxUploadBytes) {
         uploadAborted = true;
         this.finishHttpStream(tunnel, stream, 'upload_too_large');
-        sendJson(res, 413, { ok: false, error: 'payload_too_large', maxBytes: this.limits.maxUploadBytes });
-        req.resume();
+        sendPayloadTooLarge(req, res, { ok: false, error: 'payload_too_large', maxBytes: this.limits.maxUploadBytes });
         return;
       }
       for (let off = 0; off < chunk.length; off += this.limits.chunkSizeBytes) {
